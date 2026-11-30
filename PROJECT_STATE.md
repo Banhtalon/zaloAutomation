@@ -1,12 +1,12 @@
 # PROJECT STATE — Zalo Automation
 
-> Snapshot trạng thái hiện hành, cập nhật **2026-11-25**. Source/runtime kiểm chứng mới có độ tin cậy cao hơn tài liệu. Không dùng file này làm quyền chạy thao tác thật trên hệ thống ngoài. Toàn bộ lịch sử phát triển theo thời gian xem tại [CHANGELOG.md](CHANGELOG.md); các quyết định kiến trúc & quy trình xem tại [PROJECT_DECISIONS.md](PROJECT_DECISIONS.md).
+> Snapshot trạng thái hiện hành, cập nhật **2026-11-30**. Source/runtime kiểm chứng mới có độ tin cậy cao hơn tài liệu. Không dùng file này làm quyền chạy thao tác thật trên hệ thống ngoài. Toàn bộ lịch sử phát triển theo thời gian xem tại [CHANGELOG.md](CHANGELOG.md); các quyết định kiến trúc & quy trình xem tại [PROJECT_DECISIONS.md](PROJECT_DECISIONS.md).
 
 ## Tổng quan kiểm chứng & năng lực hiện hành
 
-| Hạng mục | Trạng thái đã kiểm chứng gần nhất (`2026-11-25`) |
+| Hạng mục | Trạng thái đã kiểm chứng gần nhất (`2026-11-30`) |
 |---|---|
-| Bộ kiểm chứng cô lập (`ZALO_QUALITY_ISOLATED=1`) | `793/793` regression tests `OK` (`307.912s`), branch coverage `80.5%`, Phase 2–9B gates `PASS`, `phase3-app-smoke-ok`, `compileall` `exit 0` (`.\CHECK_QUALITY.ps1 -Isolated` `QUALITY GATE PASSED`) |
+| Bộ kiểm chứng cô lập (`ZALO_QUALITY_ISOLATED=1`) | `793/793` regression tests `OK` (`447.922s`), branch coverage `80.5%`, Phase 2–9B gates `PASS`, `phase3-app-smoke-ok`, `compileall` `exit 0` (`.\CHECK_QUALITY.ps1 -Isolated` `QUALITY GATE PASSED`) |
 | Static analysis & Bảo mật | Ruff `0` lỗi, Mypy `0` lỗi trên `80` source files, `secrets=0`, `migrations=[1, 2, 3, 4]` |
 | Hợp đồng Frontend JS (`node tests/check_template_js.js`) | `template-js-contract-ok scripts=8 handlers=49 behavior=14` (exit `0`) |
 | Trang riêng `Lớp Hôm Nay` (Live LMS, Zalo & SPCK B12–14) | Đã triển khai & nâng cấp (`DEC-048`, `DEC-051`, `DEC-052`, `DEC-055`): mặc định phạm vi `Tuần thực tế` (`scope="current_week"`, hỗ trợ chuyển `date`) & bỏ qua lớp đã tick đủ `NX Zalo && NX LMS` (`skip_completed_bcnb=True`, bypass khi quét chọn từng lớp), `TODAY_REALTIME_SYNC` chỉ đọc landing Zalo **sau** `chat.zalo.me`, cô lập `ZaloSetupError` -> `PARTIAL_SUCCESS` (`zalo_setup_notice`), báo đỏ `❌ Chưa điểm danh LMS` (`MISSING_ATTENDANCE`), đồng bộ BCNB chế độ tick-only (`defer_all_new_checker_notes=True`: hoãn toàn bộ lỗi mới kể cả `>48h` chờ `ZALO_SCAN`, giữ nguyên họ lỗi chưa xong khi đổi số đếm/câu phụ, vẫn dọn lỗi cũ đã sửa & giữ đầy đủ nhắc việc trên UI) + lưu `complete_write` từng dòng qua `on_row_finalized`; chưa chạy ghi production |
@@ -17,6 +17,10 @@
 | Quy trình điều phối AI & Đồng bộ mã nguồn | Cơ chế 2 luồng `[FAST-TRACK]` / `[FULL GATE]` (`DEC-047`), review độc lập read-only `swarm` bằng `Neon XHigh` (`gemini-4-neon-xhigh`, `DEC-054`), nhánh chính `main` (`origin/main`) làm Source of Truth (`DEC-040`) |
 
 ## Các mốc cập nhật gần nhất
+
+- **2026-11-30 (Gỡ bỏ hoàn toàn bộ QQ AI Workflow v10 & cầu nối MCP/bridge `gemini-3.8-flash-high` — `DEC-058`, `[FAST-TRACK]` + Full Isolated Gate)**:
+  - Xóa sạch 70 tệp legacy không còn sử dụng (`mcp/`, `.ai-workflow/`, `scripts/lib/`, `scripts/{bridge,direct,workflow}.mjs`, `scripts/{provision-antigravity-worker,unprovision-antigravity-worker,provisioning-safety.test}.ps1`, `package.json`, `OWNER_QUICKSTART.md`, `requirements-workflow.txt`) cùng thư mục `.venv/` cục bộ; bảo toàn nguyên vẹn 10 script sản phẩm/kiểm chứng/canary trong `scripts/`, `venv/` và `.graphifyignore`; dọn tham chiếu còn sót trong `AGENTS.md`, `HANDOFF.md`, `.gitattributes`.
+  - Đồng bộ Graphify offline (`4588 nodes, 13719 edges, 159 communities`), `node tests/check_template_js.js` (`template-js-contract-ok scripts=8 handlers=49 behavior=14`), `git diff --check` (`exit 0`) và `.\CHECK_QUALITY.ps1 -Isolated` (**`QUALITY GATE PASSED`**, `793/793 OK` trong `447.922s`, branch coverage `80.5%`, Ruff `0`, Mypy `0` trên `80` files, `secrets=0`, Phase 2–9B + app smoke + compileall `exit 0`).
 
 - **2026-11-25 (Kiểm tra xếp hạng Top 1–2–3 đủ họ tên HS ở Buổi 14 LMS — `DEC-057`, `[FULL GATE]`)**:
   - Bổ sung kiểm tra ô Nội dung buổi học Buổi 14 cho **tất cả các khóa** (kể cả `PTB`, `CSB`, `Robotics`, `Coding`) qua `analyzeLesson14Ranking` (JS trình duyệt tính `lesson14Ranking` 0 PII trước khi khử tên HS) và `evaluate_lms_lesson_14_ranking` (`services/lms_quality_service.py`), yêu cầu đủ `min(3, attended_count)` hạng và đủ họ tên; xuất ghi chú mức `NOTE` (`ISSUE_CODE_LMS_SUMMARY_NOTE`: `[LMS] Thiếu xếp hạng` hoặc `[LMS] Thiếu xếp hạng, chưa đủ họ tên`, không đánh dấu `is_failed=True`, không báo đỏ Email, không chặn `NX LMS`, bảo toàn `MISSING_ATTENDANCE`/`EXEMPT`/`UNVERIFIED` và đặt `lesson_summary=""` cho AI SPCK Buổi 14).

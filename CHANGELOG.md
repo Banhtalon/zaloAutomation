@@ -4,6 +4,20 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-11-30] — Gỡ bỏ hoàn toàn bộ QQ AI Workflow v10 & cầu nối MCP/bridge (`gemini-3.8-flash-high`) (`DEC-058`)
+
+- **Phân loại luồng**: `[FAST-TRACK]` (`DEC-047`, không chỉnh sửa mã nguồn ứng dụng, trình duyệt, BCNB, DB hay bảo mật/PII) kèm kiểm chứng mở rộng toàn bộ `.\CHECK_QUALITY.ps1 -Isolated`.
+- **Dọn bỏ tàn dư workflow/bridge cũ (`70` tệp tracked + `.venv/`)**:
+  - Xóa `mcp/` (`antigravity_server.py`, `test_antigravity_server.py`), `.ai-workflow/` (`27` tệp spec/template/profile/prompt v10), `scripts/lib/` (`32` tệp `.mjs` và `provisioning-safety.ps1`), các script cầu nối trong `scripts/` (`bridge.mjs`, `direct.mjs`, `workflow.mjs`, `provision-antigravity-worker.ps1`, `unprovision-antigravity-worker.ps1`, `provisioning-safety.test.ps1`), `package.json`, `OWNER_QUICKSTART.md`, `requirements-workflow.txt` và thư mục cục bộ `.venv/`.
+  - Giữ nguyên 100% các script vận hành/kiểm chứng/canary trong `scripts/` (`run_local.py`, `backup_restore.py`, `phase9a_audit.py`, `phase9b_browser_smoke.py`, `bcnb_two_page_readonly_probe.py`, `zalo_auth_readiness_diagnostic.py`, `zalo_*_readonly_canary.py`), môi trường `venv/` và `.graphifyignore`.
+- **Đồng bộ cấu hình & tài liệu**:
+  - Xóa dòng nhắc `.ai-workflow/` / `.venv` / `requirements-workflow.txt` trong `AGENTS.md`, `HANDOFF.md`, `.gitattributes`; cập nhật `PROJECT_DECISIONS.md` (`DEC-058`), `PROJECT_STATE.md`, `CHANGELOG.md`.
+- **Bằng chứng kiểm chứng**:
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`793/793`** regression tests `OK` trong `447.922s`, branch coverage **`80.5%`**, Ruff `0`, Mypy `0` trên `80` files, `PHASE 9A QUALITY PASS` `secrets=0`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=8 handlers=49 behavior=14`, `compileall` `exit 0`).
+  - `git diff --check`: `exit 0`; `$env:GRAPHIFY_BACKEND="none"; graphify update .`: `Rebuilt: 4588 nodes, 13719 edges, 159 communities`.
+
+---
+
 ## [2026-11-25] — Kiểm tra xếp hạng Top 1–2–3 đủ họ tên học viên ở ô Nội dung buổi học Buổi 14 LMS (`DEC-057`)
 
 - **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only `Neon XHigh` (`gemini-4-neon-xhigh`, `@verifier`: `#2` `NEEDS_FIX` 2 `[P1]` + 3 `[P2]` → `#4` `NEEDS_FIX` 2 `[P1]` → **`#6` `VERDICT: PASS`**, `0` P0/P1/P2, `100%` parity Python–JS).

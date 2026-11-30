@@ -1436,3 +1436,16 @@
 - Consequences: QC nhìn thấy ngay trên Dashboard và bảng Teaching lớp Buổi 14 nào chưa ghi xếp hạng 1–2–3 hoặc ghi thiếu họ tên học viên mà không báo đỏ sai vào Email Quản lý và không làm rò rỉ dữ liệu cá nhân học viên.
 - Evidence: `.\CHECK_QUALITY.ps1 -Isolated` (`QUALITY GATE PASSED`, `exit 0`, `793/793 OK` trong `307.912s`, `80.5%` branch coverage, Ruff `0`, Mypy `0` trên `80` files, `secrets=0`, Phase 3–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=8 handlers=49 behavior=14`); Review độc lập `Neon XHigh` (`@verifier`, `#6`, **`VERDICT: PASS`**, `0` P0/P1/P2, đối chiếu song song `21` edge cases Python–JS đạt `100%`).
 - Supersedes: Mở rộng phần kiểm tra `slot.summary` ở Buổi 14 (giữ nguyên miễn nhận xét học viên Buổi 14 trong `DEC-038`, `DEC-043`, `DEC-051`).
+
+## DEC-058 — Gỡ bỏ hoàn toàn bộ công cụ QQ AI Workflow v10 & cầu nối MCP/bridge (`gemini-3.8-flash-high`)
+
+- Date: 2026-11-30.
+- Status: Accepted by Owner (`[FAST-TRACK]` kèm kiểm chứng đầy đủ `.\CHECK_QUALITY.ps1 -Isolated`).
+- Context: Bộ QQ AI Workflow `10.1.0-rc.9` và cầu nối MCP/bridge tham chiếu `gemini-3.8-flash-high` được đồng bộ lại vào repo ở commit `ab3ad0b` (`2026-10-15`), chưa từng chạy thật (`PROJECT_PROFILE.json` ở trạng thái `ASSISTED`/`UNVERIFIED`, không có `.workflow-local/` hay receipt) và đã được thay thế hoàn toàn bởi quy trình `DEC-036`, `DEC-047` và `DEC-054`.
+- Decision:
+  - Gỡ bỏ vĩnh viễn toàn bộ 70 tệp workflow/bridge cũ (`mcp/`, `.ai-workflow/`, `scripts/lib/`, `scripts/{bridge,direct,workflow}.mjs`, `scripts/{provision-antigravity-worker,unprovision-antigravity-worker,provisioning-safety.test}.ps1`, `package.json`, `OWNER_QUICKSTART.md`, `requirements-workflow.txt`) cùng môi trường ảo phụ `.venv/` trên máy.
+  - Bảo toàn nguyên vẹn toàn bộ 10 script sản phẩm/kiểm chứng/canary trong `scripts/` (`run_local.py`, `backup_restore.py`, `phase9a_audit.py`, `phase9b_browser_smoke.py`, `bcnb_two_page_readonly_probe.py`, `zalo_auth_readiness_diagnostic.py`, `zalo_*_readonly_canary.py`), môi trường ứng dụng `venv/` và `.graphifyignore`.
+  - Dọn bỏ các tham chiếu `.ai-workflow/` / `.venv` / `requirements-workflow.txt` trong `AGENTS.md`, `HANDOFF.md` và `.gitattributes` (giữ nguyên lịch sử quyết định trước đó).
+- Consequences: Loại bỏ hoàn toàn mã nguồn chết và tham chiếu model `gemini-3.8-flash-high` khỏi repository mà không ảnh hưởng tới ứng dụng Zalo Automation hay bất kỳ cổng kiểm chứng nào; đồ thị Graphify rút gọn còn `4588` nodes (`13719` edges, `159` communities).
+- Evidence: `.\CHECK_QUALITY.ps1 -Isolated` (`QUALITY GATE PASSED`, `exit 0`, `793/793 OK` trong `447.922s`, branch coverage `80.5%`, Ruff `0`, Mypy `0` trên `80` files, `PHASE 9A QUALITY PASS` `secrets=0`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=8 handlers=49 behavior=14`, `compileall` `exit 0`); `git diff --check` (`exit 0`); `$env:GRAPHIFY_BACKEND="none"; graphify update .` (`4588` nodes).
+- Supersedes: Gỡ bỏ hoàn toàn bộ công cụ QQ AI Workflow `10.1.0-rc.9` được đưa vào ở `ab3ad0b` (tương đồng tinh thần `DEC-027`; không thay đổi `DEC-036`, `DEC-040`, `DEC-047`, `DEC-054`).

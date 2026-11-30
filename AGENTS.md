@@ -130,6 +130,6 @@ Không dùng “toàn bộ test đã xanh” làm bằng chứng duy nhất cho 
      2. Chạy đầy đủ: unit test mục tiêu + `node tests/check_template_js.js` + `.\CHECK_QUALITY.ps1 -Isolated` (`exit 0`).
      3. Review độc lập (`Neon XHigh` — `gemini-4-neon-xhigh`, `DEC-054`): Khởi tạo verifier độc lập không chia sẻ ngữ cảnh (`swarm` `add` với `model="gemini-4-neon-xhigh"`, không `fork`, chế độ chỉ đọc `workspace="inherit"`) để rà soát toàn bộ diff và hợp đồng an toàn. Nếu `NEEDS_FIX` -> sửa & re-verify cho tới `VERDICT: PASS`.
    - Khi ranh giới rủi ro chưa rõ hoặc phát hiện ảnh hưởng sang luồng ghi/bảo mật, tự động nâng lên **Luồng Đầy đủ**.
-2. **Môi trường Python**: Ứng dụng dùng `venv/Scripts/python.exe` (`requirements.txt`); bộ công cụ `.ai-workflow/` dùng `.venv/Scripts/python.exe` (`requirements-workflow.txt`). Không dùng Python toàn máy.
+2. **Môi trường Python**: Ứng dụng và kiểm chứng dùng `venv/Scripts/python.exe` (`requirements.txt`, `requirements-dev.txt`). Không dùng Python toàn máy.
 3. **Changelog & GitHub Source of Truth (`DEC-040`)**: Sau khi đạt gate của luồng tương ứng, cập nhật `CHANGELOG.md` và `PROJECT_STATE.md` rõ ràng, commit các file thuộc phạm vi task (tuyệt đối không stage `.env`, `database.db`, secret hay dữ liệu nhạy cảm) và `git push` lên GitHub (`origin`).
 4. **Báo cáo**: Phong cách "Chuẩn Hàng Không" (điện tín/telegram, súc tích, ghi rõ `[FAST-TRACK]` hay `[FULL GATE]`, tối ưu token tối đa).
