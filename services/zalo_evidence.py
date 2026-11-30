@@ -22,6 +22,7 @@ INSUFFICIENT_STATUS = "⚠️ Không đủ bằng chứng – Cần kiểm tra t
 AI_SUGGESTED_REPORT_DECISION = "AI_SUGGESTED_REPORT_NEEDS_REVIEW"
 AI_SUGGESTED_REPORT_STATUS = "⚠️ AI gợi ý có thể là báo cáo – Cần kiểm tra thủ công"
 LESSON_14_STATUS = "✅ Miễn báo cáo (Buổi 14)"
+HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF = "zalo_web_cutoff_banner"
 
 
 def get_evidence_reference(
@@ -174,8 +175,21 @@ def build_scan_result(
     warnings: list[str] | None = None,
     verified_report_state: str = SUBMITTED_VERIFIED,
     date_context: dict[str, Any] | None = None,
+    history_boundary_date: datetime | None = None,
+    history_boundary_source: str | None = None,
 ) -> dict[str, Any]:
     reasons = list(extra_reasons or [])
+    verified_history_boundary_date: datetime | None = None
+    verified_history_boundary_source: str | None = None
+    if (
+        history_boundary_source == HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF
+        and history_boundary_date is not None
+        and oldest_message_date is not None
+        and history_boundary_date.date() <= oldest_message_date.date()
+        and history_boundary_date.date() <= required_window_end.date()
+    ):
+        verified_history_boundary_date = history_boundary_date
+        verified_history_boundary_source = history_boundary_source
     if not actual_group_name:
         reasons.append("Không xác minh được tên nhóm Zalo thực tế.")
     if messages_checked <= 0:
@@ -226,8 +240,14 @@ def build_scan_result(
             reasons.append("Không đọc được mốc ngày cũ nhất hoặc mới nhất.")
         elif oldest_message_date.date() > newest_message_date.date():
             reasons.append("Thứ tự mốc ngày Zalo không hợp lệ.")
-        elif oldest_message_date.date() > required_window_start.date():
-            reasons.append("Chưa tải đủ khoảng thời gian kiểm tra tối thiểu.")
+        else:
+            effective_oldest_date = (
+                min(oldest_message_date.date(), verified_history_boundary_date.date())
+                if verified_history_boundary_date is not None
+                else oldest_message_date.date()
+            )
+            if effective_oldest_date > required_window_start.date():
+                reasons.append("Chưa tải đủ khoảng thời gian kiểm tra tối thiểu.")
         if images.get("latest") is None:
             reasons.append("Không chụp được ảnh tin nhắn mới nhất.")
         oldest_image = images.get("oldest")
@@ -247,6 +267,8 @@ def build_scan_result(
         "messages_checked": messages_checked,
         "oldest_message_date": _iso_date(oldest_message_date),
         "newest_message_date": _iso_date(newest_message_date),
+        "history_boundary_date": _iso_date(verified_history_boundary_date),
+        "history_boundary_source": verified_history_boundary_source,
         "required_window_start": required_window_start.date().isoformat(),
         "required_window_end": required_window_end.date().isoformat(),
         "classifier_result": classifier_result,

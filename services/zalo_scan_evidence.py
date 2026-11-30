@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
 import hashlib
 import os
+import re
 from typing import Any, cast
 import unicodedata
 import uuid
@@ -21,6 +22,7 @@ from core.time_utils import now_utc, utc_iso
 from logger_utils import log_message
 from services.zalo_evidence import (
     AI_SUGGESTED_REPORT_DECISION,
+    HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF,
     SUBMITTED_LATE_VERIFIED,
     SUBMITTED_VERIFIED,
     build_image_evidence,
@@ -57,6 +59,7 @@ from services.zalo_target_matching import (
 
 
 EVIDENCE_WINDOW_DAYS = 10
+TARGET_EVIDENCE_LOOKBACK_DAYS = 2
 MAX_EVIDENCE_SCROLLS = 12
 # A single-target canary may opt into a larger, still finite evidence window.
 # These hard ceilings are enforced before ``locator.all()`` materializes UI
@@ -130,6 +133,245 @@ ZALO_SYNC_ACTION_TEXTS = (
 )
 ZALO_SYNC_WAIT_SECONDS = 180.0
 ZALO_SYNC_VERIFY_OBSERVATIONS = 3
+_ZALO_HISTORY_CUTOFF_RE = re.compile(
+    r"sử\s+dụng\s+zalo\s+pc\s+để\s+tìm\s+tin\s+nhắn\s+trước\s+ngày\s+"
+    r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})(?!\d)"
+)
+_DETECT_ZALO_HISTORY_CUTOFF_JS = """
+() => {
+    const vpH = Number(window.innerHeight || 0);
+
+    const queryAll = (root, sel) => {
+        if (!root || typeof root.querySelectorAll !== 'function') return [];
+        return Array.from(root.querySelectorAll(sel));
+    };
+
+    const getAttr = (el, name) => {
+        if (!el) return '';
+        if (typeof el.getAttribute === 'function') {
+            return String(el.getAttribute(name) || '');
+        }
+        if (el.attrs && Object.prototype.hasOwnProperty.call(el.attrs, name)) {
+            return String(el.attrs[name] || '');
+        }
+        return '';
+    };
+
+    const getTag = (el) => String((el && (el.tagName || el.tag)) || '').toLowerCase();
+    const getId = (el) => String((el && el.id) || '');
+    const getClassName = (el) => {
+        if (!el) return '';
+        if (typeof el.className === 'string') return el.className;
+        if (el.className && typeof el.className.baseVal === 'string') return el.className.baseVal;
+        return '';
+    };
+
+    const isCssVisible = (el) => {
+        if (!el) return false;
+        const rect = typeof el.getBoundingClientRect === 'function'
+            ? el.getBoundingClientRect()
+            : null;
+        if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+        let cur = el;
+        while (cur && cur !== document.documentElement) {
+            if (cur.hidden === true || getAttr(cur, 'aria-hidden') === 'true') {
+                return false;
+            }
+            if (typeof window.getComputedStyle === 'function') {
+                const st = window.getComputedStyle(cur);
+                if (st) {
+                    if (
+                        st.display === 'none' ||
+                        st.visibility === 'hidden' ||
+                        st.visibility === 'collapse'
+                    ) {
+                        return false;
+                    }
+                    if (
+                        st.opacity !== '' &&
+                        st.opacity !== undefined &&
+                        Number(st.opacity) === 0
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            cur = cur.parentElement;
+        }
+        return true;
+    };
+
+    let sidebarRoot = null;
+    const searchInput = document.querySelector('#contact-search-input');
+    if (searchInput) {
+        let node = searchInput;
+        while (node && node !== document.body && node !== document.documentElement) {
+            const rect = node.getBoundingClientRect();
+            if (
+                rect.left <= 90 &&
+                rect.width >= 220 &&
+                rect.width <= 385 &&
+                (vpH <= 0 || rect.height >= vpH * 0.4)
+            ) {
+                sidebarRoot = node;
+                break;
+            }
+            node = node.parentElement;
+        }
+    }
+    if (
+        sidebarRoot &&
+        typeof sidebarRoot.querySelector === 'function' &&
+        (
+            sidebarRoot.querySelector('[data-component="bubble-message"]') ||
+            sidebarRoot.querySelector('#richInput') ||
+            sidebarRoot.querySelector('#input_line_0')
+        )
+    ) {
+        sidebarRoot = null;
+    }
+    const isInsideSidebar = (el) => (
+        Boolean(sidebarRoot) &&
+        typeof sidebarRoot.contains === 'function' &&
+        sidebarRoot.contains(el)
+    );
+
+    const isExcludedSelf = (el) => {
+        if (!el) return true;
+        const tag = getTag(el);
+        if (
+            tag === 'header' ||
+            tag === 'input' ||
+            tag === 'textarea' ||
+            tag === 'script' ||
+            tag === 'style' ||
+            tag === 'noscript' ||
+            tag === 'template' ||
+            tag === 'svg'
+        ) {
+            return true;
+        }
+        const id = getId(el);
+        if (id === 'header' || id === 'richInput' || id === 'input_line_0') {
+            return true;
+        }
+        if (getAttr(el, 'data-component') === 'bubble-message') {
+            return true;
+        }
+        if (getAttr(el, 'contenteditable') === 'true') {
+            return true;
+        }
+        if (getClassName(el).includes('header-title')) {
+            return true;
+        }
+        if (isInsideSidebar(el)) {
+            return true;
+        }
+        return false;
+    };
+
+    const containsExcludedDescendant = (el) => (
+        queryAll(
+            el,
+            '[data-component="bubble-message"], header, #header, [class*="header-title"], #richInput, #input_line_0, [contenteditable="true"]'
+        ).length > 0
+    );
+
+    const BLOCK_TAGS = new Set([
+        'div', 'p', 'li', 'section', 'article', 'aside', 'main', 'tr', 'td', 'th', 'br', 'ul', 'ol'
+    ]);
+    const readVisibleText = (el) => {
+        if (!el || isExcludedSelf(el) || !isCssVisible(el)) return '';
+        if (el.childNodes && typeof el.childNodes.length === 'number') {
+            const parts = [];
+            for (const child of Array.from(el.childNodes)) {
+                if (!child) continue;
+                if (child.nodeType === 3) {
+                    if (child.nodeValue) parts.push(String(child.nodeValue));
+                } else if (child.nodeType === 1) {
+                    const txt = readVisibleText(child);
+                    if (txt) {
+                        if (BLOCK_TAGS.has(getTag(child))) {
+                            parts.push(' ' + txt + ' ');
+                        } else {
+                            parts.push(txt);
+                        }
+                    }
+                }
+            }
+            return parts.join('');
+        }
+        const children = Array.from(el.children || []);
+        if (children.length > 0) {
+            return children.map((c) => readVisibleText(c)).join(' ');
+        }
+        if (typeof el.innerText === 'string') return el.innerText;
+        if (typeof el.textContent === 'string') return el.textContent;
+        return '';
+    };
+
+    const normalizeText = (raw) => {
+        const collapsed = String(raw || '').replace(/\\s+/g, ' ').trim();
+        const nfc = typeof collapsed.normalize === 'function'
+            ? collapsed.normalize('NFC')
+            : collapsed;
+        return nfc.toLowerCase();
+    };
+
+    const PREFIX = 'sử dụng zalo pc để tìm tin nhắn trước ngày';
+    const hasPrefix = (norm) => norm.includes(PREFIX);
+    const hasDateToken = (norm) => /\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}/.test(norm);
+
+    const rawContainers = queryAll(
+        document,
+        '#messageView, #messageViewContainer, #messageViewScroll, [id*="messageView"], #chatView'
+    ).filter((node) => node && !isInsideSidebar(node) && isCssVisible(node));
+
+    const containers = rawContainers.filter(
+        (node) => !rawContainers.some(
+            (other) => other !== node && typeof other.contains === 'function' && other.contains(node)
+        )
+    );
+    if (containers.length === 0) {
+        return [];
+    }
+
+    const results = [];
+    const MAX_RESULTS = 10;
+
+    const walk = (node) => {
+        if (!node || results.length >= MAX_RESULTS) return;
+        if (isExcludedSelf(node) || !isCssVisible(node)) return;
+
+        const children = Array.from(node.children || []);
+        const isPureSubtree = !containsExcludedDescendant(node);
+        if (isPureSubtree) {
+            const raw = readVisibleText(node).replace(/\\s+/g, ' ').trim();
+            const norm = normalizeText(raw);
+            if (raw && raw.length <= 260 && hasPrefix(norm)) {
+                const nodeHasDate = hasDateToken(norm);
+                const hasSpecificChild = children.some((child) => {
+                    if (isExcludedSelf(child) || !isCssVisible(child)) return false;
+                    const childNorm = normalizeText(readVisibleText(child));
+                    return hasPrefix(childNorm) && (!nodeHasDate || hasDateToken(childNorm));
+                });
+                if (!hasSpecificChild) {
+                    results.push(raw);
+                    return;
+                }
+            }
+        }
+        for (const child of children) {
+            walk(child);
+        }
+    };
+
+    for (const container of containers) {
+        walk(container);
+    }
+    return results;
+}
+"""
 
 # Capture is an evidence boundary, so every browser/file operation has an
 # explicit finite timeout and a stable code.  These defaults are deliberately
@@ -298,6 +540,77 @@ def detect_history_gap(
                 return d_prev, d_curr, gap
     return None
 
+
+
+def parse_zalo_history_cutoff_date(
+    raw_text: str,
+    *,
+    today: datetime,
+) -> datetime | None:
+    """Parse Zalo Web's in-chat history cutoff banner date strictly and fail-closed."""
+    if not isinstance(raw_text, str):
+        return None
+    normalized = re.sub(
+        r"\s+",
+        " ",
+        unicodedata.normalize("NFC", raw_text),
+    ).strip().casefold()
+    if not normalized:
+        return None
+    matches = list(_ZALO_HISTORY_CUTOFF_RE.finditer(normalized))
+    if not matches:
+        return None
+    parsed_by_day: dict[str, datetime] = {}
+    for match in matches:
+        day, month, year = (
+            int(match.group(1)),
+            int(match.group(2)),
+            int(match.group(3)),
+        )
+        try:
+            parsed = datetime(year, month, day, tzinfo=today.tzinfo)
+        except ValueError:
+            return None
+        if parsed.date() > today.date():
+            return None
+        parsed_by_day[parsed.date().isoformat()] = parsed
+    if len(parsed_by_day) != 1:
+        return None
+    return next(iter(parsed_by_day.values()))
+
+
+async def _detect_zalo_history_cutoff_date(
+    page,
+    today: datetime,
+) -> datetime | None:
+    """Detect Zalo Web's in-chat history cutoff banner strictly inside the chat pane."""
+    if await _zalo_sync_is_incomplete(page):
+        return None
+    eval_fn = getattr(page, "evaluate", None)
+    if not callable(eval_fn):
+        return None
+    try:
+        raw_candidates = await asyncio.wait_for(
+            eval_fn(_DETECT_ZALO_HISTORY_CUTOFF_JS),
+            timeout=1.5,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return None
+    if not isinstance(raw_candidates, list) or not raw_candidates:
+        return None
+    parsed_by_day: dict[str, datetime] = {}
+    for item in raw_candidates:
+        if not isinstance(item, str):
+            return None
+        parsed = parse_zalo_history_cutoff_date(item, today=today)
+        if parsed is None:
+            return None
+        parsed_by_day[parsed.date().isoformat()] = parsed
+    if len(parsed_by_day) != 1:
+        return None
+    return next(iter(parsed_by_day.values()))
 
 
 async def _zalo_sync_is_incomplete(page) -> bool:
@@ -1138,12 +1451,23 @@ async def scan_open_zalo_chat(
             report_due_at_str = target.zalo_deadline
         reference_class_date_str = (next_class_date_str or class_date_str or "").strip()
         explicit_next_class_date = bool((next_class_date_str or "").strip())
-        required_window_start = (
-            capture_window_start
-            if capture_window_start is not None
-            else _required_window_start(reference_class_date_str, today)
-        )
         required_window_end = capture_window_end or today
+        if capture_window_start is not None:
+            required_window_start = capture_window_start
+        elif target is not None:
+            candidate_window_start = target.class_date - timedelta(
+                days=TARGET_EVIDENCE_LOOKBACK_DAYS
+            )
+            required_window_start = (
+                required_window_end
+                if candidate_window_start.date() > required_window_end.date()
+                else candidate_window_start
+            )
+        else:
+            required_window_start = _required_window_start(
+                reference_class_date_str,
+                today,
+            )
         next_class_date = (
             parse_class_date(
                 next_class_date_str,
@@ -1257,6 +1581,8 @@ async def scan_open_zalo_chat(
     await page.mouse.move(500, 400)
     stable_coverage_observations = 0
     previous_coverage_observation: tuple[int, str] | None = None
+    stable_cutoff_observations = 0
+    previous_cutoff_observation: tuple[int, str, str] | None = None
     max_scrolls = capture_max_scrolls or MAX_EVIDENCE_SCROLLS
     effective_max_messages = (
         capture_max_messages
@@ -1297,6 +1623,8 @@ async def scan_open_zalo_chat(
             oldest_loaded_date is not None
             and oldest_loaded_date.date() <= required_window_start.date()
         ):
+            stable_cutoff_observations = 0
+            previous_cutoff_observation = None
             observation = (len(loaded_messages), oldest_loaded_date.date().isoformat())
             stable_coverage_observations = (
                 stable_coverage_observations + 1
@@ -1309,9 +1637,43 @@ async def scan_open_zalo_chat(
                     pass
                 else:
                     log_message(
-                        f"  -> Đã tải đủ cửa sổ kiểm chứng {EVIDENCE_WINDOW_DAYS} ngày trên Zalo."
+                        f"  -> Đã tải đủ cửa sổ kiểm chứng (từ {required_window_start.strftime('%d/%m/%Y')}) trên Zalo."
                     )
                     break
+        elif oldest_loaded_date is not None:
+            stable_coverage_observations = 0
+            previous_coverage_observation = None
+            cutoff_date = await _detect_zalo_history_cutoff_date(page, today)
+            if (
+                cutoff_date is not None
+                and cutoff_date.date() <= required_window_start.date()
+                and cutoff_date.date() <= oldest_loaded_date.date()
+            ):
+                cutoff_observation = (
+                    len(loaded_messages),
+                    oldest_loaded_date.date().isoformat(),
+                    cutoff_date.date().isoformat(),
+                )
+                stable_cutoff_observations = (
+                    stable_cutoff_observations + 1
+                    if cutoff_observation == previous_cutoff_observation
+                    else 1
+                )
+                previous_cutoff_observation = cutoff_observation
+                if stable_cutoff_observations >= 2:
+                    log_message(
+                        "  -> Đã chạm giới hạn lịch sử Zalo Web trước ngày "
+                        f"{cutoff_date.strftime('%d/%m/%Y')} (đủ cửa sổ kiểm chứng)."
+                    )
+                    break
+            else:
+                stable_cutoff_observations = 0
+                previous_cutoff_observation = None
+        else:
+            stable_coverage_observations = 0
+            previous_coverage_observation = None
+            stable_cutoff_observations = 0
+            previous_cutoff_observation = None
         await page.mouse.wheel(0, -2000)
         await asyncio.sleep(0.5)
 
@@ -1833,6 +2195,25 @@ async def scan_open_zalo_chat(
                     )
                     break
 
+    history_boundary_date: datetime | None = None
+    history_boundary_source: str | None = None
+    post_scroll_sync_incomplete = False
+    if not report_found:
+        post_scroll_sync_incomplete = await _zalo_sync_is_incomplete(page)
+        if (
+            not post_scroll_sync_incomplete
+            and not message_cap_reached
+            and oldest_message_date is not None
+        ):
+            detected_cutoff = await _detect_zalo_history_cutoff_date(page, today)
+            if (
+                detected_cutoff is not None
+                and detected_cutoff.date() <= oldest_message_date.date()
+                and detected_cutoff.date() <= required_window_end.date()
+            ):
+                history_boundary_date = detected_cutoff
+                history_boundary_source = HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF
+
     images: dict[str, dict[str, Any] | None] = {
         "report": None,
         "latest": None,
@@ -1900,6 +2281,14 @@ async def scan_open_zalo_chat(
         )
 
     extra_reasons = []
+    if not report_found and not post_scroll_sync_incomplete:
+        post_scroll_sync_incomplete = await _zalo_sync_is_incomplete(page)
+    if not report_found and post_scroll_sync_incomplete:
+        history_boundary_date = None
+        history_boundary_source = None
+        extra_reasons.append("Zalo thông báo lịch sử tin nhắn chưa đồng bộ đầy đủ.")
+        if classifier_result.get("decision") == "NOT_FOUND":
+            classifier_result["decision"] = "ZALO_SYNC_INCOMPLETE"
     if not report_found and message_cap_reached:
         extra_reasons.append(MESSAGE_CAP_REACHED_REASON)
         if classifier_result.get("decision") == "NOT_FOUND":
@@ -1918,11 +2307,28 @@ async def scan_open_zalo_chat(
             if msg_date is not None:
                 if not distinct_dates or msg_date.date() != distinct_dates[-1].date():
                     distinct_dates.append(msg_date)
-        gap_info = detect_history_gap(distinct_dates, target_date)
+        gap_dates = (
+            [history_boundary_date, *distinct_dates]
+            if (
+                history_boundary_date is not None
+                and distinct_dates
+                and history_boundary_date.date() < distinct_dates[0].date()
+            )
+            else distinct_dates
+        )
+        gap_info = detect_history_gap(gap_dates, target_date)
         if gap_info is not None:
             d_prev, d_curr, gap_days = gap_info
             extra_reasons.append(
                 f"Phát hiện khoảng trống tin nhắn quanh ngày học ({d_prev.strftime('%d/%m')} → {d_curr.strftime('%d/%m')}, cách {gap_days} ngày); lịch sử Zalo có thể chưa đồng bộ đầy đủ."
+            )
+        elif (
+            history_boundary_date is not None
+            and oldest_message_date is not None
+            and oldest_message_date.date() > target_date.date()
+        ):
+            extra_reasons.append(
+                "Chưa tải được tin nhắn nào từ ngày học trở về trước để đối chiếu mốc giới hạn lịch sử Zalo."
             )
 
     extra_reasons = list(dict.fromkeys(extra_reasons))
@@ -1946,6 +2352,8 @@ async def scan_open_zalo_chat(
         warnings=warnings,
         verified_report_state=verified_report_state,
         date_context=date_context,
+        history_boundary_date=history_boundary_date,
+        history_boundary_source=history_boundary_source,
     )
     result.setdefault("evidence", {})["capture_diagnostics"] = capture_diagnostics
     if report_found:

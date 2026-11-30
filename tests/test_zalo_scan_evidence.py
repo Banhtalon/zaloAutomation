@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from datetime import datetime, timezone
 
 from services.zalo_evidence import (
+    HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF,
     INSUFFICIENT_EVIDENCE,
     NOT_FOUND_VERIFIED,
     SUBMITTED_LATE_VERIFIED,
@@ -14,12 +15,14 @@ from services.zalo_evidence import (
 )
 from services.zalo_scan_evidence import (
     _capture_zalo_evidence,
+    _detect_zalo_history_cutoff_date,
     _message_date_from_zalo_ui,
     _required_window_start,
     _zalo_sync_is_incomplete,
     build_empty_evidence_result,
     detect_history_gap,
     EvidenceBoundsExceeded,
+    parse_zalo_history_cutoff_date,
     scan_open_zalo_chat,
 )
 
@@ -2193,17 +2196,49 @@ class ZaloScanEvidenceTests(unittest.IsolatedAsyncioTestCase):
                         ? Number(spec.rect.bottom)
                         : top + height;
                     const className = String(spec.className || '');
+                    const style = Object.assign({}, spec.style || {});
+                    const ownText = spec.text !== undefined ? String(spec.text) : '';
                     const node = {
+                        nodeType: 1,
                         tag: String(spec.tag || 'div').toLowerCase(),
+                        tagName: String(spec.tag || 'div').toUpperCase(),
                         id: String(spec.id || ''),
                         className,
                         classList: className.split(/\s+/).filter(Boolean),
                         attrs: Object.assign({}, spec.attrs || {}),
+                        hidden: Boolean(spec.hidden),
+                        _style: style,
+                        _ownText: ownText,
                         parentElement: parent,
                         children: [],
+                        childNodes: [],
                         _rect: { left, top, width, height, right, bottom },
                         getBoundingClientRect() {
                             return Object.assign({}, this._rect);
+                        },
+                        getAttribute(name) {
+                            if (name === 'id') return this.id || null;
+                            if (name === 'class') return this.className || null;
+                            return Object.prototype.hasOwnProperty.call(this.attrs, name)
+                                ? String(this.attrs[name])
+                                : null;
+                        },
+                        get textContent() {
+                            return this._ownText + this.children.map((c) => c.textContent).join('');
+                        },
+                        get innerText() {
+                            if (
+                                this.hidden ||
+                                this._style.display === 'none' ||
+                                this._style.visibility === 'hidden' ||
+                                this._style.visibility === 'collapse'
+                            ) {
+                                return '';
+                            }
+                            const childParts = this.children
+                                .map((c) => c.innerText)
+                                .filter((t) => t.length > 0);
+                            return this._ownText + childParts.join('');
                         },
                         contains(target) {
                             let cur = target;
@@ -2221,8 +2256,13 @@ class ZaloScanEvidenceTests(unittest.IsolatedAsyncioTestCase):
                             return found.length > 0 ? found[0] : null;
                         },
                     };
+                    if (ownText) {
+                        node.childNodes.push({ nodeType: 3, nodeValue: ownText });
+                    }
                     for (const childSpec of (spec.children || [])) {
-                        node.children.push(makeNode(childSpec, node));
+                        const childNode = makeNode(childSpec, node);
+                        node.children.push(childNode);
+                        node.childNodes.push(childNode);
                     }
                     return node;
                 }
@@ -2242,14 +2282,18 @@ class ZaloScanEvidenceTests(unittest.IsolatedAsyncioTestCase):
                             if (starIdx !== -1) {
                                 const attr = inner.slice(0, starIdx).trim();
                                 const val = inner.slice(starIdx + 2).trim().replace(/^["']|["']$/g, '');
-                                const actual = attr === 'class' ? node.className : String(node.attrs[attr] || '');
+                                const actual = attr === 'class'
+                                    ? node.className
+                                    : (attr === 'id' ? node.id : String(node.attrs[attr] || ''));
                                 return actual.includes(val);
                             }
                             const eqIdx = inner.indexOf('=');
                             if (eqIdx !== -1) {
                                 const attr = inner.slice(0, eqIdx).trim();
                                 const val = inner.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
-                                const actual = attr === 'class' ? node.className : String(node.attrs[attr] || '');
+                                const actual = attr === 'class'
+                                    ? node.className
+                                    : (attr === 'id' ? node.id : String(node.attrs[attr] || ''));
                                 return actual === val;
                             }
                             return Object.prototype.hasOwnProperty.call(node.attrs, inner.trim());
@@ -2285,7 +2329,18 @@ class ZaloScanEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 );
                 docEl.children.push(bodyEl);
 
-                global.window = { innerWidth: vpW, innerHeight: vpH };
+                global.window = {
+                    innerWidth: vpW,
+                    innerHeight: vpH,
+                    getComputedStyle(el) {
+                        const st = (el && el._style) || {};
+                        return {
+                            display: st.display !== undefined ? st.display : 'block',
+                            visibility: st.visibility !== undefined ? st.visibility : 'visible',
+                            opacity: st.opacity !== undefined ? String(st.opacity) : '1',
+                        };
+                    },
+                };
                 global.document = {
                     documentElement: docEl,
                     body: bodyEl,
@@ -2566,6 +2621,893 @@ class ZaloScanEvidenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(type_error_page.calls), 2)
             self.assertIn("clip", type_error_page.calls[0])
             self.assertNotIn("clip", type_error_page.calls[1])
+
+    async def test_layer_b_target_aware_window_start_and_legacy_canary_compatibility(self):
+        from core.time_utils import BUSINESS_TIMEZONE
+
+        today = datetime(2026, 11, 30, 10, 0, tzinfo=BUSINESS_TIMEZONE)
+
+        # 1. Job #624 reproduction: VT-JSI12-HB (B10, 28/11, oldest=21/11) & VT-ROB-SEMIB07 (B11, 29/11, oldest=22/11)
+        #    With BcnbScanTarget, required_window_start = class_date - 2d (26/11 / 27/11), not today - 10d (20/11).
+        target_sat = {
+            "week": 48,
+            "year": 2026,
+            "class_code": "VT-JSI12-HB",
+            "lesson": "10",
+            "class_date": "28/11/2026",
+            "zalo_deadline": "20:00 30/11/2026",
+        }
+        messages_sat = [
+            FakeMessage("Trao đổi lịch học buổi trước " * 3, "21/11/2026"),
+            FakeMessage("Nhắc lịch học cuối tuần bình thường " * 3, "28/11/2026"),
+            FakeMessage("Trao đổi ngắn sau buổi học " * 3, "30/11/2026"),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            with patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()):
+                res_sat = await scan_open_zalo_chat(
+                    FakePage(messages_sat),
+                    job_id=6241,
+                    screenshots_dir=root,
+                    group_name="MindX - VT-JSI12-HB",
+                    actual_group_name="MindX - VT-JSI12-HB",
+                    person="Teacher",
+                    class_date_str="28/11/2026",
+                    scan_target=target_sat,
+                    today=today,
+                    ensure_not_cancelled=AsyncMock(),
+                )
+        self.assertEqual(res_sat["evidence_state"], NOT_FOUND_VERIFIED)
+        self.assertEqual(res_sat["evidence"]["required_window_start"], "2026-11-26")
+        self.assertEqual(res_sat["evidence"]["required_window_end"], "2026-11-30")
+
+        target_sun = {
+            "week": 48,
+            "year": 2026,
+            "class_code": "VT-ROB-SEMIB07",
+            "lesson": "11",
+            "class_date": "29/11/2026",
+            "zalo_deadline": "20:00 01/12/2026",
+        }
+        messages_sun = [
+            FakeMessage("Trao đổi lịch học buổi trước " * 3, "22/11/2026"),
+            FakeMessage("Ảnh hoạt động lớp học buổi chủ nhật " * 3, "29/11/2026"),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            with patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()):
+                res_sun = await scan_open_zalo_chat(
+                    FakePage(messages_sun),
+                    job_id=6242,
+                    screenshots_dir=root,
+                    group_name="MindX - VT-ROB-SEMIB07",
+                    actual_group_name="MindX - VT-ROB-SEMIB07",
+                    person="Teacher",
+                    class_date_str="29/11/2026",
+                    scan_target=target_sun,
+                    today=today,
+                    ensure_not_cancelled=AsyncMock(),
+                )
+        self.assertEqual(res_sun["evidence_state"], NOT_FOUND_VERIFIED)
+        self.assertEqual(res_sun["evidence"]["required_window_start"], "2026-11-27")
+
+        # 2. Clamping when target.class_date - 2d > required_window_end (incl. naive today + aware capture_window_end)
+        future_target = {
+            "week": 49,
+            "year": 2026,
+            "class_code": "VT-C4K-GB43",
+            "lesson": "12",
+            "class_date": "05/12/2026",
+            "zalo_deadline": "20:00 07/12/2026",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            with patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()):
+                res_clamped = await scan_open_zalo_chat(
+                    FakePage([FakeMessage("Tin nhắn lớp học bình thường " * 3, "27/11/2026")]),
+                    job_id=6243,
+                    screenshots_dir=root,
+                    group_name="MindX - VT-C4K-GB43",
+                    actual_group_name="MindX - VT-C4K-GB43",
+                    person="Teacher",
+                    class_date_str="05/12/2026",
+                    scan_target=future_target,
+                    today=datetime(2026, 11, 30),  # naive today
+                    capture_window_end=datetime(2026, 11, 27, tzinfo=timezone.utc),  # aware end
+                    ensure_not_cancelled=AsyncMock(),
+                )
+        self.assertNotEqual(
+            res_clamped["evidence"]["classifier_result"]["decision"],
+            "INVALID_BCNB_TARGET",
+        )
+        self.assertEqual(res_clamped["evidence"]["required_window_start"], "2026-11-27")
+        self.assertEqual(res_clamped["evidence"]["required_window_end"], "2026-11-27")
+
+        # 3. Legacy call without scan_target keeps _required_window_start (today - 10d = 20/11)
+        with tempfile.TemporaryDirectory() as root:
+            with patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()):
+                res_legacy = await scan_open_zalo_chat(
+                    FakePage(messages_sat),
+                    job_id=6244,
+                    screenshots_dir=root,
+                    group_name="MindX - VT-JSI12-HB",
+                    actual_group_name="MindX - VT-JSI12-HB",
+                    person="Teacher",
+                    class_date_str="28/11/2026",
+                    scan_target=None,
+                    today=today,
+                    ensure_not_cancelled=AsyncMock(),
+                )
+        self.assertEqual(res_legacy["evidence"]["required_window_start"], "2026-11-20")
+        self.assertEqual(res_legacy["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIn("Chưa tải đủ", res_legacy["status_detail"])
+
+        # 4. Explicit capture_window_start (canary) ALWAYS wins even when scan_target is provided
+        with tempfile.TemporaryDirectory() as root:
+            with patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()):
+                res_canary = await scan_open_zalo_chat(
+                    FakePage(messages_sat),
+                    job_id=6245,
+                    screenshots_dir=root,
+                    group_name="MindX - VT-JSI12-HB",
+                    actual_group_name="MindX - VT-JSI12-HB",
+                    person="Teacher",
+                    class_date_str="28/11/2026",
+                    scan_target=target_sat,
+                    today=today,
+                    capture_window_start=datetime(2026, 11, 15, tzinfo=BUSINESS_TIMEZONE),
+                    capture_window_end=datetime(2026, 11, 29, tzinfo=BUSINESS_TIMEZONE),
+                    ensure_not_cancelled=AsyncMock(),
+                )
+        self.assertEqual(res_canary["evidence"]["required_window_start"], "2026-11-15")
+        self.assertEqual(res_canary["evidence"]["required_window_end"], "2026-11-29")
+        self.assertEqual(res_canary["evidence_state"], INSUFFICIENT_EVIDENCE)
+
+    def test_parse_zalo_history_cutoff_date_strict_contract(self):
+        import unicodedata
+        from core.time_utils import BUSINESS_TIMEZONE
+
+        today = datetime(2026, 11, 30, 11, 0, tzinfo=BUSINESS_TIMEZONE)
+
+        # Valid full in-chat pill with CTA and timezone preserved
+        self.assertEqual(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026. Tải Zalo PC",
+                today=today,
+            ),
+            datetime(2026, 11, 16, tzinfo=BUSINESS_TIMEZONE),
+        )
+        # Valid single-digit day/month, uppercase, whitespace, and NFD Unicode
+        nfd_text = unicodedata.normalize(
+            "NFD",
+            "  SỬ   DỤNG\nZalo PC để tìm tin nhắn trước ngày\t6/9/2026  ",
+        )
+        self.assertEqual(
+            parse_zalo_history_cutoff_date(nfd_text, today=today),
+            datetime(2026, 9, 6, tzinfo=BUSINESS_TIMEZONE),
+        )
+        # Exact today date is allowed (<= today)
+        self.assertEqual(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 30/11/2026",
+                today=today,
+            ),
+            datetime(2026, 11, 30, tzinfo=BUSINESS_TIMEZONE),
+        )
+        # Rejects global top promo bar (even if it mentions a date)
+        self.assertIsNone(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để lưu trữ dài hạn và đồng bộ tin nhắn từ trước ngày 16/11/2026",
+                today=today,
+            )
+        )
+        # Rejects future date (> today.date())
+        self.assertIsNone(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 01/12/2026",
+                today=today,
+            )
+        )
+        # Rejects invalid calendar dates
+        self.assertIsNone(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 31/02/2026",
+                today=today,
+            )
+        )
+        self.assertIsNone(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 32/11/2026",
+                today=today,
+            )
+        )
+        # Rejects non-4-digit year / malformed numeric boundaries
+        self.assertIsNone(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/26",
+                today=today,
+            )
+        )
+        self.assertIsNone(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/20260",
+                today=today,
+            )
+        )
+        self.assertIsNone(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 116/11/2026",
+                today=today,
+            )
+        )
+        # Rejects conflicting dates in the same text
+        self.assertIsNone(
+            parse_zalo_history_cutoff_date(
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026 "
+                "Sử dụng Zalo PC để tìm tin nhắn trước ngày 10/11/2026",
+                today=today,
+            )
+        )
+        # Rejects empty / whitespace / non-string
+        self.assertIsNone(parse_zalo_history_cutoff_date("", today=today))
+        self.assertIsNone(parse_zalo_history_cutoff_date("   ", today=today))
+        self.assertIsNone(parse_zalo_history_cutoff_date(None, today=today))  # type: ignore[arg-type]
+
+    async def test_detect_zalo_history_cutoff_date_dom_scoping_and_fail_closed(self):
+        from core.time_utils import BUSINESS_TIMEZONE
+
+        today = datetime(2026, 11, 30, 11, 0, tzinfo=BUSINESS_TIMEZONE)
+        banner_text = "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026. Tải Zalo PC"
+
+        # 1. Valid cutoff pill inside #messageView (incl. scrolled above viewport rect.top < 0)
+        valid_page = self._build_node_dom_page(
+            1440,
+            900,
+            [
+                {
+                    "tag": "div",
+                    "className": "global-top-promo",
+                    "rect": {"left": 0, "top": 0, "width": 1440, "height": 40},
+                    "text": "Sử dụng Zalo PC để lưu trữ dài hạn và đồng bộ tin nhắn",
+                },
+                {
+                    "tag": "div",
+                    "id": "messageView",
+                    "rect": {"left": 340, "top": 40, "width": 1100, "height": 860},
+                    "children": [
+                        {
+                            "tag": "div",
+                            "className": "history-cutoff-pill",
+                            "rect": {"left": 540, "top": -120, "width": 480, "height": 34},
+                            "children": [
+                                {
+                                    "tag": "span",
+                                    "rect": {"left": 550, "top": -116, "width": 360, "height": 24},
+                                    "text": "Sử dụng Zalo PC để tìm tin nhắn trước ngày ",
+                                },
+                                {
+                                    "tag": "strong",
+                                    "rect": {"left": 910, "top": -116, "width": 90, "height": 24},
+                                    "text": "16/11/2026",
+                                },
+                            ],
+                        },
+                        {
+                            "tag": "div",
+                            "attrs": {"data-component": "bubble-message"},
+                            "rect": {"left": 380, "top": 200, "width": 500, "height": 80},
+                            "text": "Tin nhắn thông thường",
+                        },
+                    ],
+                },
+            ],
+        )
+        self.assertEqual(
+            await _detect_zalo_history_cutoff_date(valid_page, today),
+            datetime(2026, 11, 16, tzinfo=BUSINESS_TIMEZONE),
+        )
+
+        # 2. Global bar outside #messageView / #chatView is ignored even with cutoff phrasing
+        outside_only_page = self._build_node_dom_page(
+            1440,
+            900,
+            [
+                {
+                    "tag": "div",
+                    "className": "global-top-promo",
+                    "rect": {"left": 0, "top": 0, "width": 1440, "height": 40},
+                    "text": banner_text,
+                },
+                {
+                    "tag": "div",
+                    "id": "messageView",
+                    "rect": {"left": 340, "top": 40, "width": 1100, "height": 860},
+                    "children": [
+                        {
+                            "tag": "div",
+                            "attrs": {"data-component": "bubble-message"},
+                            "rect": {"left": 380, "top": 120, "width": 460, "height": 60},
+                            "text": "Xin chào phụ huynh",
+                        }
+                    ],
+                },
+            ],
+        )
+        self.assertIsNone(await _detect_zalo_history_cutoff_date(outside_only_page, today))
+
+        # 3. Anti-spoofing: text inside bubble-message, header, composer, or sidebar is rejected
+        spoofed_page = self._build_node_dom_page(
+            1440,
+            900,
+            [
+                {
+                    "tag": "div",
+                    "id": "sidebar",
+                    "rect": {"left": 64, "top": 0, "width": 280, "height": 900},
+                    "children": [
+                        {
+                            "tag": "input",
+                            "id": "contact-search-input",
+                            "rect": {"left": 80, "top": 16, "width": 220, "height": 32},
+                        },
+                        {
+                            "tag": "div",
+                            "id": "messageViewPreview",
+                            "rect": {"left": 80, "top": 80, "width": 240, "height": 40},
+                            "text": banner_text,
+                        },
+                    ],
+                },
+                {
+                    "tag": "div",
+                    "id": "chatView",
+                    "rect": {"left": 344, "top": 0, "width": 1096, "height": 900},
+                    "children": [
+                        {
+                            "tag": "header",
+                            "id": "header",
+                            "rect": {"left": 344, "top": 0, "width": 1096, "height": 64},
+                            "text": banner_text,
+                        },
+                        {
+                            "tag": "div",
+                            "attrs": {"data-component": "bubble-message"},
+                            "rect": {"left": 380, "top": 120, "width": 520, "height": 80},
+                            "children": [
+                                {
+                                    "tag": "span",
+                                    "rect": {"left": 390, "top": 130, "width": 480, "height": 40},
+                                    "text": banner_text,
+                                }
+                            ],
+                        },
+                        {
+                            "tag": "div",
+                            "id": "richInput",
+                            "attrs": {"contenteditable": "true"},
+                            "rect": {"left": 380, "top": 820, "width": 900, "height": 44},
+                            "text": banner_text,
+                        },
+                    ],
+                },
+            ],
+        )
+        self.assertIsNone(await _detect_zalo_history_cutoff_date(spoofed_page, today))
+
+        # 4. Hidden banners (display:none, visibility:hidden, opacity:0, aria-hidden, 0-size) fail closed
+        hidden_page = self._build_node_dom_page(
+            1440,
+            900,
+            [
+                {
+                    "tag": "div",
+                    "id": "messageViewContainer",
+                    "rect": {"left": 344, "top": 0, "width": 1096, "height": 900},
+                    "children": [
+                        {
+                            "tag": "div",
+                            "rect": {"left": 400, "top": 80, "width": 480, "height": 30},
+                            "style": {"display": "none"},
+                            "text": banner_text,
+                        },
+                        {
+                            "tag": "div",
+                            "rect": {"left": 400, "top": 120, "width": 480, "height": 30},
+                            "style": {"visibility": "hidden"},
+                            "text": banner_text,
+                        },
+                        {
+                            "tag": "div",
+                            "rect": {"left": 400, "top": 160, "width": 480, "height": 30},
+                            "style": {"opacity": "0"},
+                            "text": banner_text,
+                        },
+                        {
+                            "tag": "div",
+                            "rect": {"left": 400, "top": 200, "width": 480, "height": 30},
+                            "attrs": {"aria-hidden": "true"},
+                            "text": banner_text,
+                        },
+                        {
+                            "tag": "div",
+                            "rect": {"left": 400, "top": 240, "width": 0, "height": 0},
+                            "text": banner_text,
+                        },
+                    ],
+                }
+            ],
+        )
+        self.assertIsNone(await _detect_zalo_history_cutoff_date(hidden_page, today))
+
+        # 5. Conflicting visible cutoff dates fail closed, while duplicate identical dates in nested containers pass
+        nested_dup_page = self._build_node_dom_page(
+            1440,
+            900,
+            [
+                {
+                    "tag": "div",
+                    "id": "chatView",
+                    "rect": {"left": 344, "top": 0, "width": 1096, "height": 900},
+                    "children": [
+                        {
+                            "tag": "div",
+                            "id": "messageView",
+                            "rect": {"left": 344, "top": 64, "width": 1096, "height": 836},
+                            "children": [
+                                {
+                                    "tag": "div",
+                                    "rect": {"left": 400, "top": 80, "width": 480, "height": 30},
+                                    "text": banner_text,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            await _detect_zalo_history_cutoff_date(nested_dup_page, today),
+            datetime(2026, 11, 16, tzinfo=BUSINESS_TIMEZONE),
+        )
+
+        conflicting_page = self._build_node_dom_page(
+            1440,
+            900,
+            [
+                {
+                    "tag": "div",
+                    "id": "messageView",
+                    "rect": {"left": 344, "top": 0, "width": 1096, "height": 900},
+                    "children": [
+                        {
+                            "tag": "div",
+                            "rect": {"left": 400, "top": 80, "width": 480, "height": 30},
+                            "text": "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026",
+                        },
+                        {
+                            "tag": "div",
+                            "rect": {"left": 400, "top": 120, "width": 480, "height": 30},
+                            "text": "Sử dụng Zalo PC để tìm tin nhắn trước ngày 10/11/2026",
+                        },
+                    ],
+                }
+            ],
+        )
+        self.assertIsNone(await _detect_zalo_history_cutoff_date(conflicting_page, today))
+
+        # 6. Sync incomplete always fails closed even when valid banner exists
+        class SyncIncompleteCutoffPage:
+            def get_by_text(self, _text, *, exact):
+                return FakeVisibleBanner()
+
+            async def evaluate(self, _script):
+                return [banner_text]
+
+        self.assertIsNone(await _detect_zalo_history_cutoff_date(SyncIncompleteCutoffPage(), today))
+
+        # 7. Defensive fallbacks: no evaluate, runtime error, cancelled error, malformed payload
+        self.assertIsNone(await _detect_zalo_history_cutoff_date(FakePage([]), today))
+
+        class StaticCutoffEvalPage:
+            def __init__(self, payload):
+                self._payload = payload
+
+            async def evaluate(self, _script):
+                if isinstance(self._payload, BaseException):
+                    raise self._payload
+                return self._payload
+
+        self.assertIsNone(
+            await _detect_zalo_history_cutoff_date(
+                StaticCutoffEvalPage(RuntimeError("eval failed")), today
+            )
+        )
+        with self.assertRaises(asyncio.CancelledError):
+            await _detect_zalo_history_cutoff_date(
+                StaticCutoffEvalPage(asyncio.CancelledError()), today
+            )
+        self.assertIsNone(
+            await _detect_zalo_history_cutoff_date(StaticCutoffEvalPage("not-a-list"), today)
+        )
+        self.assertIsNone(
+            await _detect_zalo_history_cutoff_date(StaticCutoffEvalPage([123]), today)
+        )
+        self.assertIsNone(
+            await _detect_zalo_history_cutoff_date(
+                StaticCutoffEvalPage(["Sử dụng Zalo PC để tìm tin nhắn trước ngày 31/02/2026"]),
+                today,
+            )
+        )
+
+    async def test_layer_a_end_to_end_quiet_weekend_class_and_early_scroll_stop(self):
+        import json
+        from core.time_utils import BUSINESS_TIMEZONE
+        import services.zalo_scan_evidence as zse
+
+        today = datetime(2026, 11, 30, 11, 0, tzinfo=BUSINESS_TIMEZONE)
+        target = {
+            "week": 48,
+            "year": 2026,
+            "class_code": "VT-C4K-GB43",
+            "lesson": "12",
+            "class_date": "28/11/2026",
+            "zalo_deadline": "20:00 30/11/2026",
+        }
+        cutoff_banner = "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026. Tải Zalo PC"
+
+        class CutoffAwarePage(FakePage):
+            def __init__(self, messages_by_scroll, cutoff_by_scroll):
+                super().__init__(list(messages_by_scroll[0]))
+                self._messages_by_scroll = messages_by_scroll
+                self._cutoff_by_scroll = cutoff_by_scroll
+                self._scroll_step = 0
+
+                async def _wheel(_dx, _dy):
+                    self._scroll_step += 1
+                    idx = min(self._scroll_step, len(self._messages_by_scroll) - 1)
+                    self.messages[:] = list(self._messages_by_scroll[idx])
+
+                self.mouse.wheel = AsyncMock(side_effect=_wheel)
+
+            async def evaluate(self, script):
+                if "sử dụng zalo pc để tìm tin nhắn trước ngày" in script:
+                    idx = min(self._scroll_step, len(self._cutoff_by_scroll) - 1)
+                    val = self._cutoff_by_scroll[idx]
+                    return [val] if val else []
+                return None
+
+        # 1. Quiet weekend class: oldest=27/11 (> required_window_start=26/11), cutoff=16/11 -> NOT_FOUND_VERIFIED
+        #    and stops early after 1 wheel scroll (2 consecutive stable observations) instead of 12 scrolls.
+        quiet_msgs = [
+            FakeMessage("Nhắc lịch học cuối tuần lớp mình " * 3, "27/11/2026"),
+            FakeMessage("Trao đổi thông thường sau buổi học " * 3, "30/11/2026"),
+        ]
+        page_quiet = CutoffAwarePage([quiet_msgs], [cutoff_banner])
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+            patch.object(zse, "log_message") as mock_log,
+        ):
+            res_quiet = await scan_open_zalo_chat(
+                page_quiet,
+                job_id=7001,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="28/11/2026",
+                scan_target=target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+            )
+        self.assertEqual(res_quiet["evidence_state"], NOT_FOUND_VERIFIED)
+        self.assertEqual(res_quiet["evidence"]["required_window_start"], "2026-11-26")
+        self.assertEqual(res_quiet["evidence"]["history_boundary_date"], "2026-11-16")
+        self.assertEqual(
+            res_quiet["evidence"]["history_boundary_source"],
+            HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF,
+        )
+        self.assertEqual(page_quiet.mouse.wheel.await_count, 1)
+        # Raw banner text must never be logged or persisted
+        self.assertNotIn("Tải Zalo PC", json.dumps(res_quiet, ensure_ascii=False, default=str))
+        for call in mock_log.call_args_list:
+            self.assertNotIn("Tải Zalo PC", repr(call))
+
+        # 2. Unstable message loading while cutoff is visible resets stability counter until messages settle
+        page_loading = CutoffAwarePage(
+            [
+                quiet_msgs,
+                [FakeMessage("Tin nhắn mới tải thêm " * 3, "27/11/2026"), *quiet_msgs],
+            ],
+            [cutoff_banner, cutoff_banner],
+        )
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_loading = await scan_open_zalo_chat(
+                page_loading,
+                job_id=7002,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="28/11/2026",
+                scan_target=target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+            )
+        self.assertEqual(res_loading["evidence_state"], NOT_FOUND_VERIFIED)
+        self.assertEqual(page_loading.mouse.wheel.await_count, 2)
+        self.assertEqual(res_loading["evidence"]["messages_checked"], 3)
+
+        # 3. Quiet class where oldest message is ON target_date (28/11) with verified cutoff 16/11 -> NOT_FOUND_VERIFIED
+        on_class_day_msgs = [
+            FakeMessage("Ảnh lớp học đầu buổi chiều thứ 7 " * 3, "28/11/2026"),
+            FakeMessage("Trao đổi thông thường đầu tuần " * 3, "30/11/2026"),
+        ]
+        page_on_day = CutoffAwarePage([on_class_day_msgs], [cutoff_banner])
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_on_day = await scan_open_zalo_chat(
+                page_on_day,
+                job_id=7003,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="28/11/2026",
+                scan_target=target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+            )
+        self.assertEqual(res_on_day["evidence_state"], NOT_FOUND_VERIFIED)
+        self.assertEqual(res_on_day["evidence"]["history_boundary_date"], "2026-11-16")
+
+    async def test_layer_a_fail_closed_invariants_end_to_end(self):
+        from core.time_utils import BUSINESS_TIMEZONE
+
+        today = datetime(2026, 11, 30, 11, 0, tzinfo=BUSINESS_TIMEZONE)
+        target = {
+            "week": 48,
+            "year": 2026,
+            "class_code": "VT-C4K-GB43",
+            "lesson": "12",
+            "class_date": "28/11/2026",
+            "zalo_deadline": "20:00 30/11/2026",
+        }
+
+        class SimpleCutoffPage(FakePage):
+            def __init__(self, messages, cutoff_text, *, sync_flip_on_check=None):
+                super().__init__(messages)
+                self._cutoff_text = cutoff_text
+                self._sync_flip_on_check = sync_flip_on_check
+                self._sync_checks = 0
+
+            def get_by_text(self, _text, *, exact):
+                self._sync_checks += 1
+                if self._sync_flip_on_check is not None and self._sync_checks >= self._sync_flip_on_check:
+                    return FakeVisibleBanner()
+                return FakeHiddenBanner()
+
+            async def evaluate(self, script):
+                if "sử dụng zalo pc để tìm tin nhắn trước ngày" in script:
+                    return [self._cutoff_text] if self._cutoff_text else []
+                return None
+
+        # 1. Oldest message STRICTLY AFTER target_date (29/11 > 28/11) with cutoff 16/11 -> FAILS CLOSED (history gap)
+        after_target_msgs = [
+            FakeMessage("Trao đổi thông thường chủ nhật " * 3, "29/11/2026"),
+            FakeMessage("Trao đổi thông thường thứ hai " * 3, "30/11/2026"),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_gap = await scan_open_zalo_chat(
+                SimpleCutoffPage(
+                    after_target_msgs,
+                    "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026. Tải Zalo PC",
+                ),
+                job_id=7101,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="28/11/2026",
+                scan_target=target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+            )
+        self.assertEqual(res_gap["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIn("khoảng trống tin nhắn", res_gap["status_detail"])
+
+        # 2. Oldest message STRICTLY AFTER target_date (29/11 > 28/11) even with small gap <5d (cutoff=26/11) -> FAILS CLOSED
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_small_gap = await scan_open_zalo_chat(
+                SimpleCutoffPage(
+                    after_target_msgs,
+                    "Sử dụng Zalo PC để tìm tin nhắn trước ngày 26/11/2026. Tải Zalo PC",
+                ),
+                job_id=7102,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="28/11/2026",
+                scan_target=target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+            )
+        self.assertEqual(res_small_gap["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIn("từ ngày học trở về trước", res_small_gap["status_detail"])
+
+        # 3. 3-week-old class (05/11, required_window_start=03/11) hitting 14-day wall (cutoff=16/11) -> FAILS CLOSED
+        old_target = {
+            "week": 45,
+            "year": 2026,
+            "class_code": "VT-C4K-GB43",
+            "lesson": "9",
+            "class_date": "05/11/2026",
+            "zalo_deadline": "20:00 07/11/2026",
+        }
+        old_wall_page = SimpleCutoffPage(
+            [
+                FakeMessage("Tin nhắn trong phạm vi 14 ngày " * 3, "17/11/2026"),
+                FakeMessage("Tin nhắn gần đây " * 3, "30/11/2026"),
+            ],
+            "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026. Tải Zalo PC",
+        )
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_old = await scan_open_zalo_chat(
+                old_wall_page,
+                job_id=7103,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="05/11/2026",
+                scan_target=old_target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+                capture_max_scrolls=3,
+            )
+        self.assertEqual(res_old["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIn("Chưa tải đủ", res_old["status_detail"])
+        self.assertEqual(old_wall_page.mouse.wheel.await_count, 3)
+
+        # 4. Cutoff AFTER required_window_start (class 17/11 -> window 15/11, cutoff 16/11, oldest 17/11) -> FAILS CLOSED
+        edge_target = {
+            "week": 47,
+            "year": 2026,
+            "class_code": "VT-C4K-GB43",
+            "lesson": "11",
+            "class_date": "17/11/2026",
+            "zalo_deadline": "20:00 19/11/2026",
+        }
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_edge = await scan_open_zalo_chat(
+                SimpleCutoffPage(
+                    [
+                        FakeMessage("Tin nhắn đúng ngày học " * 3, "17/11/2026"),
+                        FakeMessage("Tin nhắn gần đây " * 3, "30/11/2026"),
+                    ],
+                    "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026. Tải Zalo PC",
+                ),
+                job_id=7104,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="17/11/2026",
+                scan_target=edge_target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+                capture_max_scrolls=2,
+            )
+        self.assertEqual(res_edge["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIn("Chưa tải đủ", res_edge["status_detail"])
+        self.assertEqual(res_edge["evidence"]["history_boundary_date"], "2026-11-16")
+
+        # 5. Post-scroll sync warning flips incomplete mid-scan -> clears boundary & fails closed
+        sync_flip_page = SimpleCutoffPage(
+            [
+                FakeMessage("Tin nhắn buổi học bình thường " * 3, "27/11/2026"),
+                FakeMessage("Trao đổi thông thường " * 3, "30/11/2026"),
+            ],
+            "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026. Tải Zalo PC",
+            sync_flip_on_check=10,
+        )
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_sync_flip = await scan_open_zalo_chat(
+                sync_flip_page,
+                job_id=7105,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="28/11/2026",
+                scan_target=target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+            )
+        self.assertEqual(res_sync_flip["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertEqual(
+            res_sync_flip["evidence"]["classifier_result"]["decision"],
+            "ZALO_SYNC_INCOMPLETE",
+        )
+        self.assertIsNone(res_sync_flip["evidence"]["history_boundary_date"])
+        self.assertIsNone(res_sync_flip["evidence"]["history_boundary_source"])
+
+        # 5b. Sync warning flips incomplete AFTER screenshot capture -> clears boundary & fails closed
+        post_capture_sync_page = SimpleCutoffPage(
+            [
+                FakeMessage("Tin nhắn buổi học bình thường " * 3, "27/11/2026"),
+                FakeMessage("Trao đổi thông thường " * 3, "30/11/2026"),
+            ],
+            "Sử dụng Zalo PC để tìm tin nhắn trước ngày 16/11/2026. Tải Zalo PC",
+            sync_flip_on_check=16,
+        )
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_post_cap_sync = await scan_open_zalo_chat(
+                post_capture_sync_page,
+                job_id=71052,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="28/11/2026",
+                scan_target=target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+            )
+        self.assertEqual(res_post_cap_sync["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertEqual(
+            res_post_cap_sync["evidence"]["classifier_result"]["decision"],
+            "ZALO_SYNC_INCOMPLETE",
+        )
+        self.assertIsNone(res_post_cap_sync["evidence"]["history_boundary_date"])
+        self.assertIsNone(res_post_cap_sync["evidence"]["history_boundary_source"])
+
+        # 6. Cutoff date AFTER oldest_message_date (25/11 > 21/11) is rejected as inconsistent
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("services.zalo_scan_evidence.asyncio.sleep", new=AsyncMock()),
+        ):
+            res_inconsistent = await scan_open_zalo_chat(
+                SimpleCutoffPage(
+                    [
+                        FakeMessage("Tin nhắn cũ bình thường " * 3, "21/11/2026"),
+                        FakeMessage("Tin nhắn ngày học bình thường " * 3, "28/11/2026"),
+                    ],
+                    "Sử dụng Zalo PC để tìm tin nhắn trước ngày 25/11/2026. Tải Zalo PC",
+                ),
+                job_id=7106,
+                screenshots_dir=root,
+                group_name="MindX - VT-C4K-GB43",
+                actual_group_name="MindX - VT-C4K-GB43",
+                person="Teacher",
+                class_date_str="28/11/2026",
+                scan_target=target,
+                today=today,
+                ensure_not_cancelled=AsyncMock(),
+            )
+        self.assertIsNone(res_inconsistent["evidence"]["history_boundary_date"])
+        self.assertIsNone(res_inconsistent["evidence"]["history_boundary_source"])
 
 
 if __name__ == "__main__":

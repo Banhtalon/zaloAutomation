@@ -4,6 +4,22 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-11-30] — Khắc phục báo thiếu bằng chứng giả trên nhóm Zalo yên ắng: Layer A (giới hạn lịch sử Zalo Web) & Layer B (cửa sổ bám `BcnbScanTarget`) (`DEC-059`)
+
+- **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only `Neon XHigh` (`gemini-4-neon-xhigh`, `@verifier`, `#9`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]`, không thay đổi UI Dashboard theo yêu cầu Owner).
+- **Thay đổi Logic Quét & Bằng chứng Zalo (`4` tệp mã nguồn & test)**:
+  - `services/zalo_scan_evidence.py`:
+    - **Layer B**: Bổ sung `TARGET_EVIDENCE_LOOKBACK_DAYS = 2`; khi có `BcnbScanTarget` và không truyền `capture_window_start`, dùng `required_window_start = target.class_date - 2 ngày` kẹp `<= required_window_end` theo `.date()` (an toàn naive/aware), giữ nguyên `_required_window_start` cho luồng legacy và `capture_window_start` cho canary.
+    - **Layer A**: Thêm `parse_zalo_history_cutoff_date` (NFC, case-insensitive, chỉ khớp `"Sử dụng Zalo PC để tìm tin nhắn trước ngày DD/MM/YYYY"`, từ chối thanh quảng bá đầu trang, ngày sai/tương lai/xung đột) và `_detect_zalo_history_cutoff_date` (fail-closed khi thiếu đồng bộ, chạy qua `page.evaluate` giới hạn trong `#messageView*`/`#chatView`, loại trừ `[data-component="bubble-message"]`, `header`, ô soạn thảo, sidebar và phần tử ẩn nhưng giữ hỗ trợ pill cuộn vượt mép trên sau `"Xem thêm"`, `0` log/lưu raw text).
+    - **Vòng cuộn & hậu kiểm**: Dừng sớm vòng cuộn sau `2` lần quan sát ổn định `(len, oldest_iso, cutoff_iso)` khi tường lịch sử thỏa cửa sổ (giữ nguyên trần `EvidenceBoundsExceeded` / `message_cap_reached`); tái kiểm tra sync sau cuộn và sau chụp ảnh; ghép `history_boundary_date` vào `detect_history_gap` và giữ fail-closed khi `oldest_message_date > target_date`.
+  - `services/zalo_evidence.py`: Thêm `HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF = "zalo_web_cutoff_banner"`, tham số tùy chọn `history_boundary_date` / `history_boundary_source` trên `build_scan_result` kèm kiểm tra allowlist + `<= oldest_message_date` + `<= required_window_end`, tính `effective_oldest_date = min(oldest, verified_boundary)` và bảo toàn nguyên vẹn toàn bộ rào chắn fail-closed hiện có.
+  - `tests/test_zalo_evidence.py`, `tests/test_zalo_scan_evidence.py`: Bổ sung `9` bài test mới (kèm mở rộng `NodeDomPage`) phủ Layer B (tái hiện `Job #624`, clamping, legacy/canary), parser Layer A, chống giả mạo DOM, dừng cuộn sớm, tải chưa ổn định, biên `oldest == target_date` vs `oldest > target_date`, lớp 3 tuần tuổi, mất đồng bộ giữa chừng và `0` rò rỉ text banner.
+- **Bằng chứng kiểm chứng (`[FULL GATE]`)**:
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`802/802`** regression tests `OK` trong `302.381s`, branch coverage **`80.6%`** toàn repo, `services/zalo_evidence.py` **`93.9%`**, `services/zalo_scan_evidence.py` **`88.8%`**, Ruff `0`, Mypy `0` trên `80` source files, `PHASE 9A QUALITY PASS` `secrets=0`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=8 handlers=49 behavior=14`, `compileall` `exit 0`).
+  - Targeted + canary (`@verifier` `#9`): `92/92 OK` (`157.604s`), `ruff`/`mypy`/`git diff --check` đều `exit 0`.
+
+---
+
 ## [2026-11-30] — Gỡ bỏ hoàn toàn bộ QQ AI Workflow v10 & cầu nối MCP/bridge (`gemini-3.8-flash-high`) (`DEC-058`)
 
 - **Phân loại luồng**: `[FAST-TRACK]` (`DEC-047`, không chỉnh sửa mã nguồn ứng dụng, trình duyệt, BCNB, DB hay bảo mật/PII) kèm kiểm chứng mở rộng toàn bộ `.\CHECK_QUALITY.ps1 -Isolated`.

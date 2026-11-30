@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from services.zalo_evidence import (
+    HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF,
     INSUFFICIENT_EVIDENCE,
     LESSON_14_EXEMPTION,
     NOT_FOUND_VERIFIED,
@@ -171,6 +172,126 @@ class ZaloEvidenceTests(unittest.TestCase):
             "VT-C4K-PTI08",
         )
         self.assertEqual(get_evidence_reference(exempted), (None, None))
+
+    def test_verified_history_boundary_satisfies_window_and_persists_metadata(self):
+        payload = dict(self.base)
+        payload["required_window_start"] = datetime(2026, 11, 26, 0, 0)
+        payload["required_window_end"] = datetime(2026, 11, 30, 12, 0)
+        payload["oldest_message_date"] = datetime(2026, 11, 27, 0, 0)
+        payload["newest_message_date"] = datetime(2026, 11, 30, 0, 0)
+        payload["history_boundary_date"] = datetime(2026, 11, 16, 0, 0)
+        payload["history_boundary_source"] = HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF
+
+        result = build_scan_result(**payload)
+        self.assertEqual(result["evidence_state"], NOT_FOUND_VERIFIED)
+        self.assertEqual(result["evidence"]["history_boundary_date"], "2026-11-16")
+        self.assertEqual(
+            result["evidence"]["history_boundary_source"],
+            HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF,
+        )
+
+    def test_history_boundary_after_required_window_start_still_fails_closed(self):
+        payload = dict(self.base)
+        payload["required_window_start"] = datetime(2026, 11, 3, 0, 0)
+        payload["required_window_end"] = datetime(2026, 11, 30, 12, 0)
+        payload["oldest_message_date"] = datetime(2026, 11, 21, 0, 0)
+        payload["newest_message_date"] = datetime(2026, 11, 30, 0, 0)
+        payload["history_boundary_date"] = datetime(2026, 11, 16, 0, 0)
+        payload["history_boundary_source"] = HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF
+
+        result = build_scan_result(**payload)
+        self.assertEqual(result["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIn("Chưa tải đủ", result["status_detail"])
+        self.assertEqual(result["evidence"]["history_boundary_date"], "2026-11-16")
+        self.assertEqual(
+            result["evidence"]["history_boundary_source"],
+            HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF,
+        )
+
+    def test_unallowlisted_or_inconsistent_history_boundary_fails_closed(self):
+        base_payload = dict(self.base)
+        base_payload["required_window_start"] = datetime(2026, 11, 26, 0, 0)
+        base_payload["required_window_end"] = datetime(2026, 11, 30, 12, 0)
+        base_payload["oldest_message_date"] = datetime(2026, 11, 27, 0, 0)
+        base_payload["newest_message_date"] = datetime(2026, 11, 30, 0, 0)
+
+        # 1. Unallowlisted source
+        bad_source = build_scan_result(
+            **base_payload,
+            history_boundary_date=datetime(2026, 11, 16, 0, 0),
+            history_boundary_source="untrusted_source",
+        )
+        self.assertEqual(bad_source["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIn("Chưa tải đủ", bad_source["status_detail"])
+        self.assertIsNone(bad_source["evidence"]["history_boundary_date"])
+        self.assertIsNone(bad_source["evidence"]["history_boundary_source"])
+
+        # 2. Boundary after oldest_message_date
+        after_oldest = build_scan_result(
+            **base_payload,
+            history_boundary_date=datetime(2026, 11, 28, 0, 0),
+            history_boundary_source=HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF,
+        )
+        self.assertEqual(after_oldest["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIsNone(after_oldest["evidence"]["history_boundary_date"])
+        self.assertIsNone(after_oldest["evidence"]["history_boundary_source"])
+
+        # 3. Boundary after required_window_end
+        after_end_payload = dict(
+            base_payload,
+            oldest_message_date=datetime(2026, 12, 2, 0, 0),
+            newest_message_date=datetime(2026, 12, 2, 0, 0),
+            history_boundary_date=datetime(2026, 12, 1, 0, 0),
+            history_boundary_source=HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF,
+        )
+        after_end = build_scan_result(**after_end_payload)
+        self.assertEqual(after_end["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIsNone(after_end["evidence"]["history_boundary_date"])
+        self.assertIsNone(after_end["evidence"]["history_boundary_source"])
+
+        # 4. Missing source (None)
+        missing_source = build_scan_result(
+            **base_payload,
+            history_boundary_date=datetime(2026, 11, 16, 0, 0),
+            history_boundary_source=None,
+        )
+        self.assertEqual(missing_source["evidence_state"], INSUFFICIENT_EVIDENCE)
+        self.assertIsNone(missing_source["evidence"]["history_boundary_date"])
+
+    def test_verified_history_boundary_still_enforces_other_negative_invariants(self):
+        base_payload = dict(self.base)
+        base_payload["required_window_start"] = datetime(2026, 11, 26, 0, 0)
+        base_payload["required_window_end"] = datetime(2026, 11, 30, 12, 0)
+        base_payload["oldest_message_date"] = datetime(2026, 11, 27, 0, 0)
+        base_payload["newest_message_date"] = datetime(2026, 11, 30, 0, 0)
+        base_payload["history_boundary_date"] = datetime(2026, 11, 16, 0, 0)
+        base_payload["history_boundary_source"] = HISTORY_BOUNDARY_SOURCE_ZALO_WEB_CUTOFF
+
+        # Missing oldest image
+        no_oldest = dict(base_payload, images=dict(self.base["images"], oldest=None))
+        self.assertEqual(build_scan_result(**no_oldest)["evidence_state"], INSUFFICIENT_EVIDENCE)
+
+        # Missing ui_date_text on oldest image
+        no_ui_date = dict(
+            base_payload,
+            images=dict(self.base["images"], oldest={"path": "/oldest.png", "sha256": "B"}),
+        )
+        self.assertEqual(build_scan_result(**no_ui_date)["evidence_state"], INSUFFICIENT_EVIDENCE)
+
+        # Missing latest image
+        no_latest = dict(base_payload, images=dict(self.base["images"], latest=None))
+        self.assertEqual(build_scan_result(**no_latest)["evidence_state"], INSUFFICIENT_EVIDENCE)
+
+        # Unresolved date candidate
+        unresolved = dict(
+            base_payload,
+            classifier_result={
+                "report_found": False,
+                "evaluated_messages": 25,
+                "candidates": [{"decision": "TARGET_SESSION_AMBIGUOUS"}],
+            },
+        )
+        self.assertEqual(build_scan_result(**unresolved)["evidence_state"], INSUFFICIENT_EVIDENCE)
 
 
 if __name__ == "__main__":
