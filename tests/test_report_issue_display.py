@@ -657,6 +657,91 @@ class ReportIssueDisplayTests(unittest.TestCase):
         red_l14 = [item for item, style in zip(parsed_l14.items, parsed_l14.styles) if "#dc2626" in style]
         self.assertEqual(red_l14, [])
 
+    def test_manager_report_table_layout_badges_colors_fallback_and_summary_breakdown(
+        self,
+    ) -> None:
+        rows = [
+            {
+                "class_code": "VT-JSI13-HB",
+                "teacher": "Giảng viên A (1 lỗi trễ tháng này)",
+                "lesson": "1",
+                "class_date": "29/11/2026",
+                "zalo_status": "❌ Chưa nhận xét",
+                "evidence_state": "NOT_FOUND_VERIFIED",
+                "lms_attendance": {"status": "VERIFIED", "attended_count": 5, "absent_count": 0},
+                "lms_comments": {"status": "MISSING", "submitted_count": 0},
+                "lms_quality_issues": [
+                    {"code": "LMS_QUALITY_FAIL", "severity": "FAIL", "text": "[LMS] Chưa NX (5/5)"},
+                    {"code": "LMS_SUMMARY_NOTE", "severity": "NOTE", "text": "[LMS] Chưa có nội dung bài"},
+                ],
+            },
+            {
+                "class_code": "VT-C4K-SI26",
+                "teacher": "Giảng viên B (2 lỗi trễ tháng này)",
+                "lesson": "2",
+                "class_date": "28/11/2026",
+                "zalo_status": "❌ Chưa nhận xét",
+                "evidence_state": "NOT_FOUND_VERIFIED",
+                "lms_attendance": {"status": "VERIFIED", "attended_count": 7, "absent_count": 0},
+                "lms_comments": {"status": "COMPLETE", "submitted_count": 7},
+                "lms_quality_issues": [],
+            },
+            {
+                "class_code": "VT-ROB-ARMI14",
+                "teacher": "Giảng viên <C>",
+                "lesson": "3",
+                "class_date": "29/11/2026",
+                "zalo_status": "❌ Chưa nhận xét",
+                "evidence_state": "NOT_FOUND_VERIFIED",
+                "lms_attendance": {
+                    "status": "VERIFIED",
+                    "attended_count": 5,
+                    "absent_count": 1,
+                    "exempt_count": 1,
+                },
+                "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+                "lms_quality_issues": [],
+            },
+        ]
+        pkg = build_failed_classes_email_package(
+            week=48,
+            year=2026,
+            failed_rows=rows,
+            total_rows_count=25,
+            selected_job_id=624,
+            recipients=["quangda@mindx.net.vn"],
+        )
+        html_tbl = pkg["html_table"]
+        html_body = pkg["html_body"]
+
+        # 1. Explicit balanced column widths
+        self.assertIn("<colgroup>", html_tbl)
+        for pct in ('width="4%"', 'width="13%"', 'width="5%"', 'width="9%"', 'width="17%"', 'width="19%"', 'width="20%"'):
+            self.assertIn(pct, html_tbl)
+
+        # 2. Teacher late-count badges & HTML escaping
+        self.assertIn("background:#fef3c7;color:#b45309", html_tbl)
+        self.assertIn("⏱ 1 lỗi trễ tháng này", html_tbl)
+        self.assertIn("background:#fee2e2;color:#b91c1c", html_tbl)
+        self.assertIn("⏱ 2 lỗi trễ tháng này", html_tbl)
+        self.assertIn("Giảng viên &lt;C&gt;", html_tbl)
+
+        # 3. Completed LMS status rendered green, dual-fail row highlighted (#fff5f5, never #fef2f2)
+        self.assertIn('<span style="color:#15803d;font-weight:600;">✅ Đã nhận xét 7/7 HS đi học</span>', html_tbl)
+        self.assertIn("background:#fff5f5;", html_tbl)
+        self.assertIn("border-left:3px solid #dc2626;", html_tbl)
+        self.assertNotIn("background:#fef2f2", html_tbl)
+
+        # 4. Missing-Zalo row with empty issue_description gets explicit red fallback bullet instead of blank dash
+        self.assertEqual(html_tbl.count("[Zalo] Chưa gửi nhận xét"), 2)
+
+        # 5. Summary breakdown in HTML & text
+        self.assertIn("Thiếu Zalo: 3", html_body)
+        self.assertIn("Thiếu LMS: 1", html_body)
+        self.assertIn("Thiếu cả hai: 1", html_body)
+        self.assertIn("Thiếu nội dung bài: 1", html_body)
+        self.assertIn("Thiếu Zalo: 3 · Thiếu LMS: 1 · Thiếu cả hai: 1 · Thiếu nội dung bài: 1", pkg["text_body"])
+
 
 if __name__ == "__main__":
     unittest.main()

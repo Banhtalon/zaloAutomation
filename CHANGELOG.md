@@ -4,6 +4,20 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-01] — Nâng cấp bố cục, màu sắc & thống kê phân loại bảng Email Báo cáo Quản lý
+
+- **Phân loại luồng**: `[FAST-TRACK]` (`DEC-047`, chỉ chỉnh định dạng HTML/text email trong `services/report_email_service.py` + unit test; không chạm trình duyệt, ghi BCNB/Teaching, DB schema hay bảo mật/PII).
+- **Thay đổi Định dạng Email Quản lý (`services/report_email_service.py`, `tests/test_report_issue_display.py`)**:
+  - **Cân đối độ rộng 8 cột**: Bổ sung `<colgroup>` và `width="XX%"` trên `<th>` theo tỷ lệ `4% / 13% / 5% / 9% / 17% / 13% / 19% / 20%` (`STT / Mã lớp / Buổi / Ngày học / Giảng viên / NX Zalo / NX LMS / Mô tả vấn đề`), khắc phục tình trạng cột `Giảng viên` quá rộng làm ép chữ rớt dòng ở `NX Zalo`, `NX LMS` và `Mô tả vấn đề`.
+  - **Nhãn nhắc số lỗi trễ giảng viên (`_render_teacher_cell_html`)**: Tách phần `(N lỗi trễ tháng này)` xuống dòng gọn bên dưới tên giảng viên dưới dạng nhãn màu (`#fef3c7`/`#b45309` cho 1 lỗi, `#fee2e2`/`#b91c1c` cho ≥ 2 lỗi, thoát HTML an toàn chống XSS).
+  - **Phân cấp màu sắc trực quan**: Tô xanh lá đậm (`#15803d`) cho trạng thái `✅ Đã nhận xét...`, giữ nguyên tô đỏ đậm (`#dc2626`) cho `❌` (`DEC-046`/`DEC-056`), tô nền đỏ thật nhạt `#fff5f5` kèm viền trái đỏ `#dc2626` cho dòng thiếu đồng thời cả Zalo và LMS, và hiển thị gạch đầu dòng đỏ `[Zalo] Chưa gửi nhận xét` / `[LMS] Chưa hoàn tất nhận xét` thay cho dấu `—` khi cột `Mô tả vấn đề` trống.
+  - **Khung tóm tắt phân loại đầu báo cáo (`_compute_nx_failure_breakdown`)**: Tách rõ `Thiếu Zalo`, `Thiếu LMS`, `Thiếu cả hai` và `Thiếu nội dung bài` bằng các thẻ màu gọn trong `html_body` (kèm dòng chú thích nền đỏ nhạt khi có lớp thiếu cả hai) và đồng bộ trên `text_body` (giữ nguyên độ dài URL Gmail `MAX_GMAIL_COMPOSE_URL_LEN`).
+- **Bằng chứng kiểm chứng (`[FAST-TRACK]`)**:
+  - Targeted unit tests: `tests.test_report_issue_display`, `tests.test_attendance_reporting`, `tests.test_report_status` (`34/34 OK`) + `tests.test_lms_quality_service`, `tests.test_api_routes_unit` (`68/68 OK`) — tổng **`102/102 OK`**.
+  - Static & diff check: `ruff check` (`All checks passed!`), `mypy services/report_email_service.py` (`Success: no issues found`), `git diff --check` (`exit 0`), kiểm tra trực quan bản kết xuất HTML trên Chromium thật.
+
+---
+
 ## [2026-11-30] — Khắc phục báo thiếu bằng chứng giả trên nhóm Zalo yên ắng: Layer A (giới hạn lịch sử Zalo Web) & Layer B (cửa sổ bám `BcnbScanTarget`) (`DEC-059`)
 
 - **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only `Neon XHigh` (`gemini-4-neon-xhigh`, `@verifier`, `#9`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]`, không thay đổi UI Dashboard theo yêu cầu Owner).

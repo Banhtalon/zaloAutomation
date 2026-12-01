@@ -57,6 +57,20 @@ EMAIL_TABLE_HEADERS: tuple[str, ...] = (
     "NX LMS",
     "Mô tả vấn đề (TE/TF/QC)",
 )
+_EMAIL_TABLE_COL_SPECS: tuple[tuple[str, str], ...] = (
+    ("4%", "center"),   # STT
+    ("13%", "left"),    # Mã lớp
+    ("5%", "center"),   # Buổi
+    ("9%", "center"),   # Ngày học
+    ("17%", "left"),    # Giảng viên
+    ("13%", "left"),    # NX Zalo
+    ("19%", "left"),    # NX LMS
+    ("20%", "left"),    # Mô tả vấn đề (TE/TF/QC)
+)
+_TEACHER_LATE_SUFFIX_RE = re.compile(
+    r"^(.*?)\s*\((\d+)\s+(lỗi\s+trễ[^)]*)\)\s*$",
+    flags=re.IGNORECASE,
+)
 
 OWNER_TRIAL_EMAIL = "quangda@mindx.net.vn"
 MANAGER_EMAIL_ALLOWLIST: tuple[str, ...] = (
@@ -472,6 +486,58 @@ def _parse_iso_utc(raw_value: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _render_teacher_cell_html(teacher_text: str) -> str:
+    match = _TEACHER_LATE_SUFFIX_RE.match(teacher_text)
+    if not match:
+        return f'<span style="font-weight:600;color:#0f172a;">{html.escape(teacher_text)}</span>'
+    name_part = match.group(1).strip() or teacher_text
+    late_count = int(match.group(2))
+    late_label = f"{late_count} {match.group(3).strip()}"
+    if late_count >= 2:
+        badge_style = (
+            "display:inline-block;margin-top:3px;padding:1px 6px;border-radius:4px;"
+            "background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;"
+            "font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap;"
+        )
+    else:
+        badge_style = (
+            "display:inline-block;margin-top:3px;padding:1px 6px;border-radius:4px;"
+            "background:#fef3c7;color:#b45309;border:1px solid #fde68a;"
+            "font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap;"
+        )
+    return (
+        f'<div style="font-weight:600;color:#0f172a;line-height:1.35;">{html.escape(name_part)}</div>'
+        f'<div><span style="{badge_style}">⏱ {html.escape(late_label)}</span></div>'
+    )
+
+
+def _compute_nx_failure_breakdown(
+    prepared_nx_rows: list[dict[str, str]],
+) -> dict[str, int]:
+    zalo_missing = 0
+    lms_failed = 0
+    both_failed = 0
+    missing_content = 0
+    for item in prepared_nx_rows:
+        z_miss = item.get("is_zalo_missing") == "1"
+        l_fail = item.get("is_lms_failed") == "1"
+        if z_miss:
+            zalo_missing += 1
+        if l_fail:
+            lms_failed += 1
+        if z_miss and l_fail:
+            both_failed += 1
+        issue_low = str(item.get("issue_description") or "").lower()
+        if "chưa có nội dung bài" in issue_low or "chưa ghi nội dung bài học" in issue_low:
+            missing_content += 1
+    return {
+        "zalo_missing": zalo_missing,
+        "lms_failed": lms_failed,
+        "both_failed": both_failed,
+        "missing_content": missing_content,
+    }
+
+
 def _build_html_rows_table(
     prepared_rows: list[dict[str, str]],
     *,
@@ -479,7 +545,10 @@ def _build_html_rows_table(
 ) -> str:
     html_rows: list[str] = []
     for row_idx, item in enumerate(prepared_rows):
-        row_bg = "#ffffff" if row_idx % 2 == 0 else "#f8fafc"
+        is_zalo_missing = item.get("is_zalo_missing") == "1"
+        is_lms_failed = item.get("is_lms_failed") == "1"
+        is_both_failed = is_zalo_missing and is_lms_failed
+        row_bg = "#fff5f5" if is_both_failed else ("#ffffff" if row_idx % 2 == 0 else "#f8fafc")
         cells = [
             item["stt"],
             sanitize_csv_cell(item["class_code"]) or "—",
@@ -490,59 +559,106 @@ def _build_html_rows_table(
             sanitize_csv_cell(item["lms_status"]) or "—",
             sanitize_csv_cell(item["issue_description"]) or "—",
         ]
-        is_zalo_missing = item.get("is_zalo_missing") == "1"
-        is_lms_failed = item.get("is_lms_failed") == "1"
         td_parts: list[str] = []
         for col_i, cell in enumerate(cells):
             extra_style = ""
             cell_html = html.escape(cell)
             if col_i == 0:
-                extra_style = "text-align:center;font-weight:600;color:#475569;"
+                if is_both_failed:
+                    extra_style = (
+                        "text-align:center;font-weight:700;color:#dc2626;"
+                        "border-left:3px solid #dc2626;white-space:nowrap;"
+                    )
+                else:
+                    extra_style = "text-align:center;font-weight:600;color:#475569;white-space:nowrap;"
             elif col_i == 1:
                 extra_style = "font-weight:700;color:#0f172a;white-space:nowrap;"
             elif col_i in (2, 3):
-                extra_style = "text-align:center;white-space:nowrap;"
+                extra_style = "text-align:center;color:#334155;white-space:nowrap;"
+            elif col_i == 4:
+                extra_style = "color:#0f172a;line-height:1.4;"
+                cell_html = _render_teacher_cell_html(cell)
             elif col_i == 5 and is_zalo_missing:
                 extra_style = "color:#dc2626;font-weight:700;"
                 cell_html = f'<span style="color:#dc2626;font-weight:700;">{cell_html}</span>'
             elif col_i == 6 and is_lms_failed:
                 extra_style = "color:#dc2626;font-weight:700;"
                 cell_html = f'<span style="color:#dc2626;font-weight:700;">{cell_html}</span>'
-            elif col_i == 7 and cell != "—":
-                extra_style = "color:#334155;font-weight:400;line-height:1.6;"
-                issue_items: list[str] = []
-                for issue in _split_display_issues(cell):
-                    issue_style = "margin:0 0 6px;"
-                    code = issue_code(issue)
-                    if re.match(
-                        r"^\[Zalo\]\s*Chưa\s+(?:gửi|nhận\s+xét|báo\s+cáo)",
-                        issue,
-                        flags=re.IGNORECASE,
-                    ) or re.match(
-                        r"^\[LMS\]\s*(?:Chưa\s+(?:(?:có\s+)?(?:NX|nhận\s+xét)|điểm\s+danh)|Thiếu\s+nhận\s+xét)",
-                        issue,
-                        flags=re.IGNORECASE,
-                    ):
-                        issue_style += "color:#dc2626;font-weight:600;"
-                    elif code in {
-                        ISSUE_CODE_LMS_SPCK_MISSING,
-                        ISSUE_CODE_LMS_SPCK_COMMENT_MISSING,
-                    }:
-                        issue_style += "color:#b45309;font-weight:600;"
-                    issue_items.append(f'<li style="{issue_style}">{html.escape(issue)}</li>')
-                cell_html = '<ul style="margin:0;padding-left:18px;">' + "".join(issue_items) + "</ul>"
+            elif col_i in (5, 6):
+                if cell.startswith("✅"):
+                    extra_style = "color:#15803d;font-weight:600;"
+                    cell_html = f'<span style="color:#15803d;font-weight:600;">{cell_html}</span>'
+                elif cell.startswith(("⚠️", "⚠", "🟡")):
+                    extra_style = "color:#b45309;font-weight:600;"
+                    cell_html = f'<span style="color:#b45309;font-weight:600;">{cell_html}</span>'
+                elif cell.startswith("⏳"):
+                    extra_style = "color:#475569;font-weight:600;"
+                    cell_html = f'<span style="color:#475569;font-weight:600;">{cell_html}</span>'
+            elif col_i == 7:
+                if cell != "—":
+                    extra_style = "color:#334155;font-weight:400;line-height:1.5;"
+                    issues_list = _split_display_issues(cell)
+                    issue_items: list[str] = []
+                    for issue_idx, issue in enumerate(issues_list):
+                        margin_css = "margin:0;" if issue_idx == len(issues_list) - 1 else "margin:0 0 4px;"
+                        issue_style = margin_css
+                        code = issue_code(issue)
+                        if re.match(
+                            r"^\[Zalo\]\s*Chưa\s+(?:gửi|nhận\s+xét|báo\s+cáo)",
+                            issue,
+                            flags=re.IGNORECASE,
+                        ) or re.match(
+                            r"^\[LMS\]\s*(?:Chưa\s+(?:(?:có\s+)?(?:NX|nhận\s+xét)|điểm\s+danh)|Thiếu\s+nhận\s+xét)",
+                            issue,
+                            flags=re.IGNORECASE,
+                        ):
+                            issue_style += "color:#dc2626;font-weight:600;"
+                        elif code in {
+                            ISSUE_CODE_LMS_SPCK_MISSING,
+                            ISSUE_CODE_LMS_SPCK_COMMENT_MISSING,
+                        }:
+                            issue_style += "color:#b45309;font-weight:600;"
+                        issue_items.append(f'<li style="{issue_style}">{html.escape(issue)}</li>')
+                    cell_html = '<ul style="margin:0;padding-left:16px;">' + "".join(issue_items) + "</ul>"
+                elif is_zalo_missing or is_lms_failed:
+                    extra_style = "color:#334155;font-weight:400;line-height:1.5;"
+                    fallback_issues: list[str] = []
+                    if is_zalo_missing:
+                        fallback_issues.append("[Zalo] Chưa gửi nhận xét")
+                    if is_lms_failed:
+                        fallback_issues.append("[LMS] Chưa hoàn tất nhận xét")
+                    fb_items = [
+                        (
+                            f'<li style="margin:{"0" if fb_i == len(fallback_issues) - 1 else "0 0 4px"};'
+                            f'color:#dc2626;font-weight:600;">{html.escape(fb_text)}</li>'
+                        )
+                        for fb_i, fb_text in enumerate(fallback_issues)
+                    ]
+                    cell_html = '<ul style="margin:0;padding-left:16px;">' + "".join(fb_items) + "</ul>"
+                else:
+                    extra_style = "text-align:center;color:#94a3b8;"
+                    cell_html = '<span style="color:#94a3b8;">—</span>'
             td_parts.append(
-                f'<td style="border:1px solid #cbd5e1;padding:7px 10px;font-size:13px;vertical-align:top;background:{row_bg};{extra_style}">'
+                f'<td style="border:1px solid #cbd5e1;padding:8px 10px;font-size:13px;line-height:1.45;vertical-align:top;background:{row_bg};{extra_style}">'
                 f"{cell_html}</td>"
             )
         html_rows.append(f"<tr>{''.join(td_parts)}</tr>")
 
+    colgroup_html = (
+        "<colgroup>"
+        + "".join(f'<col style="width:{col_w};">' for col_w, _align in _EMAIL_TABLE_COL_SPECS)
+        + "</colgroup>"
+    )
     th_html = "".join(
-        f'<th style="border:1px solid {header_bg};background:{header_bg};color:#ffffff;padding:8px 10px;font-size:12px;text-align:left;">{html.escape(header)}</th>'
-        for header in EMAIL_TABLE_HEADERS
+        f'<th width="{col_w}" style="width:{col_w};border:1px solid {header_bg};background:{header_bg};color:#ffffff;'
+        f'padding:9px 10px;font-size:12px;font-weight:700;text-align:{col_align};white-space:nowrap;">'
+        f"{html.escape(header)}</th>"
+        for header, (col_w, col_align) in zip(EMAIL_TABLE_HEADERS, _EMAIL_TABLE_COL_SPECS)
     )
     return (
-        '<table style="border-collapse:collapse;width:100%;max-width:1120px;margin-top:12px;font-family:Inter,Segoe UI,Arial,sans-serif;">'
+        '<table style="border-collapse:collapse;table-layout:auto;width:100%;max-width:1120px;margin-top:12px;'
+        'font-family:Inter,Segoe UI,Arial,sans-serif;">'
+        f"{colgroup_html}"
         f"<thead><tr>{th_html}</tr></thead>"
         f"<tbody>{''.join(html_rows)}</tbody>"
         "</table>"
@@ -706,12 +822,27 @@ def build_failed_classes_email_package(
         url_compact_lines.append("Lưu ý SPCK:")
         url_compact_lines.extend(spck_url)
 
+    nx_breakdown = _compute_nx_failure_breakdown(prepared_nx_rows)
+    breakdown_parts: list[str] = []
+    if nx_failed_count > 0:
+        if nx_breakdown["zalo_missing"] > 0:
+            breakdown_parts.append(f"Thiếu Zalo: {nx_breakdown['zalo_missing']}")
+        if nx_breakdown["lms_failed"] > 0:
+            breakdown_parts.append(f"Thiếu LMS: {nx_breakdown['lms_failed']}")
+        if nx_breakdown["both_failed"] > 0:
+            breakdown_parts.append(f"Thiếu cả hai: {nx_breakdown['both_failed']}")
+        if nx_breakdown["missing_content"] > 0:
+            breakdown_parts.append(f"Thiếu nội dung bài: {nx_breakdown['missing_content']}")
+    breakdown_text_suffix = (
+        f" — {' · '.join(breakdown_parts)}" if breakdown_parts else ""
+    )
+
     header_lines = [
         "Kính gửi Quản lý,",
         "",
         f"Hệ thống Zalo & BCNB Automation gửi báo cáo danh sách các lớp lỗi/chưa hoàn tất trong Tuần W{safe_week:02d}/{safe_year}{job_suffix}{badge_suffix}:",
         f"- Tổng số buổi học trong kỳ: {total_count} ({total_classes_count} lớp)",
-        f"- Số buổi học lỗi nhận xét (Zalo / LMS): {nx_failed_count} ({nx_failed_classes_count} lớp)",
+        f"- Số buổi học lỗi nhận xét (Zalo / LMS): {nx_failed_count} ({nx_failed_classes_count} lớp){breakdown_text_suffix}",
     ]
     if spck_only_count > 0:
         header_lines.append(
@@ -777,24 +908,68 @@ def build_failed_classes_email_package(
             + _build_html_rows_table(prepared_spck_rows, header_bg="#78350f")
         )
     html_table = "".join(html_table_parts)
+    html_breakdown_badges: list[str] = []
+    if nx_failed_count > 0:
+        if nx_breakdown["zalo_missing"] > 0:
+            html_breakdown_badges.append(
+                '<span style="display:inline-block;margin:4px 6px 0 0;padding:2px 8px;border-radius:4px;'
+                'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;">'
+                f'Thiếu Zalo: {nx_breakdown["zalo_missing"]}</span>'
+            )
+        if nx_breakdown["lms_failed"] > 0:
+            html_breakdown_badges.append(
+                '<span style="display:inline-block;margin:4px 6px 0 0;padding:2px 8px;border-radius:4px;'
+                'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;">'
+                f'Thiếu LMS: {nx_breakdown["lms_failed"]}</span>'
+            )
+        if nx_breakdown["both_failed"] > 0:
+            html_breakdown_badges.append(
+                '<span style="display:inline-block;margin:4px 6px 0 0;padding:2px 8px;border-radius:4px;'
+                'background:#fecaca;color:#991b1b;font-size:12px;font-weight:700;">'
+                f'Thiếu cả hai: {nx_breakdown["both_failed"]}</span>'
+            )
+        if nx_breakdown["missing_content"] > 0:
+            html_breakdown_badges.append(
+                '<span style="display:inline-block;margin:4px 6px 0 0;padding:2px 8px;border-radius:4px;'
+                'background:#e2e8f0;color:#334155;font-size:12px;font-weight:600;">'
+                f'Thiếu nội dung bài: {nx_breakdown["missing_content"]}</span>'
+            )
+    html_breakdown_div = (
+        '<div style="margin-top:4px;">' + "".join(html_breakdown_badges) + "</div>"
+        if html_breakdown_badges
+        else ""
+    )
     spck_summary_li = (
-        f'<li>Lưu ý chưa hoàn tất SPCK trên LMS (không tính lỗi NX): '
+        f'<li style="margin:4px 0 0;">Lưu ý chưa hoàn tất SPCK trên LMS (không tính lỗi NX): '
         f'<strong style="color:#b45309;">{spck_only_count}</strong> ({spck_only_classes_count} lớp)</li>'
         if spck_only_count > 0
         else ""
     )
+    dual_fail_legend_html = (
+        '<p style="margin:8px 0 0;font-size:12px;color:#64748b;">'
+        '<span style="display:inline-block;width:10px;height:10px;background:#fff5f5;'
+        'border:1px solid #fca5a5;border-left:3px solid #dc2626;vertical-align:middle;margin-right:6px;"></span>'
+        "Dòng nền đỏ nhạt: lớp thiếu đồng thời cả NX Zalo và NX LMS (ưu tiên xử lý trước).</p>"
+        if nx_breakdown["both_failed"] > 0
+        else ""
+    )
     html_body = (
-        '<div style="font-family:Inter,Segoe UI,Arial,sans-serif;color:#0f172a;line-height:1.5;">'
-        f"<p>Kính gửi Quản lý,</p>"
-        f"<p>Hệ thống <strong>MindX Zalo &amp; BCNB Automation</strong> gửi báo cáo danh sách các lớp lỗi/chưa hoàn tất trong "
+        '<div style="font-family:Inter,Segoe UI,Arial,sans-serif;color:#0f172a;line-height:1.5;font-size:14px;">'
+        "<p style=\"margin:0 0 8px;\">Kính gửi Quản lý,</p>"
+        f'<p style="margin:0 0 10px;">Hệ thống <strong>MindX Zalo &amp; BCNB Automation</strong> gửi báo cáo danh sách các lớp lỗi/chưa hoàn tất trong '
         f"<strong>Tuần W{safe_week:02d}/{safe_year}{html.escape(job_suffix)}{html.escape(badge_suffix)}</strong>:</p>"
-        "<ul>"
-        f"<li>Tổng số buổi học trong kỳ: <strong>{total_count}</strong> ({total_classes_count} lớp)</li>"
-        f'<li>Số buổi học lỗi nhận xét (Zalo / LMS): <strong style="color:#dc2626;">{nx_failed_count}</strong> ({nx_failed_classes_count} lớp)</li>'
+        '<div style="background:#f8fafc;border:1px solid #cbd5e1;border-left:4px solid #0f172a;border-radius:6px;'
+        'padding:10px 14px;margin:0 0 12px;max-width:1120px;box-sizing:border-box;">'
+        '<ul style="margin:0;padding-left:18px;">'
+        f'<li style="margin:0 0 4px;">Tổng số buổi học trong kỳ: <strong>{total_count}</strong> ({total_classes_count} lớp)</li>'
+        f'<li style="margin:0;">Số buổi học lỗi nhận xét (Zalo / LMS): <strong style="color:#dc2626;">{nx_failed_count}</strong> ({nx_failed_classes_count} lớp)'
+        f"{html_breakdown_div}</li>"
         f"{spck_summary_li}"
         "</ul>"
+        "</div>"
+        f"{dual_fail_legend_html}"
         f"{html_table}"
-        "<p style=\"margin-top:16px;font-size:12px;color:#475569;\">Trân trọng,<br>MindX Zalo &amp; BCNB Automation</p>"
+        '<p style="margin-top:16px;font-size:12px;color:#475569;">Trân trọng,<br>MindX Zalo &amp; BCNB Automation</p>'
         "</div>"
     )
 
