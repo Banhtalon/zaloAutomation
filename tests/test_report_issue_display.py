@@ -171,7 +171,7 @@ class ReportIssueDisplayTests(unittest.TestCase):
             "lesson": "13",
             "class_date": "04/11/2026",
             "zalo_status": "✅ Đã nộp – Có minh chứng",
-            "lms_status": "✅ Đã nhận xét 4/4 HS đi học · 1 HS nghỉ miễn",
+            "lms_status": "✅ Đã nhận xét 4/4 HS đi học",
             "lms_quality_issues": [
                 {
                     "code": "LMS_SUMMARY_NOTE",
@@ -374,7 +374,7 @@ class ReportIssueDisplayTests(unittest.TestCase):
         warn_items = [item for item, style in zip(parsed.items, parsed.styles) if "#b45309" in style]
         self.assertEqual(
             red_items,
-            ["[LMS] Chưa NX (1/4)", "[Zalo] Chưa gửi báo cáo nhận xét trên nhóm Zalo"],
+            ["[Zalo] Chưa gửi báo cáo nhận xét trên nhóm Zalo", "[LMS] Chưa NX (1/4)"],
         )
         self.assertEqual(
             warn_items,
@@ -741,6 +741,168 @@ class ReportIssueDisplayTests(unittest.TestCase):
         self.assertIn("Thiếu cả hai: 1", html_body)
         self.assertIn("Thiếu nội dung bài: 1", html_body)
         self.assertIn("Thiếu Zalo: 3 · Thiếu LMS: 1 · Thiếu cả hai: 1 · Thiếu nội dung bài: 1", pkg["text_body"])
+        self.assertNotIn("HS nghỉ miễn", html_tbl)
+        self.assertNotIn("HS nghỉ miễn", pkg["csv_text"])
+
+    def test_report_priority_sorting_teaching_links_php_warning_sanitization_and_no_exempt_suffix(
+        self,
+    ) -> None:
+        from repositories.report_repository import filter_failed_weekly_summary_rows
+        from services.report_status import resolve_lms_status, resolve_spck_status, sanitize_teacher_display
+
+        php_noise = (
+            "Deprecated: htmlspecialchars(): Passing null to parameter #1 ($string) "
+            "of type string is deprecated in /home/kvsvncco/public_html/check_nhanxet.php on line 1222"
+        )
+        self.assertEqual(sanitize_teacher_display(php_noise), "Chưa phân công")
+        self.assertEqual(
+            sanitize_teacher_display(f"{php_noise} (1 lỗi trễ tháng này)"),
+            "Chưa phân công",
+        )
+        self.assertEqual(sanitize_teacher_display("Nguyễn Văn A"), "Nguyễn Văn A")
+
+        zalo_only_1 = {
+            "class_code": "VT-JSI13-HB",
+            "teacher": "Nguyễn Lưu Quỳnh Như (1 lỗi trễ tháng này)",
+            "lesson": "1",
+            "class_date": "29/11/2026",
+            "zalo_status": "❌ Chưa nhận xét",
+            "evidence_state": "NOT_FOUND_VERIFIED",
+            "lms_attendance": {"status": "VERIFIED", "attended_count": 5, "absent_count": 2},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+            "lms_spck": {"status": "COMPLETE", "submitted_count": 5, "attended_count": 5, "exempt_count": 2},
+            "lms_quality_issues": [],
+        }
+        lms_only_row = {
+            "class_code": "VT-C4K-LMS01",
+            "teacher": "Trần Minh Quân",
+            "lesson": "2",
+            "class_date": "28/11/2026",
+            "zalo_status": "✅ Đã nộp – Có minh chứng",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "lms_attendance": {"status": "VERIFIED", "attended_count": 6, "absent_count": 1},
+            "lms_comments": {"status": "MISSING", "submitted_count": 4},
+            "lms_quality_issues": [
+                {"code": "LMS_QUALITY_FAIL", "severity": "FAIL", "text": "[LMS] Chưa NX (2/6)"},
+            ],
+        }
+        review_row = {
+            "class_code": "VT-REV-01",
+            "teacher": "Giảng viên Review",
+            "lesson": "3",
+            "class_date": "28/11/2026",
+            "zalo_status": "⚠️ Không đủ bằng chứng – Cần kiểm tra thủ công",
+            "evidence_state": "INSUFFICIENT_EVIDENCE",
+            "lms_attendance": {"status": "VERIFIED", "attended_count": 5, "absent_count": 0},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+            "lms_quality_issues": [],
+        }
+        both_failed_1 = {
+            "class_code": "VT-C4K-SA28",
+            "teacher": "Đỗ Thị Thùy Trang (2 lỗi trễ tháng này)",
+            "lesson": "5",
+            "class_date": "29/11/2026",
+            "zalo_status": "❌ Chưa nhận xét",
+            "evidence_state": "NOT_FOUND_VERIFIED",
+            "lms_attendance": {"status": "VERIFIED", "attended_count": 5, "absent_count": 2},
+            "lms_comments": {"status": "MISSING", "submitted_count": 0},
+            "lms_quality_issues": [
+                {"code": "LMS_QUALITY_FAIL", "severity": "FAIL", "text": "[LMS] Chưa NX (5/5)"},
+            ],
+        }
+        both_failed_2_php = {
+            "class_code": "VT-C4K-GI35",
+            "teacher": php_noise,
+            "lesson": "7",
+            "class_date": "29/11/2026",
+            "zalo_status": "❌ Chưa nhận xét",
+            "evidence_state": "NOT_FOUND_VERIFIED",
+            "lms_attendance": {"status": "VERIFIED", "attended_count": 6, "absent_count": 0},
+            "lms_comments": {"status": "MISSING", "submitted_count": 0},
+            "lms_quality_issues": [
+                {"code": "LMS_QUALITY_FAIL", "severity": "FAIL", "text": "[LMS] Chưa NX (6/6)"},
+            ],
+        }
+        spck_only_row = {
+            "class_code": "VT-ROB-SPCK12",
+            "teacher": "Lê Hoàng Anh",
+            "lesson": "12",
+            "class_date": "29/11/2026",
+            "zalo_status": "✅ Đã nộp – Có minh chứng",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "lms_attendance": {"status": "VERIFIED", "attended_count": 4, "absent_count": 1},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 4},
+            "lms_spck": {"status": "MISSING", "submitted_count": 0, "attended_count": 4, "exempt_count": 1},
+            "lms_quality_issues": [
+                {"code": "LMS_SPCK_MISSING", "severity": "FAIL", "text": "[SPCK] Chưa nộp (0/4)"},
+            ],
+        }
+
+        # Verify no "HS nghỉ miễn" suffix anywhere
+        self.assertEqual(resolve_lms_status(zalo_only_1), "✅ Đã nhận xét 5/5 HS đi học")
+        self.assertEqual(resolve_spck_status(zalo_only_1), "SPCK 5/5 HS đi học")
+        self.assertEqual(resolve_lms_status(lms_only_row), "❌ Chưa nhận xét (thiếu 2/6 HS)")
+        self.assertEqual(resolve_lms_status(both_failed_1), "❌ Chưa nhận xét")
+
+        raw_input = [zalo_only_1, lms_only_row, review_row, spck_only_row, both_failed_1, both_failed_2_php]
+        filtered = filter_failed_weekly_summary_rows(raw_input)
+        self.assertEqual(
+            [r["class_code"] for r in filtered],
+            ["VT-C4K-SA28", "VT-C4K-GI35", "VT-JSI13-HB", "VT-C4K-LMS01", "VT-REV-01", "VT-ROB-SPCK12"],
+        )
+
+        pkg = build_failed_classes_email_package(
+            week=48,
+            year=2026,
+            failed_rows=raw_input,
+            total_rows_count=43,
+            selected_job_id=637,
+            recipients=["quangda@mindx.net.vn"],
+            bcnb_base_url="https://teachingmindx.top/check_nhanxet.php?week=1&year=2020",
+        )
+
+        # CSV row ordering matches priority (both_failed first, preserving relative order) & PHP warning sanitized
+        parsed_csv = list(csv.reader(io.StringIO(pkg["csv_text"].lstrip("\ufeff"))))
+        self.assertEqual(
+            [row[0] for row in parsed_csv[1:]],
+            ["VT-C4K-SA28", "VT-C4K-GI35", "VT-JSI13-HB", "VT-C4K-LMS01", "VT-REV-01", "VT-ROB-SPCK12"],
+        )
+        self.assertEqual(parsed_csv[2][1], "Chưa phân công")
+        self.assertNotIn("Deprecated:", pkg["csv_text"])
+        self.assertNotIn("HS nghỉ miễn", pkg["csv_text"])
+
+        # HTML table preserves exact sorted order & group anchors
+        html_tbl = pkg["html_table"]
+        html_body = pkg["html_body"]
+        pos_sa28 = html_tbl.index("VT-C4K-SA28")
+        pos_gi35 = html_tbl.index("VT-C4K-GI35")
+        pos_jsi13 = html_tbl.index("VT-JSI13-HB")
+        pos_lms01 = html_tbl.index("VT-C4K-LMS01")
+        pos_rev01 = html_tbl.index("VT-REV-01")
+        pos_spck = html_tbl.index("VT-ROB-SPCK12")
+        self.assertTrue(pos_sa28 < pos_gi35 < pos_jsi13 < pos_lms01 < pos_rev01 < pos_spck)
+
+        for anchor_id in ("group-both-failed", "group-zalo-only", "group-lms-only", "group-review", "group-spck-only"):
+            self.assertIn(f'id="{anchor_id}"', html_tbl)
+        self.assertIn('href="#group-both-failed"', html_body)
+        self.assertIn('href="#group-zalo-only"', html_body)
+        self.assertIn('href="#group-lms-only"', html_body)
+        self.assertIn('href="#group-spck-only"', html_body)
+
+        # Direction 2: Teaching week CTA button + clickable base teacher filter links (late suffix stripped)
+        week_url = "https://teachingmindx.top/check_nhanxet.php?week=48&year=2026"
+        self.assertIn(week_url, pkg["text_body"])
+        self.assertIn('href="https://teachingmindx.top/check_nhanxet.php?week=48&amp;year=2026"', html_body)
+        self.assertIn(
+            'href="https://teachingmindx.top/check_nhanxet.php?week=48&amp;year=2026&amp;instructor=Nguy%E1%BB%85n%20L%C6%B0u%20Qu%E1%BB%B3nh%20Nh%C6%B0"',
+            html_tbl,
+        )
+        self.assertNotIn("l%E1%BB%97i%20tr%E1%BB%85", html_tbl)
+        # PHP warning cell becomes plain "Chưa phân công" with NO broken instructor link
+        self.assertIn("Chưa phân công", html_tbl)
+        self.assertNotIn("Deprecated:", html_tbl)
+        self.assertNotIn("instructor=Ch%C6%B0a%20ph%C3%A2n%20c%C3%B4ng", html_tbl)
+        self.assertNotIn("HS nghỉ miễn", html_body)
 
 
 if __name__ == "__main__":

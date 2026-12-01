@@ -4,6 +4,24 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-01] — Ưu tiên sắp xếp lớp thiếu cả Zalo & LMS lên đầu báo cáo, gắn nút/link Teaching (Hướng 2), bỏ chuỗi `HS nghỉ miễn` & lọc lỗi PHP cột Giảng viên
+
+- **Phân loại luồng**: `[FAST-TRACK]` (`DEC-047`, chỉ chỉnh định dạng hiển thị/sắp xếp báo cáo Email/CSV/Dashboard và bộ test tương ứng; không chạm trình duyệt, thao tác ghi BCNB/Teaching, DB schema hay bảo mật/PII).
+- **Thay đổi Định dạng Báo cáo (`services/report_status.py`, `services/report_email_service.py`, `repositories/report_repository.py`, `static/js/jobs.js`)**:
+  - **Sắp xếp ưu tiên lớp lỗi lên trên cùng**: `build_failed_classes_email_package` và `filter_failed_weekly_summary_rows` (`failed_row_sort_priority` / `_nx_failure_sort_priority`) sắp xếp ổn định theo thứ tự: **Chưa làm cả Zalo & LMS** (`STT 1..k`) → **Chỉ thiếu Zalo** → **Chỉ thiếu LMS** → **Cần kiểm tra thủ công (`⚠️`)** → **Lưu ý SPCK**, đồng bộ hoàn toàn trên Email HTML, Email text và CSV lỗi (giữ nguyên thứ tự gốc bên trong từng nhóm).
+  - **Hướng 2 — Nút bấm & đường link trong Email Quản lý** (`_resolve_bcnb_week_url`, `_render_teacher_cell_html`, `_build_html_rows_table`):
+    - Bổ sung nút nổi bật `📋 Mở trang quản lý nhận xét Tuần Wxx/YYYY ↗` mở thẳng `teachingmindx.top/check_nhanxet.php?week=...&year=...` (và dòng link tương ứng trong `text_body`).
+    - Gắn link trực tiếp trên tên từng **Giảng viên** (tự bỏ đuôi `(N lỗi trễ tháng này)` để khớp chính xác tham số `?instructor=...` mà `check_nhanxet.php` đã hỗ trợ sẵn; giữ nguyên HTML escaping an toàn và không gắn link cho giá trị `"Chưa phân công"`).
+    - Chèn dòng tiêu đề phân nhóm rõ ràng kèm neo `#group-both-failed` / `#group-zalo-only` / `#group-lms-only` / `#group-review` / `#group-spck-only` và biến các thẻ thống kê đầu Email thành nút pill bấm nhảy nhanh.
+  - **Bỏ chuỗi hiển thị `· X HS nghỉ miễn`**: Loại bỏ đuôi `· X HS nghỉ miễn` khỏi `resolve_lms_status`, `resolve_spck_status` (`services/report_status.py`) và `resolveDashboardRowLmsStatus`, `resolveDashboardRowSpckStatus` (`static/js/jobs.js`), vẫn giữ nguyên 100% logic nghiệp vụ miễn nhận xét cho học viên nghỉ.
+  - **Lọc sạch cảnh báo PHP cột Giảng viên (`sanitize_teacher_display`)**: Tự động lọc các chuỗi cảnh báo runtime PHP như `Deprecated: htmlspecialchars(): Passing null...` từ `check_nhanxet.php` thành `"Chưa phân công"` trên cả Email lẫn CSV.
+- **Bằng chứng kiểm chứng (`[FAST-TRACK]`)**:
+  - Targeted unit tests (`tests/test_report_issue_display.py`, `tests/test_attendance_reporting.py`, `tests/test_report_status.py`, `tests/test_lms_quality_service.py`, `tests/test_api_routes_unit.py`): **`103/103 OK`**.
+  - `node tests/check_template_js.js`: **`template-js-contract-ok scripts=8 handlers=49 behavior=14`** (`exit 0`).
+  - `ruff check` (`All checks passed!`), `mypy` trên 3 source files (`Success: no issues found`), `git diff --check` (`exit 0`), Graphify offline sync (`GRAPHIFY_BACKEND=none`).
+
+---
+
 ## [2026-12-01] — Nâng cấp bố cục, màu sắc & thống kê phân loại bảng Email Báo cáo Quản lý
 
 - **Phân loại luồng**: `[FAST-TRACK]` (`DEC-047`, chỉ chỉnh định dạng HTML/text email trong `services/report_email_service.py` + unit test; không chạm trình duyệt, ghi BCNB/Teaching, DB schema hay bảo mật/PII).

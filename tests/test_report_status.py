@@ -1968,8 +1968,9 @@ class ReportStatusSingleSourceTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(
             resolve_lms_status(row_5_of_6),
-            "❌ Chưa nhận xét (thiếu 1/6 HS) · 2 HS nghỉ miễn",
+            "❌ Chưa nhận xét (thiếu 1/6 HS)",
         )
+        self.assertNotIn("HS nghỉ miễn", resolve_lms_status(row_5_of_6))
 
         row_6_of_6 = {
             "lms_attendance": {"status": "VERIFIED", "attended_count": 6, "absent_count": 0},

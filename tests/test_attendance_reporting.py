@@ -89,18 +89,21 @@ class AttendanceReportingTests(unittest.TestCase):
 
     def test_verified_attendees_override_old_unchecked_checkbox_on_all_exports(self):
         row = completed_row()
-        status = "✅ Đã nhận xét 7/7 HS đi học · 1 HS nghỉ miễn"
+        status = "✅ Đã nhận xét 7/7 HS đi học"
         self.assertEqual(resolve_lms_status(row), status)
+        self.assertNotIn("HS nghỉ miễn", status)
         self.assertFalse(is_failed(row))
         self.assertEqual(filter_failed_weekly_summary_rows([row]), [])
         self.assertEqual(_annotate_item_status(dict(row))["lms_status"], status)
         csv = build_weekly_summary_csv([row])
         self.assertIn(status, csv)
+        self.assertNotIn("HS nghỉ miễn", csv)
         self.assertNotIn("Tình trạng đánh giá", csv)
         self.assertNotIn("❌ Chưa nộp SPCK", csv)
         email = _prepare_email_row_fields(1, row)
         self.assertEqual(email["lms_status"], status)
-        self.assertIn("SPCK 7/7 HS đi học · 1 HS nghỉ miễn", email["evaluation_status"])
+        self.assertIn("SPCK 7/7 HS đi học", email["evaluation_status"])
+        self.assertNotIn("HS nghỉ miễn", email["evaluation_status"])
 
     def test_whole_class_absent_is_exempt_and_unknown_waits_without_teacher_error(self):
         for status in ("EXEMPT", "UNVERIFIED"):
@@ -172,7 +175,8 @@ class AttendanceReportingTests(unittest.TestCase):
                 "⏳ Đã hoàn tất nhận xét Zalo, chưa nhận xét LMS",
             )
             stale_csv = build_weekly_summary_csv([stale_row])
-            self.assertIn("❌ Chưa nhận xét (thiếu 1/7 HS) · 1 HS nghỉ miễn", stale_csv)
+            self.assertIn("❌ Chưa nhận xét (thiếu 1/7 HS)", stale_csv)
+            self.assertNotIn("HS nghỉ miễn", stale_csv)
             self.assertNotIn("Tình trạng đánh giá", stale_csv)
 
         incomplete_counts_row = {

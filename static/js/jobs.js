@@ -1373,7 +1373,6 @@
                     } else {
                         status = `✅ Đã nhận xét ${comments.submitted_count}/${attendance.attended_count} HS đi học`;
                     }
-                    if (attendance.absent_count) status += ` · ${attendance.absent_count} HS nghỉ miễn`;
                     if (comments.status === 'REVIEW') status += ' · cần xem lại chất lượng';
                     if (attendance.unverified_count) status += ' · còn điểm danh chờ xác minh';
                     return status;
@@ -1563,9 +1562,7 @@
             if (spck.status === 'UNVERIFIED') return 'SPCK chờ xác minh';
             if (!['COMPLETE', 'MISSING', 'PARTIAL'].includes(spck.status)) return '';
             if (![spck.submitted_count, spck.attended_count, spck.exempt_count].every(n => Number.isInteger(n) && n >= 0)) return 'SPCK chờ xác minh';
-            let text = `SPCK ${spck.submitted_count}/${spck.attended_count} HS đi học`;
-            if (spck.exempt_count) text += ` · ${spck.exempt_count} HS nghỉ miễn`;
-            return text;
+            return `SPCK ${spck.submitted_count}/${spck.attended_count} HS đi học`;
         }
 
         function resolveDashboardRowEvaluationStatus(r) {

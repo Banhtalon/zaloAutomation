@@ -29,10 +29,12 @@ from services.report_status import (
     is_failed,
     is_lesson_14,
     is_session_deferred,
+    is_spck_only_warning_row,
     issue_code,
     issue_text,
     resolve_lms_status,
     resolve_spck_status,
+    sanitize_teacher_display,
 )
 
 
@@ -212,10 +214,16 @@ def build_weekly_summary_csv(
             )
         else:
             issue_desc = _resolve_row_issue_description(row, st=st)
+        raw_teacher = row.get("teacher")
+        teacher_val = (
+            sanitize_teacher_display(raw_teacher, "Chưa phân công")
+            if raw_teacher is not None and str(raw_teacher).strip()
+            else raw_teacher
+        )
         writer.writerow(
             [
                 sanitize_csv_cell(row.get("class_code")),
-                sanitize_csv_cell(row.get("teacher")),
+                sanitize_csv_cell(teacher_val),
                 sanitize_csv_cell(row.get("lesson")),
                 sanitize_csv_cell(row.get("class_date")),
                 sanitize_csv_cell(zalo_status),
@@ -232,11 +240,45 @@ def is_failed_weekly_summary_row(row: Any) -> bool:
     return is_failed(row)
 
 
+def failed_row_sort_priority(row: Any) -> int:
+    """Sort key placing dual-fail (Zalo + LMS) rows first, then single-fail, review, and SPCK-only."""
+    if not isinstance(row, Mapping):
+        return 5
+    if is_spck_only_warning_row(row):
+        return 4
+    row_dict: dict[str, Any] = dict(row)
+    raw_st = row_dict.get("scan_target")
+    st_dict: dict[str, Any] = dict(raw_st) if isinstance(raw_st, Mapping) else {}
+    raw_zalo_val = (
+        row_dict.get("zalo_status")
+        if row_dict.get("zalo_status") is not None
+        else row_dict.get("status")
+    )
+    zalo_status = normalize_zalo_status_text(raw_zalo_val or "", item=row_dict, st=st_dict)
+    zalo_missing = categorize_row({**row_dict, "zalo_status": zalo_status}) == CATEGORY_MISSING
+    raw_lms = str(row_dict.get("lms_status") or st_dict.get("lms_status") or "").strip()
+    nx_lms = row_dict.get("nx_lms_checked")
+    if not isinstance(nx_lms, bool):
+        nx_lms = st_dict.get("nx_lms_checked")
+    if raw_lms in {"", "Chưa quét LMS"} and nx_lms is False:
+        raw_lms = "❌ Chưa nộp LMS"
+    lms_status = resolve_lms_status(row_dict, raw_lms)
+    lms_failed = lms_status.startswith("❌")
+    if zalo_missing and lms_failed:
+        return 0
+    if zalo_missing:
+        return 1
+    if lms_failed:
+        return 2
+    return 3
+
+
 def filter_failed_weekly_summary_rows(
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Filter weekly summary rows to only classes with Zalo or LMS errors."""
-    return [row for row in (rows or []) if is_failed_weekly_summary_row(row)]
+    """Filter weekly summary rows to only classes with Zalo or LMS errors, prioritized by severity."""
+    failed = [row for row in (rows or []) if is_failed_weekly_summary_row(row)]
+    return sorted(failed, key=failed_row_sort_priority)
 
 
 def _parse_json(raw: Any, fallback: Any = None) -> Any:

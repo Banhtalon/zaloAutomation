@@ -16,7 +16,7 @@ import ssl
 import sys
 from typing import Any
 import unicodedata
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import uuid
 
 from repositories.audit_repository import AuditRepository
@@ -43,6 +43,7 @@ from services.report_status import (
     is_spck_only_warning_row,
     issue_code,
     resolve_lms_status,
+    sanitize_teacher_display,
 )
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +72,69 @@ _TEACHER_LATE_SUFFIX_RE = re.compile(
     r"^(.*?)\s*\((\d+)\s+(lỗi\s+trễ[^)]*)\)\s*$",
     flags=re.IGNORECASE,
 )
+_DEFAULT_BCNB_URL = "https://teachingmindx.top/check_nhanxet.php"
+_NON_LINKABLE_TEACHER_NAMES: frozenset[str] = frozenset(
+    {"", "chưa phân công", "giáo viên", "—", "-"}
+)
+_NX_GROUP_META: dict[str, tuple[str, str, str, str, str]] = {
+    "both": (
+        "group-both-failed",
+        "🔴 Chưa làm cả Zalo & LMS",
+        "#fee2e2",
+        "#991b1b",
+        "#dc2626",
+    ),
+    "zalo_only": (
+        "group-zalo-only",
+        "🟠 Chưa nhận xét Zalo (đã xong LMS)",
+        "#ffedd5",
+        "#9a3412",
+        "#ea580c",
+    ),
+    "lms_only": (
+        "group-lms-only",
+        "🟡 Chưa nhận xét LMS (đã xong Zalo)",
+        "#fef3c7",
+        "#92400e",
+        "#d97706",
+    ),
+    "review": (
+        "group-review",
+        "⚠️ Cần kiểm tra thủ công",
+        "#f1f5f9",
+        "#334155",
+        "#64748b",
+    ),
+}
+
+
+def _resolve_bcnb_week_url(week: int, year: int, base_url: str | None = None) -> str:
+    raw_base = str(base_url or "").strip()
+    if not raw_base:
+        try:
+            from googleform_autosubmit.config import Config
+
+            raw_base = str(getattr(Config, "BCNB_URL", "") or "").strip()
+        except Exception:
+            raw_base = ""
+    if not raw_base:
+        raw_base = _DEFAULT_BCNB_URL
+    parsed = urlsplit(raw_base)
+    if parsed.scheme.lower() not in {"https", "http"} or not parsed.netloc:
+        parsed = urlsplit(_DEFAULT_BCNB_URL)
+    path = parsed.path or "/check_nhanxet.php"
+    return f"{parsed.scheme}://{parsed.netloc}{path}?week={int(week)}&year={int(year)}"
+
+
+def _nx_failure_sort_priority(prepared_item: dict[str, str]) -> int:
+    group = prepared_item.get("nx_group") or ""
+    if group == "both":
+        return 0
+    if group == "zalo_only":
+        return 1
+    if group == "lms_only":
+        return 2
+    return 3
 
 OWNER_TRIAL_EMAIL = "quangda@mindx.net.vn"
 MANAGER_EMAIL_ALLOWLIST: tuple[str, ...] = (
@@ -328,7 +392,7 @@ def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
     raw_st = row.get("scan_target")
     st: dict[str, Any] = raw_st if isinstance(raw_st, dict) else {}
     class_code = _clean_single_line(row.get("class_code"), "KHONG_RO_LOP")
-    teacher = _clean_single_line(row.get("teacher"), "Chưa phân công")
+    teacher = sanitize_teacher_display(row.get("teacher"), "Chưa phân công")
     lesson = _clean_single_line(row.get("lesson"), "—")
     class_date = _clean_single_line(row.get("class_date"), "—")
     raw_zalo_val = (
@@ -387,6 +451,16 @@ def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
         raw_issue = _resolve_row_issue_description(row, st=st)
     issue_description = _clean_single_line(raw_issue, "—")
     verified_at = _clean_single_line(row.get("verified_at"), "—")
+    is_zalo_missing = row_category == CATEGORY_MISSING
+    is_lms_failed = lms_status.startswith("❌")
+    if is_zalo_missing and is_lms_failed:
+        nx_group = "both"
+    elif is_zalo_missing:
+        nx_group = "zalo_only"
+    elif is_lms_failed:
+        nx_group = "lms_only"
+    else:
+        nx_group = "review"
     return {
         "stt": str(idx),
         "class_code": class_code,
@@ -398,8 +472,9 @@ def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
         "evaluation_status": evaluation_status,
         "issue_description": issue_description,
         "verified_at": verified_at,
-        "is_zalo_missing": "1" if row_category == CATEGORY_MISSING else "",
-        "is_lms_failed": "1" if lms_status.startswith("❌") else "",
+        "is_zalo_missing": "1" if is_zalo_missing else "",
+        "is_lms_failed": "1" if is_lms_failed else "",
+        "nx_group": nx_group,
     }
 
 
@@ -486,10 +561,24 @@ def _parse_iso_utc(raw_value: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _render_teacher_cell_html(teacher_text: str) -> str:
+def _render_teacher_name_html(name_part: str, teaching_week_url: str = "") -> str:
+    escaped_name = html.escape(name_part)
+    if teaching_week_url and name_part.strip().casefold() not in _NON_LINKABLE_TEACHER_NAMES:
+        instructor_url = f"{teaching_week_url}&instructor={quote(name_part.strip(), safe='')}"
+        return (
+            f'<a href="{html.escape(instructor_url, quote=True)}" target="_blank" '
+            'rel="noopener noreferrer" style="color:#0f172a;font-weight:600;'
+            'text-decoration:underline;text-decoration-color:#94a3b8;" '
+            'title="Xem các lớp của giảng viên này trên Teaching">'
+            f"{escaped_name}</a>"
+        )
+    return f'<span style="font-weight:600;color:#0f172a;">{escaped_name}</span>'
+
+
+def _render_teacher_cell_html(teacher_text: str, *, teaching_week_url: str = "") -> str:
     match = _TEACHER_LATE_SUFFIX_RE.match(teacher_text)
     if not match:
-        return f'<span style="font-weight:600;color:#0f172a;">{html.escape(teacher_text)}</span>'
+        return _render_teacher_name_html(teacher_text, teaching_week_url)
     name_part = match.group(1).strip() or teacher_text
     late_count = int(match.group(2))
     late_label = f"{late_count} {match.group(3).strip()}"
@@ -505,8 +594,9 @@ def _render_teacher_cell_html(teacher_text: str) -> str:
             "background:#fef3c7;color:#b45309;border:1px solid #fde68a;"
             "font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap;"
         )
+    name_html = _render_teacher_name_html(name_part, teaching_week_url)
     return (
-        f'<div style="font-weight:600;color:#0f172a;line-height:1.35;">{html.escape(name_part)}</div>'
+        f'<div style="font-weight:600;color:#0f172a;line-height:1.35;">{name_html}</div>'
         f'<div><span style="{badge_style}">⏱ {html.escape(late_label)}</span></div>'
     )
 
@@ -542,9 +632,32 @@ def _build_html_rows_table(
     prepared_rows: list[dict[str, str]],
     *,
     header_bg: str = "#0f172a",
+    teaching_week_url: str = "",
+    show_nx_group_headers: bool = False,
 ) -> str:
+    group_counts: dict[str, int] = {}
+    if show_nx_group_headers:
+        for item in prepared_rows:
+            g_key = item.get("nx_group") or "review"
+            group_counts[g_key] = group_counts.get(g_key, 0) + 1
+    seen_groups: set[str] = set()
     html_rows: list[str] = []
     for row_idx, item in enumerate(prepared_rows):
+        if show_nx_group_headers:
+            g_key = item.get("nx_group") or "review"
+            if g_key not in seen_groups:
+                seen_groups.add(g_key)
+                anchor_id, label, g_bg, g_color, g_border = _NX_GROUP_META.get(
+                    g_key, _NX_GROUP_META["review"]
+                )
+                g_count = group_counts.get(g_key, 0)
+                html_rows.append(
+                    f'<tr id="{anchor_id}">'
+                    f'<td colspan="{len(EMAIL_TABLE_HEADERS)}" style="border:1px solid #cbd5e1;'
+                    f'border-left:4px solid {g_border};background:{g_bg};color:{g_color};'
+                    'padding:7px 10px;font-size:12px;font-weight:700;">'
+                    f"{html.escape(label)} ({g_count} buổi)</td></tr>"
+                )
         is_zalo_missing = item.get("is_zalo_missing") == "1"
         is_lms_failed = item.get("is_lms_failed") == "1"
         is_both_failed = is_zalo_missing and is_lms_failed
@@ -577,7 +690,7 @@ def _build_html_rows_table(
                 extra_style = "text-align:center;color:#334155;white-space:nowrap;"
             elif col_i == 4:
                 extra_style = "color:#0f172a;line-height:1.4;"
-                cell_html = _render_teacher_cell_html(cell)
+                cell_html = _render_teacher_cell_html(cell, teaching_week_url=teaching_week_url)
             elif col_i == 5 and is_zalo_missing:
                 extra_style = "color:#dc2626;font-weight:700;"
                 cell_html = f'<span style="color:#dc2626;font-weight:700;">{cell_html}</span>'
@@ -677,14 +790,24 @@ def build_failed_classes_email_package(
     execution_mode: str = "production",
     is_dry_run: bool = False,
     execution_mode_badge: str | None = None,
+    bcnb_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Build CSV attachment, subject, text/HTML bodies, and mailto/Gmail compose links."""
     safe_week = int(week)
     safe_year = int(year)
     valid_failed_rows = [row for row in failed_rows if isinstance(row, dict)]
-    nx_failed_rows = [row for row in valid_failed_rows if not is_spck_only_warning_row(row)]
+    raw_nx_failed_rows = [row for row in valid_failed_rows if not is_spck_only_warning_row(row)]
+    ranked_nx_pairs = sorted(
+        (
+            (_nx_failure_sort_priority(_prepare_email_row_fields(0, row)), orig_idx, row)
+            for orig_idx, row in enumerate(raw_nx_failed_rows)
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    nx_failed_rows = [row for _prio, _orig_idx, row in ranked_nx_pairs]
     spck_only_rows = [row for row in valid_failed_rows if is_spck_only_warning_row(row)]
     ordered_failed_rows = [*nx_failed_rows, *spck_only_rows]
+    teaching_week_url = _resolve_bcnb_week_url(safe_week, safe_year, bcnb_base_url)
 
     failed_count = len(valid_failed_rows)
     total_count = max(failed_count, int(total_rows_count))
@@ -848,6 +971,8 @@ def build_failed_classes_email_package(
         header_lines.append(
             f"- Lưu ý chưa hoàn tất SPCK trên LMS (không tính lỗi NX): {spck_only_count} ({spck_only_classes_count} lớp)"
         )
+    if teaching_week_url:
+        header_lines.append(f"- Trang quản lý nhận xét: {teaching_week_url}")
     header_lines.append("")
     footer_lines = [
         "",
@@ -896,44 +1021,64 @@ def build_failed_classes_email_package(
 
     html_table_parts: list[str] = []
     if prepared_nx_rows:
-        html_table_parts.append(_build_html_rows_table(prepared_nx_rows, header_bg="#0f172a"))
+        html_table_parts.append(
+            _build_html_rows_table(
+                prepared_nx_rows,
+                header_bg="#0f172a",
+                teaching_week_url=teaching_week_url,
+                show_nx_group_headers=True,
+            )
+        )
     else:
         html_table_parts.append(
             '<p style="margin:10px 0;color:#15803d;font-weight:600;">✅ Không có buổi học lỗi nhận xét Zalo / LMS.</p>'
         )
     if prepared_spck_rows:
         html_table_parts.append(
-            '<p style="margin:18px 0 6px;font-size:13px;font-weight:700;color:#b45309;">'
+            '<p id="group-spck-only" style="margin:18px 0 6px;font-size:13px;font-weight:700;color:#b45309;">'
             "⚠️ Lưu ý lớp chưa hoàn tất SPCK trên LMS — Đã hoàn tất NX Zalo &amp; LMS (không tính lỗi nhận xét):</p>"
-            + _build_html_rows_table(prepared_spck_rows, header_bg="#78350f")
+            + _build_html_rows_table(
+                prepared_spck_rows,
+                header_bg="#78350f",
+                teaching_week_url=teaching_week_url,
+            )
         )
     html_table = "".join(html_table_parts)
+    present_nx_groups = {item.get("nx_group") or "review" for item in prepared_nx_rows}
+    zalo_anchor = "#group-zalo-only" if "zalo_only" in present_nx_groups else "#group-both-failed"
+    lms_anchor = "#group-lms-only" if "lms_only" in present_nx_groups else "#group-both-failed"
     html_breakdown_badges: list[str] = []
     if nx_failed_count > 0:
+        if nx_breakdown["both_failed"] > 0:
+            html_breakdown_badges.append(
+                '<a href="#group-both-failed" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                'background:#fecaca;color:#991b1b;font-size:12px;font-weight:700;text-decoration:none;border:1px solid #fca5a5;">'
+                f'Thiếu cả hai: {nx_breakdown["both_failed"]}</a>'
+            )
         if nx_breakdown["zalo_missing"] > 0:
             html_breakdown_badges.append(
-                '<span style="display:inline-block;margin:4px 6px 0 0;padding:2px 8px;border-radius:4px;'
-                'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;">'
-                f'Thiếu Zalo: {nx_breakdown["zalo_missing"]}</span>'
+                f'<a href="{zalo_anchor}" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #fecaca;">'
+                f'Thiếu Zalo: {nx_breakdown["zalo_missing"]}</a>'
             )
         if nx_breakdown["lms_failed"] > 0:
             html_breakdown_badges.append(
-                '<span style="display:inline-block;margin:4px 6px 0 0;padding:2px 8px;border-radius:4px;'
-                'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;">'
-                f'Thiếu LMS: {nx_breakdown["lms_failed"]}</span>'
-            )
-        if nx_breakdown["both_failed"] > 0:
-            html_breakdown_badges.append(
-                '<span style="display:inline-block;margin:4px 6px 0 0;padding:2px 8px;border-radius:4px;'
-                'background:#fecaca;color:#991b1b;font-size:12px;font-weight:700;">'
-                f'Thiếu cả hai: {nx_breakdown["both_failed"]}</span>'
+                f'<a href="{lms_anchor}" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #fecaca;">'
+                f'Thiếu LMS: {nx_breakdown["lms_failed"]}</a>'
             )
         if nx_breakdown["missing_content"] > 0:
             html_breakdown_badges.append(
-                '<span style="display:inline-block;margin:4px 6px 0 0;padding:2px 8px;border-radius:4px;'
+                '<span style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
                 'background:#e2e8f0;color:#334155;font-size:12px;font-weight:600;">'
                 f'Thiếu nội dung bài: {nx_breakdown["missing_content"]}</span>'
             )
+    if spck_only_count > 0:
+        html_breakdown_badges.append(
+            '<a href="#group-spck-only" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+            'background:#fef3c7;color:#b45309;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #fde68a;">'
+            f'Lưu ý SPCK: {spck_only_count}</a>'
+        )
     html_breakdown_div = (
         '<div style="margin-top:4px;">' + "".join(html_breakdown_badges) + "</div>"
         if html_breakdown_badges
@@ -945,11 +1090,23 @@ def build_failed_classes_email_package(
         if spck_only_count > 0
         else ""
     )
+    teaching_cta_html = (
+        '<div style="margin-top:10px;padding-top:8px;border-top:1px solid #e2e8f0;">'
+        f'<a href="{html.escape(teaching_week_url, quote=True)}" target="_blank" rel="noopener noreferrer" '
+        'style="display:inline-block;padding:7px 14px;border-radius:6px;background:#0f172a;color:#ffffff;'
+        'font-size:12px;font-weight:700;text-decoration:none;">'
+        f"📋 Mở trang quản lý nhận xét Tuần W{safe_week:02d}/{safe_year} ↗</a>"
+        '<div style="margin-top:5px;font-size:12px;color:#64748b;">'
+        "Mẹo: Nhấn trực tiếp vào tên <strong>Giảng viên</strong> trong bảng để mở Teaching đã lọc sẵn đúng giảng viên đó."
+        "</div></div>"
+        if teaching_week_url
+        else ""
+    )
     dual_fail_legend_html = (
         '<p style="margin:8px 0 0;font-size:12px;color:#64748b;">'
         '<span style="display:inline-block;width:10px;height:10px;background:#fff5f5;'
         'border:1px solid #fca5a5;border-left:3px solid #dc2626;vertical-align:middle;margin-right:6px;"></span>'
-        "Dòng nền đỏ nhạt: lớp thiếu đồng thời cả NX Zalo và NX LMS (ưu tiên xử lý trước).</p>"
+        "Dòng nền đỏ nhạt: lớp thiếu đồng thời cả NX Zalo và NX LMS (đã xếp lên trên cùng để ưu tiên xử lý trước).</p>"
         if nx_breakdown["both_failed"] > 0
         else ""
     )
@@ -966,6 +1123,7 @@ def build_failed_classes_email_package(
         f"{html_breakdown_div}</li>"
         f"{spck_summary_li}"
         "</ul>"
+        f"{teaching_cta_html}"
         "</div>"
         f"{dual_fail_legend_html}"
         f"{html_table}"

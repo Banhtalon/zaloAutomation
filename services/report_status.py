@@ -897,8 +897,6 @@ def resolve_lms_status(row: Mapping[str, Any], fallback: str = "") -> str:
             result = f"❌ Chưa nhận xét (thiếu {missing_n}/{attended} HS)"
     else:
         result = f"✅ Đã nhận xét {submitted}/{attended} HS đi học"
-    if absent:
-        result += f" · {absent} HS nghỉ miễn"
     if status == "REVIEW":
         result += " · cần xem lại chất lượng"
     if attendance.get("unverified_count"):
@@ -924,10 +922,33 @@ def resolve_spck_status(row: Mapping[str, Any]) -> str:
     submitted, attended, exempt = (spck.get(key) for key in ("submitted_count", "attended_count", "exempt_count"))
     if not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in (submitted, attended, exempt)):
         return "SPCK chờ xác minh"
-    text = f"SPCK {submitted}/{attended} HS đi học"
-    if exempt:
-        text += f" · {exempt} HS nghỉ miễn"
-    return text
+    return f"SPCK {submitted}/{attended} HS đi học"
+
+
+_TEACHER_PHP_NOISE_RE = re.compile(
+    r"(?:\b(?:Deprecated|Warning|Notice|Fatal\s+error|Parse\s+error)\s*:.*?"
+    r"(?:on\s+line\s+\d+|\.php\b|htmlspecialchars\s*\())"
+    r"|(?:<\s*b\s*>\s*(?:Deprecated|Warning|Notice|Fatal\s+error)\s*<\s*/\s*b\s*>)",
+    flags=re.IGNORECASE,
+)
+_TEACHER_LATE_SUFFIX_STRIP_RE = re.compile(
+    r"^(.*?)\s*\(\d+\s+lỗi\s+trễ[^)]*\)\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def sanitize_teacher_display(raw_teacher: Any, fallback: str = "Chưa phân công") -> str:
+    """Clean single-line teacher text and strip leaked PHP/HTML runtime warnings."""
+    if raw_teacher is None:
+        return fallback
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(raw_teacher)).strip()
+    if not cleaned:
+        return fallback
+    match = _TEACHER_LATE_SUFFIX_STRIP_RE.match(cleaned)
+    base_name = match.group(1).strip() if match else cleaned
+    if not base_name or _TEACHER_PHP_NOISE_RE.search(cleaned) or _TEACHER_PHP_NOISE_RE.search(base_name):
+        return fallback
+    return cleaned
 
 
 _ROBOTICS_TRACK_RE = re.compile(r"(?:^|[-_])ROB(?:[-_]|\d|$)", flags=re.IGNORECASE)

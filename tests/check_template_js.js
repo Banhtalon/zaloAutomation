@@ -3176,9 +3176,11 @@ async function checkPhase57FrontendHardening() {
         qc_issue_note: '[LMS] Chưa nộp SPCK (8/8 HS)',
         lms_quality_issues: [{code: 'LMS_QUALITY_FAIL', severity: 'NOTE', text: '[LMS] Nhận xét thiếu ý (2/7 HS)'}]
       };
-      const complete = resolveDashboardRowLmsStatus(row) === '✅ Đã nhận xét 7/7 HS đi học · 1 HS nghỉ miễn'
+      const complete = resolveDashboardRowLmsStatus(row) === '✅ Đã nhận xét 7/7 HS đi học'
+        && !resolveDashboardRowLmsStatus(row).includes('HS nghỉ miễn')
         && !resolveRowIsFailed(row) && resolveRowIssueSeverity(row) === 'NOTE'
-        && resolveDashboardRowEvaluationStatus(row).includes('SPCK 7/7 HS đi học · 1 HS nghỉ miễn')
+        && resolveDashboardRowEvaluationStatus(row).includes('SPCK 7/7 HS đi học')
+        && !resolveDashboardRowEvaluationStatus(row).includes('HS nghỉ miễn')
         && resolveDashboardRowIssueDescription(row).includes('Nhận xét thiếu ý (2/7 HS)');
       row.lms_comments.status = 'EXEMPT'; row.lms_spck.status = 'EXEMPT'; row.lms_attendance.status = 'EXEMPT';
       const exempt = !resolveRowIsFailed(row) && resolveDashboardRowEvaluationStatus(row).includes('Không áp dụng');
@@ -4064,7 +4066,8 @@ async function checkTodayLivePageWorkflow() {
         && isTodayItemMissingLms(missingSpckComments)
         && collectTodayMissingReasons(missingSpckComments).includes('[SPCK] Chưa NX (2/4)')
         && resolveDashboardRowLmsStatus(pta15MissingRow) === '❌ Chưa nhận xét'
-        && resolveDashboardRowLmsStatus(partialMissingRow) === '❌ Chưa nhận xét (thiếu 1/6 HS) · 1 HS nghỉ miễn'
+        && resolveDashboardRowLmsStatus(partialMissingRow) === '❌ Chưa nhận xét (thiếu 1/6 HS)'
+        && !resolveDashboardRowLmsStatus(partialMissingRow).includes('HS nghỉ miễn')
         && resolveDashboardRowLmsStatus(missingAttendanceRow) === '❌ Chưa điểm danh LMS'
         && resolveDashboardRowSpckStatus(missingAttendanceRow) === 'SPCK khóa (chưa điểm danh)'
         && resolveRowIsFailed(missingAttendanceRow) === true
