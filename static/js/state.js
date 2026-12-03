@@ -73,12 +73,44 @@
         let latestLmsFetchUnavailable = false;
         let zaloScanPlan = null;
         let zaloPreflight = null;
+        let activeWorkflowState = null;
+        let smartScanRecommendation = null;
+        let workflowPollingTimer = null;
+        const WORKFLOW_POLL_INTERVAL_MS = 2000;
+        const handledTerminalWorkflowIds = new Set();
         let weeklyHistoryView = null;
         let weeklyHistoryAvailableWeeks = [];
         let weeklyHistoryJobs = [];
         let weeklyHistoryRequestSeq = 0;
         let lastExportedWeeklyCsv = '';
         let lastFailedCsvEmailResult = null;
+
+        function isWorkflowActive() {
+            return Boolean(activeWorkflowState && activeWorkflowState.status === 'RUNNING');
+        }
+
+        function isJobOwnedByWorkflow(jobId) {
+            const num = Number(jobId);
+            if (!Number.isInteger(num) || num <= 0 || !activeWorkflowState) return false;
+            if (Number(activeWorkflowState.active_job_id) === num) return true;
+            const steps = Array.isArray(activeWorkflowState.steps) ? activeWorkflowState.steps : [];
+            return steps.some(step => step && Number(step.job_id) === num);
+        }
+
+        function stopWorkflowPolling() {
+            if (workflowPollingTimer === null) return;
+            clearTimeout(workflowPollingTimer);
+            workflowPollingTimer = null;
+        }
+
+        function scheduleWorkflowPolling(delay = WORKFLOW_POLL_INTERVAL_MS) {
+            if (!isWorkflowActive() || workflowPollingTimer !== null) return;
+            workflowPollingTimer = setTimeout(async () => {
+                workflowPollingTimer = null;
+                if (!isWorkflowActive()) return;
+                await refreshWorkflowStatus({ silent: true });
+            }, delay);
+        }
 
         function trackJob(jobId) {
             const num = Number(jobId);
@@ -100,6 +132,10 @@
             }
             if (typeof lmsStudentsFetchBusy !== 'undefined' && lmsStudentsFetchBusy) {
                 alert('Đang gửi yêu cầu lấy danh sách học viên từ LMS. Hãy chờ hoàn tất.');
+                return false;
+            }
+            if (isWorkflowActive()) {
+                alert('Đang có một chuỗi Kế hoạch & Tick LMS hoạt động. Hãy chờ hoàn tất hoặc bấm Hủy chuỗi.');
                 return false;
             }
             if (!currentJobActive) return true;
@@ -189,7 +225,7 @@
             const hasPlan = isZaloScanPlanRunnable(zaloScanPlan);
             const hasPreflight = Boolean(zaloPreflight);
             const blocked = getZaloPreflightStatus() === 'RED';
-            return Boolean(!currentJobActive && hasPlan && hasPreflight && !blocked);
+            return Boolean(!currentJobActive && !isWorkflowActive() && hasPlan && hasPreflight && !blocked);
         }
 
         function refreshDashboardRequiredWeekView() {
@@ -323,35 +359,48 @@
             const rescanButton = typeof document.getElementById === 'function'
                 ? document.getElementById('btn-rescan-failed')
                 : null;
+            const discoverOnlyButton = typeof document.getElementById === 'function'
+                ? document.getElementById('btn-discover-only')
+                : null;
+            const forceFullButton = typeof document.getElementById === 'function'
+                ? document.getElementById('btn-force-full-scan')
+                : null;
+            const busy = Boolean(currentJobActive || isWorkflowActive());
             const hasPlan = isZaloScanPlanRunnable(zaloScanPlan);
             const hasPreflight = Boolean(zaloPreflight);
             const blocked = getZaloPreflightStatus() === 'RED';
-            const scanDisabled = Boolean(currentJobActive || !hasPlan || !hasPreflight || blocked);
-            const scanTitle = currentJobActive
-                ? 'Đang có một job hoạt động.'
+            const scanDisabled = Boolean(busy || !hasPlan || !hasPreflight || blocked);
+            const scanTitle = busy
+                ? 'Đang có một job hoặc chuỗi workflow hoạt động.'
                 : (!hasPlan
-                    ? 'Hãy bấm Dò kế hoạch trước.'
+                    ? 'Hãy bấm Kế hoạch & Tick LMS trước.'
                     : (!hasPreflight
                         ? 'Bấm “Kiểm tra lại” trước khi chạy.'
                         : (blocked ? 'Cần xử lý kiểm tra đỏ trước khi chạy.' : '')));
             if (scanButton) {
                 scanButton.disabled = scanDisabled;
-                scanButton.title = scanTitle;
+                if (scanTitle) scanButton.title = scanTitle;
             }
             if (btnScanById && btnScanById !== scanButton) {
                 btnScanById.disabled = scanDisabled;
-                btnScanById.title = scanTitle;
+                if (scanTitle) btnScanById.title = scanTitle;
             }
             if (discoverButton) {
-                discoverButton.disabled = Boolean(currentJobActive);
+                discoverButton.disabled = busy;
+            }
+            if (discoverOnlyButton) {
+                discoverOnlyButton.disabled = busy;
             }
             if (lmsButton) {
-                lmsButton.disabled = Boolean(currentJobActive);
+                lmsButton.disabled = busy;
             }
             if (rescanButton) {
                 const inHistoricalView = typeof isHistoricalWeekViewActive === 'function'
                     && isHistoricalWeekViewActive();
-                rescanButton.disabled = Boolean(currentJobActive || !hasPlan || !hasPreflight || blocked || inHistoricalView);
+                rescanButton.disabled = Boolean(busy || !hasPlan || !hasPreflight || blocked || inHistoricalView);
+            }
+            if (forceFullButton) {
+                forceFullButton.disabled = scanDisabled;
             }
             const canRescanNow = canRunZaloScanNow()
                 && !(typeof isHistoricalWeekViewActive === 'function' && isHistoricalWeekViewActive());
@@ -366,8 +415,8 @@
                     btn.disabled = !canRescanNow;
                     if (btn.classList) btn.classList.toggle('is-disabled', !canRescanNow);
                 } else if (isApprove) {
-                    btn.disabled = Boolean(currentJobActive);
-                    if (btn.classList) btn.classList.toggle('is-disabled', Boolean(currentJobActive));
+                    btn.disabled = busy;
+                    if (btn.classList) btn.classList.toggle('is-disabled', busy);
                 }
             };
             if (typeof document.querySelectorAll === 'function') {
@@ -564,9 +613,338 @@
                 ) {
                     await refreshZaloRequiredWeekSummary(plan, { keepLiveMode: true, silent: true });
                 }
+                if (typeof refreshWorkflowStatus === 'function') {
+                    await refreshWorkflowStatus({ silent: true, snapshotId: plan && plan.snapshot_id ? plan.snapshot_id : null });
+                }
             } catch (error) {
                 renderZaloScanPlan(null);
                 await refreshZaloPreflight();
+                if (typeof refreshWorkflowStatus === 'function') {
+                    await refreshWorkflowStatus({ silent: true });
+                }
+            }
+        }
+
+        function renderSmartScanButtonState() {
+            if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+            const labelEl = document.getElementById('btn-scan-label');
+            const btn = document.getElementById('btn-scan');
+            const rec = smartScanRecommendation;
+            if (btn && btn.classList) {
+                btn.classList.remove('action-button--rescan-mode', 'action-button--clear-mode');
+            }
+            if (!rec || !rec.available) {
+                if (labelEl) labelEl.textContent = 'Quét hoàn thành';
+                return;
+            }
+            const counts = rec.counts && typeof rec.counts === 'object' ? rec.counts : {};
+            const mode = String(rec.mode || '');
+            if (mode === 'FULL_FIRST_SCAN') {
+                const total = Number(counts.total_in_plan || counts.rescan_count || 0);
+                if (labelEl) labelEl.textContent = total > 0 ? `Quét lần đầu (${total} lớp)` : 'Quét lần đầu';
+                if (btn && !btn.disabled && rec.message) btn.title = rec.message;
+            } else if (mode === 'RESCAN_FAILED') {
+                const rescanCount = Number(counts.rescan_count || 0);
+                if (labelEl) labelEl.textContent = `Quét lại lớp lỗi (${rescanCount} lớp)`;
+                if (btn && btn.classList) btn.classList.add('action-button--rescan-mode');
+                if (btn && !btn.disabled && rec.message) btn.title = rec.message;
+            } else if (mode === 'ALL_CLEAR') {
+                if (labelEl) labelEl.textContent = 'Đã hoàn thành tuần';
+                if (btn && btn.classList) btn.classList.add('action-button--clear-mode');
+                if (btn && !btn.disabled && rec.message) btn.title = rec.message;
+            } else if (labelEl) {
+                labelEl.textContent = 'Quét hoàn thành';
+            }
+        }
+
+        function renderWorkflowBanner() {
+            if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+            const banner = document.getElementById('workflow-progress-banner');
+            const pillsWrap = document.getElementById('workflow-step-pills');
+            const textEl = document.getElementById('workflow-progress-text');
+            const copyBtn = document.getElementById('btn-workflow-copy-lms-overdue');
+            const cancelBtn = document.getElementById('btn-workflow-cancel');
+            if (!banner) return;
+            const wf = activeWorkflowState;
+            if (!wf || typeof wf !== 'object') {
+                banner.classList.add('hidden');
+                if (pillsWrap) pillsWrap.replaceChildren();
+                if (textEl) textEl.textContent = '';
+                if (copyBtn) copyBtn.classList.add('hidden');
+                if (cancelBtn) cancelBtn.classList.add('hidden');
+                return;
+            }
+            banner.classList.remove('hidden');
+            const statusToneMap = {
+                RUNNING: 'border-indigo-400 bg-indigo-50/90 text-indigo-950',
+                SUCCESS: 'border-emerald-400 bg-emerald-50/90 text-emerald-950',
+                PARTIAL_SUCCESS: 'border-amber-400 bg-amber-50/90 text-amber-950',
+                FAILED: 'border-rose-400 bg-rose-50/90 text-rose-950',
+                CANCELLED: 'border-slate-400 bg-slate-100 text-slate-800',
+            };
+            const toneClass = statusToneMap[wf.status] || statusToneMap.RUNNING;
+            banner.className = `mt-2.5 rounded-xl border-2 px-3.5 py-2.5 text-xs space-y-2 shadow-sm ${toneClass}`;
+            if (pillsWrap) {
+                pillsWrap.replaceChildren();
+                const steps = Array.isArray(wf.steps) ? wf.steps : [];
+                const statusIcon = {
+                    PENDING: '⏳',
+                    RUNNING: '🔄',
+                    SUCCESS: '✅',
+                    PARTIAL_SUCCESS: '⚠️',
+                    SKIPPED: '⏭️',
+                    FAILED: '❌',
+                    CANCELLED: '⏹️',
+                };
+                steps.forEach((step, idx) => {
+                    if (!step || typeof step !== 'object') return;
+                    const st = String(step.status || 'PENDING').toUpperCase();
+                    const chip = document.createElement('span');
+                    chip.className = `workflow-step-chip is-${st.toLowerCase()}`;
+                    chip.textContent = `${statusIcon[st] || '•'} ${idx + 1}. ${step.label || step.key}`;
+                    if (step.detail) chip.title = String(step.detail);
+                    pillsWrap.appendChild(chip);
+                });
+            }
+            if (textEl) {
+                textEl.textContent = String(wf.message || '');
+            }
+            const lmsSummary = wf.lms_summary && typeof wf.lms_summary === 'object' ? wf.lms_summary : null;
+            const overdueCount = lmsSummary && Array.isArray(lmsSummary.missing_classes)
+                ? lmsSummary.missing_classes.length
+                : 0;
+            if (copyBtn) {
+                copyBtn.classList.toggle('hidden', overdueCount === 0);
+                if (overdueCount > 0) {
+                    copyBtn.textContent = `Copy quá hạn LMS (${overdueCount})`;
+                }
+            }
+            if (cancelBtn) {
+                cancelBtn.classList.toggle('hidden', wf.status !== 'RUNNING');
+                cancelBtn.disabled = Boolean(wf.cancel_requested);
+            }
+        }
+
+        async function refreshWorkflowStatus(options = {}) {
+            try {
+                const snapId = options && options.snapshotId
+                    ? options.snapshotId
+                    : (zaloScanPlan && zaloScanPlan.snapshot_id ? zaloScanPlan.snapshot_id : null);
+                const suffix = snapId ? `?snapshot_id=${encodeURIComponent(snapId)}` : '';
+                const res = await fetch(`/api/workflow/status${suffix}`);
+                if (!res || !res.ok) return null;
+                const data = await res.json();
+                if (!data || typeof data !== 'object') return null;
+                const prevStatus = activeWorkflowState ? activeWorkflowState.status : null;
+                const prevId = activeWorkflowState ? activeWorkflowState.workflow_id : null;
+                activeWorkflowState = data.workflow || null;
+                smartScanRecommendation = data.smart_scan || null;
+                renderWorkflowBanner();
+                renderSmartScanButtonState();
+                applyZaloRunState();
+
+                if (isWorkflowActive()) {
+                    const activeJobId = Number(activeWorkflowState.active_job_id);
+                    if (Number.isInteger(activeJobId) && activeJobId > 0 && activeJobId !== Number(currentJobId)) {
+                        trackJob(activeJobId);
+                    }
+                    scheduleWorkflowPolling();
+                } else {
+                    stopWorkflowPolling();
+                    const wfId = activeWorkflowState && activeWorkflowState.workflow_id;
+                    const wfStatus = activeWorkflowState && activeWorkflowState.status;
+                    if (
+                        wfId
+                        && wfStatus
+                        && ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED', 'CANCELLED'].includes(wfStatus)
+                        && prevId === wfId
+                        && prevStatus === 'RUNNING'
+                        && !handledTerminalWorkflowIds.has(wfId)
+                    ) {
+                        handledTerminalWorkflowIds.add(wfId);
+                        if (typeof refreshZaloScanPlan === 'function') {
+                            await refreshZaloScanPlan();
+                        }
+                    }
+                }
+                return data;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        async function startPlanAndLmsWorkflow() {
+            if (!canStartAnotherJob()) return;
+            const isProd = Boolean(zaloPreflight && zaloPreflight.mode === 'production');
+            if (isProd) {
+                const confirmFn = (typeof window !== 'undefined' && typeof window.confirm === 'function')
+                    ? window.confirm.bind(window)
+                    : (typeof confirm === 'function' ? confirm : null);
+                const ok = confirmFn
+                    ? Boolean(confirmFn(
+                        'Chạy Kế hoạch & Tự động tích NX LMS (Production)?\n'
+                        + 'Hệ thống sẽ tự động:\n'
+                        + '1. Dò kế hoạch 2 tuần BCNB & nhóm Zalo\n'
+                        + '2. Quét lớp quá hạn trên MindX LMS\n'
+                        + '3. Tự tích NX LMS cho toàn bộ lớp đủ điều kiện (dừng an toàn nếu có lỗi).'
+                    ))
+                    : false;
+                if (!ok) return;
+            }
+            try {
+                const res = await fetch('/api/workflow/plan-and-lms', { method: 'POST' });
+                const data = await res.json();
+                if (!res.ok) {
+                    const detail = data && data.detail;
+                    const msg = detail && typeof detail === 'object'
+                        ? (detail.message || detail.code)
+                        : (detail || (data && data.message) || 'Không thể bắt đầu chuỗi Kế hoạch & Tick LMS.');
+                    alert('Lỗi: ' + msg);
+                    return;
+                }
+                if (data.workflow) {
+                    activeWorkflowState = data.workflow;
+                    renderWorkflowBanner();
+                }
+                if (data.initial_job_id) {
+                    trackJob(data.initial_job_id);
+                }
+                scheduleWorkflowPolling(1000);
+            } catch (_) {
+                alert('Lỗi kết nối đến server!');
+            }
+        }
+
+        async function cancelActiveWorkflow() {
+            const btn = typeof document.getElementById === 'function'
+                ? document.getElementById('btn-workflow-cancel')
+                : null;
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/api/workflow/cancel', { method: 'POST' });
+                const data = await res.json();
+                if (data && data.workflow) {
+                    activeWorkflowState = data.workflow;
+                    renderWorkflowBanner();
+                }
+            } catch (_) {
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        async function copyWorkflowLmsOverdue() {
+            const lmsSummary = activeWorkflowState && activeWorkflowState.lms_summary
+                ? activeWorkflowState.lms_summary
+                : null;
+            if (!lmsSummary || !Array.isArray(lmsSummary.missing_classes) || lmsSummary.missing_classes.length === 0) {
+                alert('Không có lớp quá hạn nhận xét LMS để copy.');
+                return;
+            }
+            const text = typeof buildLmsOverdueReminderText === 'function'
+                ? buildLmsOverdueReminderText(lmsSummary)
+                : lmsSummary.missing_classes.join('\n');
+            if (!text) return;
+            try {
+                await navigator.clipboard.writeText(text);
+                alert(`Đã copy danh sách ${lmsSummary.missing_classes.length} lớp quá hạn LMS!`);
+            } catch (err) {
+                alert('Không thể copy vào clipboard: ' + (err && err.message ? err.message : String(err)));
+            }
+        }
+
+        async function startSmartScan(options = {}) {
+            if (!canStartAnotherJob()) return;
+            const forceFull = Boolean(options && options.forceFull);
+            if (!isZaloScanPlanRunnable(zaloScanPlan)) {
+                await refreshZaloScanPlan();
+            }
+            if (!isZaloScanPlanRunnable(zaloScanPlan)) {
+                alert('Hãy bấm Kế hoạch & Tick LMS để tạo kế hoạch hai tuần trước khi quét.');
+                return;
+            }
+            await refreshZaloPreflight(zaloScanPlan.snapshot_id);
+            const preflightStatus = getZaloPreflightStatus();
+            if (!zaloPreflight || preflightStatus === 'RED') {
+                const blocker = (zaloPreflight && Array.isArray(zaloPreflight.checks))
+                    ? zaloPreflight.checks.find(item => item.status === 'RED')
+                    : null;
+                alert(blocker ? `${blocker.message}${blocker.action ? `\n${blocker.action}` : ''}` : 'Chưa thể chạy; hãy xem phần kiểm tra an toàn.');
+                return;
+            }
+            await refreshWorkflowStatus({ silent: true, snapshotId: zaloScanPlan.snapshot_id });
+            const rec = smartScanRecommendation;
+            if (!forceFull && rec && rec.mode === 'ALL_CLEAR') {
+                alert(rec.message || 'Tất cả các lớp trong tuần kiểm tra đã hoàn thành, không còn lớp lỗi cần quét lại!');
+                return;
+            }
+            const isRescanMode = Boolean(!forceFull && rec && rec.mode === 'RESCAN_FAILED');
+            const counts = (rec && rec.counts && typeof rec.counts === 'object') ? rec.counts : {};
+            const targetCountLabel = isRescanMode
+                ? Number(counts.rescan_count || 0)
+                : (Number(zaloScanPlan.target_count || 0) + Number(zaloScanPlan.exempt_target_count || 0));
+            const actionDesc = isRescanMode
+                ? `quét lại ${targetCountLabel} lớp lỗi/chưa quét`
+                : `quét toàn tuần (${targetCountLabel} target)`;
+
+            let confirmYellow = false;
+            if (preflightStatus === 'YELLOW' && (zaloPreflight.mode === 'production' || zaloPreflight.requires_confirmation)) {
+                const yellowChecks = (zaloPreflight && Array.isArray(zaloPreflight.checks))
+                    ? zaloPreflight.checks.filter(item => item && item.status === 'YELLOW')
+                    : [];
+                const warningLines = yellowChecks
+                    .map(item => `• ${item.message || item.code || 'Cảnh báo'}${item.action ? ` — ${item.action}` : ''}`)
+                    .join('\n');
+                const confirmPrompt = `Có cảnh báo an toàn trước khi chạy production — ${actionDesc}:\n`
+                    + (warningLines ? `${warningLines}\n\n` : '')
+                    + 'Hãy đọc phần cảnh báo và chỉ tiếp tục khi bạn chắc chắn muốn chạy.';
+                const confirmFn = (typeof window !== 'undefined' && typeof window.confirm === 'function')
+                    ? window.confirm.bind(window)
+                    : (typeof confirm === 'function' ? confirm : null);
+                confirmYellow = confirmFn ? Boolean(confirmFn(confirmPrompt)) : false;
+                if (!confirmYellow) return;
+            }
+
+            if (isRescanMode && typeof rememberSelectiveScanBaseline === 'function') {
+                rememberSelectiveScanBaseline();
+            } else if (!isRescanMode && typeof clearSelectiveScanBaseline === 'function') {
+                clearSelectiveScanBaseline();
+            }
+
+            try {
+                const res = await fetch('/api/workflow/smart-scan', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        snapshot_id: zaloScanPlan.snapshot_id,
+                        confirm_yellow: confirmYellow,
+                        force_full: forceFull,
+                    }),
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    if (isRescanMode && typeof clearSelectiveScanBaseline === 'function') {
+                        clearSelectiveScanBaseline();
+                    }
+                    const detail = data && data.detail;
+                    const message = detail && typeof detail === 'object'
+                        ? (detail.message || detail.code)
+                        : (detail || (data && data.message) || 'Không thể bắt đầu quét.');
+                    alert('Lỗi: ' + message);
+                    return;
+                }
+                if (data.status === 'all_clear' || !data.job_id) {
+                    if (typeof clearSelectiveScanBaseline === 'function') {
+                        clearSelectiveScanBaseline();
+                    }
+                    alert(data.message || 'Tất cả các lớp trong tuần đã hoàn thành!');
+                    return;
+                }
+                trackJob(data.job_id);
+            } catch (_) {
+                if (isRescanMode && typeof clearSelectiveScanBaseline === 'function') {
+                    clearSelectiveScanBaseline();
+                }
+                alert('Lỗi kết nối đến server!');
             }
         }
 

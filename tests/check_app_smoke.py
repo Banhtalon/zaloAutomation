@@ -101,6 +101,10 @@ with tempfile.TemporaryDirectory() as temp_dir:
             "/api/evidence/{job_id}/{filename}": {"get"},
             "/api/today/overview": {"get"},
             "/api/today/sync": {"post"},
+            "/api/workflow/status": {"get"},
+            "/api/workflow/plan-and-lms": {"post"},
+            "/api/workflow/smart-scan": {"post"},
+            "/api/workflow/cancel": {"post"},
         }
         missing = set(required) - set(paths)
         if missing:

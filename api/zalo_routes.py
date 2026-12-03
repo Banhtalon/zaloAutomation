@@ -92,15 +92,16 @@ async def auto_discover(container: AppContainer = Depends(get_container)):
     return {"message": "Đang bắt đầu dò tìm nhóm.", "job_id": job_id}
 
 
-@router.post("/run-scan", dependencies=[Depends(require_operator)])
-async def run_scan(
-    container: AppContainer = Depends(get_container),
-    snapshot_id: int | None = Body(default=None, embed=True),
-    confirm_yellow: bool = Body(default=False, embed=True),
-    selected_target_keys: list[str] | None = Body(default=None, embed=True),
-):
-    # Direct unit calls do not pass through FastAPI's dependency/body parser;
-    # normalize its ``Body(...)`` sentinel values before using them.
+async def admit_zalo_scan_job(
+    container: AppContainer,
+    *,
+    snapshot_id: int | None = None,
+    confirm_yellow: bool = False,
+    selected_target_keys: list[str] | None = None,
+    baseline_job_id: int | None = None,
+    rescan_mode: str | None = None,
+) -> dict[str, object]:
+    """Validate preflight, snapshot freshness and target selection, then admit one ZALO_SCAN job."""
     if not isinstance(snapshot_id, int) or isinstance(snapshot_id, bool):
         snapshot_id = None
     if not isinstance(confirm_yellow, bool):
@@ -139,6 +140,25 @@ async def run_scan(
                 "SCAN_SELECTED_TARGETS_EMPTY",
                 "Danh sách target chọn lọc không được rỗng.",
             )
+    normalized_baseline_job_id: int | None = None
+    if baseline_job_id is not None and not hasattr(baseline_job_id, "default"):
+        if (
+            not isinstance(baseline_job_id, int)
+            or isinstance(baseline_job_id, bool)
+            or baseline_job_id <= 0
+        ):
+            raise public_error(
+                422,
+                "SCAN_BASELINE_JOB_INVALID",
+                "Mã job nền (baseline_job_id) không hợp lệ.",
+            )
+        if normalized_selected_keys is not None:
+            normalized_baseline_job_id = int(baseline_job_id)
+    normalized_rescan_mode = (
+        str(rescan_mode).strip()
+        if isinstance(rescan_mode, str) and rescan_mode.strip() and normalized_selected_keys is not None
+        else None
+    )
     dry_run = container.settings.bcnb_dry_run
     execution_mode = "dry-run" if dry_run else "production"
     preflight = await assess_zalo_scan_preflight(
@@ -273,7 +293,7 @@ async def run_scan(
         dry_run=dry_run,
         confirm_yellow=confirm_yellow,
     )
-    scan_plan = {
+    scan_plan: dict[str, object] = {
         "snapshot_id": snapshot["snapshot_id"],
         "observed_at": snapshot.get("observed_at"),
         "expires_at": validation["expires_at"],
@@ -291,6 +311,10 @@ async def run_scan(
             canonical_target_key(target)
             for target in [*scan_targets, *exempt_targets]
         ]
+        if normalized_baseline_job_id is not None:
+            scan_plan["baseline_job_id"] = normalized_baseline_job_id
+        if normalized_rescan_mode is not None:
+            scan_plan["rescan_mode"] = normalized_rescan_mode
     try:
         job_id = await container.job_repo.create_job(
             "ZALO_SCAN",
@@ -316,7 +340,7 @@ async def run_scan(
             "Một job khác vừa được bắt đầu; hãy chờ job đó kết thúc rồi thử lại.",
         ) from exc
     await enqueue_job(container, job_id)
-    return {
+    result_payload: dict[str, object] = {
         "message": "Bắt đầu quét trong nền...",
         "job_id": job_id,
         "dry_run": dry_run,
@@ -328,6 +352,26 @@ async def run_scan(
         "deferred_target_count": len(deferred_targets),
         "selective_rescan": normalized_selected_keys is not None,
     }
+    if normalized_baseline_job_id is not None:
+        result_payload["baseline_job_id"] = normalized_baseline_job_id
+    return result_payload
+
+
+@router.post("/run-scan", dependencies=[Depends(require_operator)])
+async def run_scan(
+    container: AppContainer = Depends(get_container),
+    snapshot_id: int | None = Body(default=None, embed=True),
+    confirm_yellow: bool = Body(default=False, embed=True),
+    selected_target_keys: list[str] | None = Body(default=None, embed=True),
+    baseline_job_id: int | None = Body(default=None, embed=True),
+):
+    return await admit_zalo_scan_job(
+        container,
+        snapshot_id=snapshot_id,
+        confirm_yellow=confirm_yellow,
+        selected_target_keys=selected_target_keys,
+        baseline_job_id=baseline_job_id,
+    )
 
 
 @router.post("/api/zalo-manual-approve", dependencies=[Depends(require_operator)])

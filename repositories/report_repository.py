@@ -1565,6 +1565,24 @@ class ReportRepository:
                 if envelope.get("snapshot_id") is not None
                 else scan_plan.get("snapshot_id")
             )
+            raw_baseline_job_id = (
+                envelope.get("baseline_job_id")
+                if envelope.get("baseline_job_id") is not None
+                else scan_plan.get("baseline_job_id")
+            )
+            baseline_job_id = (
+                int(raw_baseline_job_id)
+                if isinstance(raw_baseline_job_id, int)
+                and not isinstance(raw_baseline_job_id, bool)
+                and raw_baseline_job_id > 0
+                else None
+            )
+            raw_rescan_mode = (
+                envelope.get("rescan_mode")
+                if envelope.get("rescan_mode") is not None
+                else scan_plan.get("rescan_mode")
+            )
+            rescan_mode = str(raw_rescan_mode).strip() if raw_rescan_mode else None
             exec_mode = (
                 str(req_payload.get("execution_mode"))
                 if isinstance(req_payload, dict)
@@ -1690,6 +1708,8 @@ class ReportRepository:
                 "execution_mode": exec_mode,
                 "selective_rescan": selective_rescan,
                 "snapshot_id": snapshot_id,
+                "baseline_job_id": baseline_job_id,
+                "rescan_mode": rescan_mode,
                 "created_at": j_created,
                 "started_at": j_started,
                 "finished_at": j_finished,
@@ -3097,13 +3117,21 @@ class ReportRepository:
             is_for_period = bool(period_items) or (selected_period in j["declared_periods"])
             if not is_for_period:
                 continue
+            req_pair = j.get("required_week")
             jobs_for_week.append(
                 {
                     "job_id": j["job_id"],
+                    "job_type": j["job_type"],
                     "status": j["status"],
                     "execution_mode": j["execution_mode"],
                     "selective_rescan": j["selective_rescan"],
                     "snapshot_id": j["snapshot_id"],
+                    "baseline_job_id": j.get("baseline_job_id"),
+                    "required_week": (
+                        {"week": int(req_pair[0]), "year": int(req_pair[1])}
+                        if isinstance(req_pair, tuple) and len(req_pair) == 2
+                        else None
+                    ),
                     "created_at": j["created_at"],
                     "finished_at": j["finished_at"],
                     "target_count": len(period_items),
@@ -3321,17 +3349,80 @@ class ReportRepository:
                         )
                 selected_raw_items.append(entry)
         elif matching_jobs_chronological:
-            # Enforce same-snapshot boundary for selective ZALO_SCAN, while allowing
-            # TODAY_REALTIME_SYNC to overlay compatible rows on top of the latest baseline.
+            # Enforce same-snapshot boundary for legacy selective ZALO_SCAN, while allowing
+            # explicit baseline_job_id smart rescans and TODAY_REALTIME_SYNC to overlay
+            # compatible rows on top of the verified full baseline for the same week.
             latest_job = matching_jobs_chronological[-1]
             active_snapshot_id = latest_job["snapshot_id"]
+            linked_baseline_job_id: int | None = None
+            linked_baseline_snap: Any = None
+            if latest_job["selective_rescan"]:
+                anchor_selective = next(
+                    (
+                        j
+                        for j in reversed(matching_jobs_chronological)
+                        if j.get("job_type") != "TODAY_REALTIME_SYNC"
+                    ),
+                    None,
+                )
+                cand_base_id = (
+                    anchor_selective.get("baseline_job_id")
+                    if isinstance(anchor_selective, dict)
+                    and anchor_selective.get("selective_rescan")
+                    else None
+                )
+                if isinstance(anchor_selective, dict) and isinstance(cand_base_id, int) and cand_base_id > 0:
+                    anchor_job_id = int(anchor_selective["job_id"])
+                    matched_base = next(
+                        (
+                            j
+                            for j in matching_jobs_chronological
+                            if j["job_id"] == cand_base_id
+                            and j["job_id"] < anchor_job_id
+                            and j.get("job_type") == "ZALO_SCAN"
+                            and not j["selective_rescan"]
+                            and j["status"] in {"SUCCESS", "PARTIAL_SUCCESS"}
+                        ),
+                        None,
+                    )
+                    if matched_base is not None:
+                        linked_baseline_job_id = int(matched_base["job_id"])
+                        linked_baseline_snap = matched_base["snapshot_id"]
+
             if not latest_job["selective_rescan"] or (
                 active_snapshot_id is None
                 and latest_job.get("job_type") != "TODAY_REALTIME_SYNC"
             ):
                 jobs_to_merge = [latest_job]
+            elif linked_baseline_job_id is not None:
+                chain = []
+                for j in reversed(matching_jobs_chronological):
+                    if j["job_id"] == linked_baseline_job_id:
+                        chain.append(j)
+                        break
+                    if j["job_id"] < linked_baseline_job_id:
+                        break
+                    is_today_sync = j.get("job_type") == "TODAY_REALTIME_SYNC"
+                    if is_today_sync:
+                        chain.append(j)
+                        continue
+                    if not j["selective_rescan"]:
+                        # Encountered a different full scan newer than linked_baseline_job_id: stop fail-closed.
+                        break
+                    if (
+                        j.get("baseline_job_id") == linked_baseline_job_id
+                        or (
+                            linked_baseline_snap is not None
+                            and j["snapshot_id"] == linked_baseline_snap
+                        )
+                    ):
+                        chain.append(j)
+                        continue
+                    break
+                chain.reverse()
+                jobs_to_merge = chain or [latest_job]
             else:
-                chain: list[dict[str, Any]] = []
+                chain = []
                 required_zalo_scan_snap: Any = None
                 for j in reversed(matching_jobs_chronological):
                     is_today_sync = j.get("job_type") == "TODAY_REALTIME_SYNC"
@@ -3436,9 +3527,18 @@ class ReportRepository:
                     cand_sid = str(cand.get("bcnb_session_id") or "").strip()
                     if date_iso and cand_date and cand_date != date_iso:
                         continue
-                    if not item_sid or not cand_sid or cand_sid != item_sid:
+                    if item_sid and cand_sid:
+                        if cand_sid == item_sid:
+                            return True
                         continue
-                    return True
+                    if (
+                        linked_baseline_job_id is not None
+                        and len(snap_candidates) == 1
+                        and date_iso
+                        and cand_date
+                        and cand_date == date_iso
+                    ):
+                        return True
                 return False
 
             has_full_baseline = any(

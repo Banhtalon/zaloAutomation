@@ -23,6 +23,7 @@ from services.job_dispatcher import JobDispatcher
 from services.external_gateways import ExternalGateways
 from services.runtime import WorkerRuntime
 from services.upload_store import UploadStore
+from services.weekly_workflow_service import WeeklyWorkflowCoordinator
 
 
 class AppContainer:
@@ -90,6 +91,7 @@ class AppContainer:
         self.started_monotonic: float | None = None
         self._started = False
         self._class_lifecycle_task: asyncio.Task | None = None
+        self.workflow_coordinator = WeeklyWorkflowCoordinator()
 
     def _new_log_manager(self) -> LogManager:
         return LogManager(
@@ -187,12 +189,14 @@ class AppContainer:
                 await self._class_lifecycle_task
             self._class_lifecycle_task = None
         if not self._started:
+            await self.workflow_coordinator.shutdown()
             await self.dispatcher.shutdown_jobs()
             return
         manager = self.log_manager
         if manager is None:
             raise RuntimeError("Log manager không tồn tại khi dừng ứng dụng.")
         with database_context(self.settings.database_path), use_log_manager(manager):
+            await self.workflow_coordinator.shutdown()
             await self.dispatcher.shutdown_jobs()
             log_message("Ứng dụng đã dừng.", event="app.stopped")
         manager.close()

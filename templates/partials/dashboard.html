@@ -65,31 +65,25 @@
 
     <!-- COMPACT SAFETY & CONTROL BAR -->
     <div class="glass-panel p-3 shrink-0">
-        <!-- ROW 1: PRIMARY 3-STEP WORKFLOW (LEFT) & SECONDARY POST-SCAN TOOLS (RIGHT) -->
+        <!-- ROW 1: PRIMARY 2-BUTTON WORKFLOW (LEFT) & SECONDARY POST-SCAN TOOLS (RIGHT) -->
         <div class="dashboard-action-bar flex flex-wrap items-center justify-between gap-3">
-            <div class="dashboard-workflow-group flex flex-wrap items-center gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-300" role="group" aria-label="Quy trình thực thi chính">
-                <button type="button" id="btn-discover" onclick="startAutoDiscover()" class="action-button action-button--discover" title="Bước 1: Đọc BCNB và lập kế hoạch 2 tuần">
+            <div class="dashboard-workflow-group flex flex-wrap items-center gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-300" role="group" aria-label="Quy trình thực thi chính 2 bước">
+                <button type="button" id="btn-discover" onclick="startPlanAndLmsWorkflow()" class="action-button action-button--discover" title="Bước 1: Tự động Dò kế hoạch 2 tuần → Quét LMS → Tự tích NX LMS cho các lớp đủ điều kiện">
                     <span class="step-pill step-pill--dark">1</span>
-                    <i class="fa-solid fa-compass" aria-hidden="true"></i> Dò kế hoạch
+                    <i class="fa-solid fa-compass" aria-hidden="true"></i>
+                    <span id="btn-discover-label">Kế hoạch &amp; Tick LMS</span>
                 </button>
                 <i class="fa-solid fa-chevron-right text-slate-400 text-xs hidden sm:inline" aria-hidden="true"></i>
-                <button type="button" id="btn-scan" onclick="startScan()" class="action-button action-button--scan" title="Bước 2: Kiểm tra an toàn và quét tin nhắn báo cáo Zalo">
+                <button type="button" id="btn-scan" onclick="startSmartScan()" class="action-button action-button--scan" title="Bước 2: Tự quét toàn tuần nếu là lần đầu, hoặc tự quét lại các lớp lỗi nếu là lần 2+">
                     <span class="step-pill step-pill--light">2</span>
-                    <i class="fa-solid fa-bolt" aria-hidden="true"></i> Bắt đầu quét
-                </button>
-                <i class="fa-solid fa-chevron-right text-slate-400 text-xs hidden sm:inline" aria-hidden="true"></i>
-                <button type="button" id="btn-lms-run" onclick="openLmsModal()" class="action-button action-button--lms" title="Bước 3: Quét trang LMS và đối chiếu tích BCNB">
-                    <span class="step-pill step-pill--dark">3</span>
-                    <i class="fa-solid fa-check-double" aria-hidden="true"></i> Tick LMS
+                    <i class="fa-solid fa-bolt" aria-hidden="true"></i>
+                    <span id="btn-scan-label">Quét hoàn thành</span>
                 </button>
             </div>
 
             <div class="dashboard-actions flex flex-wrap items-center gap-2 bg-slate-200/90 p-1.5 rounded-xl border border-slate-400/80" role="group" aria-label="Công cụ hậu kiểm và xuất báo cáo">
                 <button type="button" id="btn-filter-unreported" onclick="toggleUnreportedFilter()" class="action-button action-button--filter" title="Chỉ hiển thị các lớp trễ hoặc cần kiểm tra thủ công">
                     <i class="fa-solid fa-filter text-rose-600" aria-hidden="true"></i> Cần xem lại
-                </button>
-                <button type="button" id="btn-rescan-failed" onclick="startSelectiveRescanFailed()" class="action-button action-button--dark" title="Chỉ quét lại các lớp đang báo lỗi hoặc cần xem lại trong tuần">
-                    <i class="fa-solid fa-rotate text-amber-400" aria-hidden="true"></i> Quét lại lớp lỗi
                 </button>
                 <button type="button" id="btn-copy-reminders" onclick="copyZaloTeacherReminders()" class="action-button action-button--tool" title="Copy danh sách lớp chưa báo cáo gom theo giáo viên">
                     <i class="fa-regular fa-copy text-blue-600" aria-hidden="true"></i> Copy nhắc GV
@@ -100,8 +94,44 @@
             </div>
         </div>
 
-        <!-- HIDDEN BY DEFAULT: SEARCH, WEEKLY HISTORY, PREFLIGHT STRIP & MANUAL REVIEW QUEUE -->
+        <!-- LIVE MULTI-STEP WORKFLOW PROGRESS STRIP -->
+        <div id="workflow-progress-banner" class="hidden mt-2.5 rounded-xl border-2 border-indigo-300 bg-indigo-50/90 px-3.5 py-2.5 text-xs text-slate-800 space-y-2 shadow-sm" role="status" aria-live="polite">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div id="workflow-step-pills" class="flex flex-wrap items-center gap-1.5"></div>
+                <div class="flex flex-wrap items-center gap-2 shrink-0">
+                    <button type="button" id="btn-workflow-copy-lms-overdue" onclick="copyWorkflowLmsOverdue()" class="hidden preflight-refresh px-2.5 py-1 text-[11px] font-extrabold text-rose-900" title="Copy danh sách lớp quá hạn nhận xét LMS vừa quét">
+                        <i class="fa-regular fa-copy text-rose-600" aria-hidden="true"></i> Copy quá hạn LMS
+                    </button>
+                    <button type="button" id="btn-workflow-cancel" onclick="cancelActiveWorkflow()" class="hidden action-button action-button--danger min-h-[28px] px-2.5 py-1 text-[11px]" title="Hủy chuỗi Kế hoạch &amp; Tick LMS đang chạy">
+                        <i class="fa-solid fa-stop" aria-hidden="true"></i> Hủy chuỗi
+                    </button>
+                </div>
+            </div>
+            <div id="workflow-progress-text" class="font-bold text-slate-800"></div>
+        </div>
+
+        <!-- HIDDEN BY DEFAULT: SEARCH, WEEKLY HISTORY, MANUAL OVERRIDES, PREFLIGHT STRIP & MANUAL REVIEW QUEUE -->
         <div id="dashboard-advanced-panel" class="hidden mt-2.5 pt-2.5 border-t border-slate-200 space-y-2.5">
+            <!-- MANUAL / OVERRIDE TOOLS -->
+            <div class="well-inset px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
+                <span class="font-extrabold uppercase tracking-wider text-[11px] text-slate-600">
+                    <i class="fa-solid fa-wrench text-slate-500 mr-1" aria-hidden="true"></i>Thao tác lẻ / Nâng cao
+                </span>
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" id="btn-discover-only" onclick="startAutoDiscover()" class="preflight-refresh px-2.5 py-1 text-[11px] font-extrabold" title="Chỉ dò kế hoạch 2 tuần BCNB (không chạy LMS)">
+                        <i class="fa-solid fa-compass text-amber-600" aria-hidden="true"></i> Chỉ dò kế hoạch
+                    </button>
+                    <button type="button" id="btn-lms-run" onclick="openLmsModal()" class="preflight-refresh px-2.5 py-1 text-[11px] font-extrabold" title="Mở hộp thoại Tick LMS thủ công để xem trước từng lớp hoặc tải ảnh">
+                        <i class="fa-solid fa-check-double text-emerald-700" aria-hidden="true"></i> Tick LMS thủ công
+                    </button>
+                    <button type="button" id="btn-rescan-failed" onclick="startSelectiveRescanFailed()" class="preflight-refresh px-2.5 py-1 text-[11px] font-extrabold" title="Chỉ quét lại các lớp đang báo lỗi trên bảng hiện tại">
+                        <i class="fa-solid fa-rotate text-amber-600" aria-hidden="true"></i> Quét lại lớp lỗi (thủ công)
+                    </button>
+                    <button type="button" id="btn-force-full-scan" onclick="startSmartScan({ forceFull: true })" class="preflight-refresh px-2.5 py-1 text-[11px] font-extrabold" title="Ép quét mới lại toàn bộ các lớp trong tuần bất kể đã quét trước đó">
+                        <i class="fa-solid fa-arrows-spin text-blue-600" aria-hidden="true"></i> Ép quét lại toàn tuần
+                    </button>
+                </div>
+            </div>
             <!-- ROW 2: MERGED SEARCH & WEEKLY HISTORY FILTER BAR (RECESSED WELL) -->
             <div class="well-inset p-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs text-slate-800">
                 <div class="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">

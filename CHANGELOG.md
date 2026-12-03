@@ -4,6 +4,27 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-03] — Tinh gọn luồng Quét hoàn thành tuần còn 2 nút chính (`1. Kế hoạch & Tick LMS` + `2. Quét hoàn thành` thông minh Lần 1 / Lần 2+) (`DEC-060`)
+
+- **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only `Neon XHigh` (`gemini-4-neon-xhigh`, `@verifier`, `#4`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]` sau khi xử lý triệt để 1 P1 week-rollover baseline, 3 P2 và 2 Note từ vòng `#2`).
+- **Backend điều phối chuỗi & Quét thông minh (`services/weekly_workflow_service.py`, `api/workflow_routes.py`, `api/zalo_routes.py`, `repositories/report_repository.py`, `services/zalo_parallel_service.py`, `services/zalo_service.py`, `core/container.py`, `main.py`)**:
+  - **Nút 1 — `WeeklyWorkflowCoordinator` (`POST /api/workflow/plan-and-lms`, `require_admin`)**: Tự động chạy tuần tự phía server `ZALO_DISCOVERY` (dò kế hoạch 2 tuần BCNB + nhóm Zalo) → `LMS_ANALYSIS` (quét quá hạn MindX LMS & đối chiếu lệch buổi `DEC-052`) → `LMS_AUTOMATION` (tự xác nhận qua hợp đồng `lms_confirmations` + `plan_digest` + `selection_digest` tiêu chuẩn, tự tích các lớp đủ điều kiện). Tự bỏ qua sạch (`SKIPPED`) khi `all_eligible_already_checked`; dừng fail-closed trước mọi `blocking_issues`, `AUDIT_PENDING`, `PRODUCTION_NOT_READY`, đổi mode `bcnb_dry_run` giữa chừng, hoặc lỗi tạo/đẩy job (`_schedule_or_fail_job` chống job `PENDING` mồ côi); tuyệt đối không rò rỉ `confirmation_token` qua `GET /api/workflow/status` (`require_viewer`) và hỗ trợ hủy an toàn qua `POST /api/workflow/cancel` (`require_operator`).
+  - **Nút 2 — `resolve_smart_scan_plan` (`POST /api/workflow/smart-scan`, `require_operator`)**: Tự động phân loại `required_week` theo đúng `execution_mode` (`dry-run` vs `production`) và chống nhận nhầm baseline từ tuần trước khi chuyển tuần (`required_week` trên `jobs_for_week` + `target_count > 0`, không coi `TODAY_REALTIME_SYNC` hay dry-run là baseline full):
+    - `FULL_FIRST_SCAN` (Lần 1): Chưa có full `ZALO_SCAN` cho `required_week` + mode hiện hành → chạy quét đầy đủ.
+    - `RESCAN_FAILED` (Lần 2+): Đã có full baseline → chỉ quét lại toàn bộ lớp lỗi (`is_failed == True`: Zalo `MISSING`/`REVIEW`, LMS thiếu điểm danh/nhận xét, SPCK thiếu/thiếu NX gồm cả Buổi 14 `exempt_targets`) cộng các lớp mới/chưa quét (`NOT_SCANNED`/hoãn cũ), gắn `baseline_job_id` vào `scan_plan` & kết quả job.
+    - `ALL_CLEAR`: `0` lớp cần quét lại (khi `req_eligible` không rỗng) → báo hoàn thành 100%, không mở trình duyệt hay tạo job mới.
+    - Hỗ trợ `force_full=True` và giữ nguyên toàn bộ chốt preflight `RED` (chặn cứng) / `YELLOW` (xác nhận 1 lần qua `confirm_yellow`).
+  - **Ghép kết quả xuyên snapshot an toàn (`repositories/report_repository.py`)**: Khi `ZALO_SCAN` chọn lọc khai báo `baseline_job_id` trỏ tới full `ZALO_SCAN` hợp lệ cùng tuần/cùng mode trước đó (và `active_snapshot_id` không rỗng), `get_weekly_summary` ghép chuỗi xuyên qua `snapshot_id` mới hơn để bảo toàn toàn bộ lớp đã đạt ở Lần 1 đồng thời vẫn lọc qua `_is_compatible_with_active_snapshot`; giữ nguyên 100% cơ chế cô lập same-snapshot cho selective scan legacy không gắn `baseline_job_id`.
+- **Frontend Phương án A (`templates/partials/dashboard.html`, `static/js/state.js`, `static/js/jobs.js`, `static/css/app.css`)**:
+  - Tinh gọn thanh hành động chính `#tab-dashboard` còn đúng **2 nút chính**: `1. Kế hoạch & Tick LMS` (`#btn-discover`) và `2. Quét hoàn thành` (`#btn-scan`, nhãn động: `Quét lần đầu (N lớp)` / `Quét lại lớp lỗi (K lớp)` / `Đã hoàn thành tuần`), đưa các nút thủ công (`Dò kế hoạch riêng`, `Tick LMS thủ công`, `Quét lại lớp lỗi`, `Quét lại toàn bộ tuần`) gọn vào bảng `Bộ lọc` (`#dashboard-advanced-panel`).
+  - Thêm banner tiến độ chuỗi `#workflow-progress-banner` (3 chip bước, nút `Copy quá hạn LMS`, nút `Hủy chuỗi`), đồng bộ polling workflow khi tải lại trang và tự chặn mở popup `showLmsReview` / `alert()` khi `LMS_ANALYSIS`/`LMS_AUTOMATION` thuộc quyền quản lý của chuỗi workflow.
+- **Bằng chứng kiểm chứng (`[FULL GATE]`)**:
+  - Bộ test mới & mở rộng: `tests/test_weekly_workflow.py` (**`13/13 OK`** phủ happy path, 0 rò rỉ token, `all_eligible_already_checked`, `blocking_issues`, cancel/concurrency, `AUDIT_PENDING`, RBAC Web, `YELLOW` preflight, `force_full`, cross-snapshot merge, week-rollover Case A/B, Step 2 exception), `tests/check_app_smoke.py`, `tests/check_template_js.js` (bổ sung test hành vi #15 `checkTwoButtonWeeklyWorkflow`).
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`817/817`** regression tests `OK` trong `310.925s`, branch coverage **`80.7%`**, Ruff `0`, Mypy `0` trên `82` source files, `PHASE 9A QUALITY PASS` `secrets=0`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=8 handlers=52 behavior=15`, `compileall` `exit 0`).
+  - Offline Graphify AST sync (`GRAPHIFY_BACKEND=none`): `4716 nodes, 14196 edges, 172 communities` (`exit 0`).
+
+---
+
 ## [2026-12-01] — Ưu tiên sắp xếp lớp thiếu cả Zalo & LMS lên đầu báo cáo, gắn nút/link Teaching (Hướng 2), bỏ chuỗi `HS nghỉ miễn` & lọc lỗi PHP cột Giảng viên
 
 - **Phân loại luồng**: `[FAST-TRACK]` (`DEC-047`, chỉ chỉnh định dạng hiển thị/sắp xếp báo cáo Email/CSV/Dashboard và bộ test tương ứng; không chạm trình duyệt, thao tác ghi BCNB/Teaching, DB schema hay bảo mật/PII).

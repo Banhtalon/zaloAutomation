@@ -611,6 +611,69 @@ input::placeholder {
     text-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
 }
 
+.action-button--scan.action-button--rescan-mode {
+    background: linear-gradient(180deg, #1E293B 0%, #0F172A 100%) !important;
+    border-color: #0F172A !important;
+    border-bottom: 4px solid #020617 !important;
+    box-shadow: 0 4px 10px rgba(15, 23, 42, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.action-button--scan.action-button--clear-mode {
+    background: linear-gradient(180deg, #047857 0%, #065F46 100%) !important;
+    border-color: #064E3B !important;
+    border-bottom: 4px solid #022C22 !important;
+    box-shadow: 0 4px 10px rgba(4, 120, 87, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.workflow-step-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: 9999px;
+    font-size: 11px;
+    font-weight: 800;
+    border: 1px solid #CBD5E1;
+    background: #FFFFFF;
+    color: #334155;
+}
+
+.workflow-step-chip.is-running {
+    border-color: #6366F1;
+    background: #EEF2FF;
+    color: #312E81;
+}
+
+.workflow-step-chip.is-success {
+    border-color: #34D399;
+    background: #ECFDF5;
+    color: #065F46;
+}
+
+.workflow-step-chip.is-skipped {
+    border-color: #94A3B8;
+    background: #F1F5F9;
+    color: #475569;
+}
+
+.workflow-step-chip.is-partial_success {
+    border-color: #F59E0B;
+    background: #FFFBEB;
+    color: #92400E;
+}
+
+.workflow-step-chip.is-failed {
+    border-color: #FB7185;
+    background: #FFF1F2;
+    color: #9F1239;
+}
+
+.workflow-step-chip.is-cancelled {
+    border-color: #94A3B8;
+    background: #E2E8F0;
+    color: #334155;
+}
+
 /* Step 3: Emerald 3D (Tick LMS / Nộp Form — WCAG AA >= 5.48:1 with white text) */
 .action-button--lms {
     color: #FFFFFF !important;

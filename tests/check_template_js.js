@@ -59,6 +59,9 @@ const requiredIds = [
   'btn-export-weekly-csv', 'history-week-select', 'history-job-select',
   'btn-load-weekly-history', 'weekly-history-status-badge',
   'count-late', 'btn-discover', 'btn-scan', 'btn-lms-run',
+  'btn-discover-label', 'btn-scan-label', 'btn-discover-only', 'btn-force-full-scan',
+  'workflow-progress-banner', 'workflow-step-pills', 'workflow-progress-text',
+  'btn-workflow-copy-lms-overdue', 'btn-workflow-cancel',
   'dashboard-compact-strip', 'dashboard-preflight-pill',
   'dashboard-plan-strip-text', 'dashboard-progress-strip-text',
   'dashboard-preflight-drawer', 'dashboard-preflight-drawer-checks',
@@ -4136,6 +4139,269 @@ async function checkTodayLivePageWorkflow() {
   );
 }
 
+async function checkTwoButtonWeeklyWorkflow() {
+  const requests = [];
+  let confirmCalls = 0;
+  let workflowStatusPayload = {
+    workflow: null,
+    smart_scan: {
+      available: true,
+      mode: 'FULL_FIRST_SCAN',
+      snapshot_id: 50,
+      required_week: { week: 48, year: 2026 },
+      execution_mode: 'production',
+      dry_run: false,
+      baseline_job_id: null,
+      target_keys: null,
+      counts: { total_in_plan: 12, rescan_count: 12, failed_count: 0, unscanned_new_count: 12, passed_carried_count: 0 },
+      message: 'Lần đầu tuần W48/2026: sẽ quét toàn bộ 12 lớp.',
+    },
+  };
+  let preflightPayload = {
+    status: 'YELLOW',
+    run_allowed: true,
+    requires_confirmation: true,
+    mode: 'production',
+    snapshot_id: 50,
+    target_count: 12,
+    checks: [{ code: 'SCAN_PLAN_DROPPED_ROWS', status: 'YELLOW', message: 'Có 1 dòng bị loại.' }],
+  };
+  const harness = createFrontendHarness(async (url, init = {}) => {
+    requests.push({ url, method: init.method || 'GET', body: init.body || null });
+    if (url.startsWith('/api/workflow/status')) {
+      return { ok: true, status: 200, json: async () => workflowStatusPayload };
+    }
+    if (url === '/api/workflow/plan-and-lms') {
+      const startedWf = {
+        workflow_id: 'wf-test-1',
+        kind: 'PLAN_AND_LMS',
+        status: 'RUNNING',
+        active_job_id: 701,
+        message: 'Bước 1/3: Đang dò kế hoạch...',
+        steps: [
+          { key: 'discovery', label: 'Dò kế hoạch 2 tuần', status: 'RUNNING', job_id: 701 },
+          { key: 'lms_analysis', label: 'Quét LMS & đối chiếu', status: 'PENDING', job_id: 702 },
+          { key: 'lms_tick', label: 'Tự động tích NX LMS', status: 'PENDING', job_id: 703 },
+        ],
+        lms_summary: {
+          week: 48,
+          year: 2026,
+          missing_classes: ['VT-C4K-GB01'],
+          overdue_details: { 'VT-C4K-GB01': 'Buổi 3' },
+        },
+      };
+      workflowStatusPayload = { ...workflowStatusPayload, workflow: startedWf };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'started',
+          workflow_id: 'wf-test-1',
+          initial_job_id: 701,
+          workflow: startedWf,
+        }),
+      };
+    }
+    if (url === '/api/workflow/smart-scan') {
+      const parsed = JSON.parse(init.body || '{}');
+      if (workflowStatusPayload.smart_scan.mode === 'ALL_CLEAR' && !parsed.force_full) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'all_clear', mode: 'ALL_CLEAR', job_id: null, message: 'Tuần W48 đã hoàn thành 100%.' }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'started',
+          mode: parsed.force_full ? 'FULL_FIRST_SCAN' : workflowStatusPayload.smart_scan.mode,
+          job_id: 710,
+        }),
+      };
+    }
+    if (url.startsWith('/api/zalo-scan-preflight')) {
+      return { ok: true, status: 200, json: async () => preflightPayload };
+    }
+    if (url === '/api/zalo-scan-plan') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          snapshot_id: 50,
+          required_week: { week: 48, year: 2026 },
+          latest_week: { week: 49, year: 2026 },
+          selected_weeks: [{ week: 48, year: 2026 }, { week: 49, year: 2026 }],
+          target_count: 12,
+          exempt_target_count: 0,
+        }),
+      };
+    }
+    if (url.startsWith('/api/reports/weekly-summary')) {
+      return { ok: true, status: 200, json: async () => ({ week: 48, year: 2026, items: [], rows: [], jobs: [], available_weeks: [] }) };
+    }
+    if (url === '/api/jobs/latest') {
+      return { ok: true, status: 200, json: async () => null };
+    }
+    if (url.startsWith('/api/jobs/')) {
+      return { ok: true, status: 200, json: async () => ({ id: 701, job_type: 'ZALO_DISCOVERY', status: 'RUNNING', message: 'Đang chạy' }) };
+    }
+    if (url.startsWith('/api/logs')) {
+      return { ok: true, status: 200, json: async () => ({ records: [], cursor: 0 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+  harness.context.confirm = () => {
+    confirmCalls += 1;
+    return true;
+  };
+  harness.context.window.confirm = harness.context.confirm;
+
+  vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), harness.context);
+  vm.runInContext(scriptSourceByPath.get('/static/js/lms.js'), harness.context);
+  vm.runInContext(jobsSource, harness.context);
+  await flushAsyncWork();
+
+  // 1. Dynamic Nút 2 label: FULL_FIRST_SCAN
+  await vm.runInContext('refreshZaloScanPlan()', harness.context);
+  assertFrontend(
+    harness.elements.get('btn-scan-label').textContent.includes('Quét lần đầu (12 lớp)'),
+    'Nút 2 label must show Quét lần đầu (12 lớp) for FULL_FIRST_SCAN',
+  );
+
+  // 2. Nút 1: startPlanAndLmsWorkflow() calls /api/workflow/plan-and-lms and suppresses LMS modal for workflow child job
+  await vm.runInContext('startPlanAndLmsWorkflow()', harness.context);
+  assertFrontend(
+    requests.some(r => r.url === '/api/workflow/plan-and-lms' && r.method === 'POST'),
+    'startPlanAndLmsWorkflow must POST /api/workflow/plan-and-lms',
+  );
+  assertFrontend(confirmCalls === 1, 'Production Plan & Tick LMS must confirm once');
+  const modalEl = harness.context.document.getElementById('lmsModal');
+  modalEl.classList.add('hidden');
+  // Also simulate mid-workflow reload race where activeWorkflowState is still null when terminal LMS_ANALYSIS fires
+  vm.runInContext('activeWorkflowState = null;', harness.context);
+  await vm.runInContext(
+    `handleTerminalJob(
+      { id: 702, job_type: 'LMS_ANALYSIS', status: 'SUCCESS', message: 'OK' },
+      { kind: 'lms_preview', week: 48, year: 2026, classes_to_tick: ['VT-A'], missing_classes: [] }
+    )`,
+    harness.context,
+  );
+  assertFrontend(
+    modalEl.classList.contains('hidden'),
+    'Workflow-owned LMS_ANALYSIS completion must hydrate workflow state and not pop up manual LMS review modal',
+  );
+
+  // 3. Copy overdue LMS classes from workflow banner
+  await vm.runInContext('copyWorkflowLmsOverdue()', harness.context);
+  assertFrontend(
+    harness.clipboardWrites.some(txt => txt.includes('VT-C4K-GB01')),
+    'copyWorkflowLmsOverdue must copy overdue LMS class codes from workflow lms_summary',
+  );
+
+  // 4. Switch to RESCAN_FAILED (Lần 2+) and verify smart-scan POST & label
+  vm.runInContext('activeWorkflowState = null; currentJobActive = false; stopWorkflowPolling(); stopJobPolling();', harness.context);
+  workflowStatusPayload = {
+    workflow: null,
+    smart_scan: {
+      available: true,
+      mode: 'RESCAN_FAILED',
+      snapshot_id: 50,
+      required_week: { week: 48, year: 2026 },
+      execution_mode: 'production',
+      dry_run: false,
+      baseline_job_id: 650,
+      target_keys: ['2026-W48|VT-FAIL-1|2|2026-11-28'],
+      counts: { total_in_plan: 12, rescan_count: 3, failed_count: 2, unscanned_new_count: 1, passed_carried_count: 9 },
+      message: 'Lần 2+ tuần W48/2026: sẽ quét lại 3 lớp.',
+    },
+  };
+  await vm.runInContext('refreshWorkflowStatus({ silent: true })', harness.context);
+  assertFrontend(
+    harness.elements.get('btn-scan-label').textContent.includes('Quét lại lớp lỗi (3 lớp)'),
+    'Nút 2 label must show Quét lại lớp lỗi (3 lớp) for RESCAN_FAILED',
+  );
+  const beforeConfirm = confirmCalls;
+  await vm.runInContext('startSmartScan()', harness.context);
+  assertFrontend(confirmCalls === beforeConfirm + 1, 'YELLOW production smart-scan must prompt once');
+  const smartScanReq = requests.find(r => r.url === '/api/workflow/smart-scan' && r.method === 'POST');
+  assertFrontend(Boolean(smartScanReq), 'startSmartScan must POST /api/workflow/smart-scan');
+  assertFrontend(
+    JSON.parse(smartScanReq.body).confirm_yellow === true && JSON.parse(smartScanReq.body).force_full === false,
+    'startSmartScan must pass confirm_yellow=true and force_full=false',
+  );
+
+  // 5. ALL_CLEAR shows friendly alert without posting smart-scan
+  vm.runInContext('currentJobActive = false; stopJobPolling();', harness.context);
+  workflowStatusPayload = {
+    workflow: null,
+    smart_scan: {
+      available: true,
+      mode: 'ALL_CLEAR',
+      snapshot_id: 50,
+      required_week: { week: 48, year: 2026 },
+      execution_mode: 'production',
+      dry_run: false,
+      baseline_job_id: 650,
+      target_keys: [],
+      counts: { total_in_plan: 12, rescan_count: 0, failed_count: 0, unscanned_new_count: 0, passed_carried_count: 12 },
+      message: '✅ Tuần W48/2026 đã hoàn thành.',
+    },
+  };
+  await vm.runInContext('refreshWorkflowStatus({ silent: true })', harness.context);
+  assertFrontend(
+    harness.elements.get('btn-scan-label').textContent === 'Đã hoàn thành tuần',
+    'Nút 2 label must show Đã hoàn thành tuần for ALL_CLEAR',
+  );
+  const reqCountBeforeAllClear = requests.filter(r => r.url === '/api/workflow/smart-scan').length;
+  await vm.runInContext('startSmartScan()', harness.context);
+  assertFrontend(
+    requests.filter(r => r.url === '/api/workflow/smart-scan').length === reqCountBeforeAllClear,
+    'ALL_CLEAR must not POST /api/workflow/smart-scan',
+  );
+  assertFrontend(
+    (harness.alerts.at(-1) || '').includes('đã hoàn thành'),
+    'ALL_CLEAR must alert completion message',
+  );
+
+  // 6. collectFailedRequiredWeekTargetKeys includes LMS & SPCK failures (not just Zalo MISSING/REVIEW)
+  const failedKeySummary = vm.runInContext(
+    `collectFailedRequiredWeekTargetKeys([
+      {
+        group: 'VT-PASS',
+        status: '✅ Đã nộp',
+        category: 'DONE',
+        is_failed: false,
+        scan_target: { week: 48, year: 2026, class_code: 'VT-PASS', lesson: '2', class_date_iso: '2026-11-28' },
+      },
+      {
+        group: 'VT-LMS-FAIL',
+        status: '✅ Đã nộp',
+        category: 'DONE',
+        lms_status: '❌ Chưa điểm danh LMS',
+        is_failed: true,
+        scan_target: { week: 48, year: 2026, class_code: 'VT-LMS-FAIL', lesson: '2', class_date_iso: '2026-11-28' },
+      },
+      {
+        group: 'VT-SPCK-B14',
+        status: '✅ Miễn báo cáo (Buổi 14)',
+        category: 'EXEMPT',
+        is_failed: true,
+        scan_target: { week: 48, year: 2026, class_code: 'VT-SPCK-B14', lesson: '14', class_date_iso: '2026-11-28' },
+      },
+    ])`,
+    harness.context,
+  );
+  assertFrontend(
+    failedKeySummary.keys.length === 2
+      && failedKeySummary.keys.includes('2026-W48|VT-LMS-FAIL|2|2026-11-28')
+      && failedKeySummary.keys.includes('2026-W48|VT-SPCK-B14|14|2026-11-28'),
+    'collectFailedRequiredWeekTargetKeys must include LMS and Buổi 14 SPCK failed rows',
+  );
+}
+
 async function runFrontendBehaviorChecks() {
   await checkJobPollingAndTerminalDetails();
   await checkGoogleFormHistoryAndHttpError();
@@ -4151,7 +4417,8 @@ async function runFrontendBehaviorChecks() {
   await checkWeeklyHistoryAndCsvExport();
   await checkPhase57FrontendHardening();
   await checkTodayLivePageWorkflow();
-  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=14`);
+  await checkTwoButtonWeeklyWorkflow();
+  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=15`);
 }
 
 runFrontendBehaviorChecks().catch(error => {

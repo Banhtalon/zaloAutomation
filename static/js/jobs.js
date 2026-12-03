@@ -250,6 +250,9 @@
             const button = document.getElementById('job-cancel-button');
             button.disabled = true;
             try {
+                if (typeof isWorkflowActive === 'function' && isWorkflowActive()) {
+                    await fetch('/api/workflow/cancel', { method: 'POST' });
+                }
                 const response = await fetch(`/api/jobs/${currentJobId}/cancel`, { method: 'POST' });
                 const data = await response.json();
                 if (!response.ok) throw new Error(data.detail || 'Không thể hủy job.');
@@ -661,7 +664,18 @@
                 }
             } else if (job.job_type === 'LMS_ANALYSIS') {
                 setLmsAnalysisBusy(false);
-                if (payload && payload.kind === 'lms_preview') {
+                if (
+                    (typeof activeWorkflowState === 'undefined' || !activeWorkflowState)
+                    && typeof refreshWorkflowStatus === 'function'
+                ) {
+                    await refreshWorkflowStatus({ silent: true });
+                }
+                const ownedByWorkflow = typeof isJobOwnedByWorkflow === 'function' && isJobOwnedByWorkflow(job.id);
+                if (ownedByWorkflow) {
+                    if (typeof refreshWorkflowStatus === 'function') {
+                        await refreshWorkflowStatus({ silent: true });
+                    }
+                } else if (payload && payload.kind === 'lms_preview') {
                     showLmsReview(job, payload);
                 } else {
                     alert(job.status === 'CANCELLED' ? 'Phân tích LMS đã được hủy.' : (job.message || 'Phân tích LMS thất bại và đã dừng an toàn.'));
@@ -678,10 +692,25 @@
                 if (typeof refreshZaloRequiredWeekSummary === 'function') {
                     await refreshZaloRequiredWeekSummary(null, { keepLiveMode: true, silent: true });
                 }
+                if (typeof refreshWorkflowStatus === 'function') {
+                    await refreshWorkflowStatus({ silent: true });
+                }
             } else if (job.job_type === 'LMS_AUTOMATION') {
-                alert(job.message || job.status);
+                if (
+                    (typeof activeWorkflowState === 'undefined' || !activeWorkflowState)
+                    && typeof refreshWorkflowStatus === 'function'
+                ) {
+                    await refreshWorkflowStatus({ silent: true });
+                }
+                const ownedByWorkflow = typeof isJobOwnedByWorkflow === 'function' && isJobOwnedByWorkflow(job.id);
+                if (!ownedByWorkflow) {
+                    alert(job.message || job.status);
+                }
                 if (typeof refreshZaloRequiredWeekSummary === 'function') {
                     await refreshZaloRequiredWeekSummary(null, { keepLiveMode: true, silent: true });
+                }
+                if (typeof refreshWorkflowStatus === 'function') {
+                    await refreshWorkflowStatus({ silent: true });
                 }
             } else if (job.job_type === 'ZALO_MANUAL_APPROVE') {
                 if (job.status !== 'SUCCESS') {
@@ -693,6 +722,9 @@
                 }
                 if (typeof refreshZaloRequiredWeekSummary === 'function') {
                     await refreshZaloRequiredWeekSummary(null, { keepLiveMode: true, silent: true });
+                }
+                if (typeof refreshWorkflowStatus === 'function') {
+                    await refreshWorkflowStatus({ silent: true });
                 }
             } else if (job.job_type === 'TODAY_REALTIME_SYNC') {
                 if (typeof handleTodayJobTerminal === 'function') {
@@ -862,6 +894,9 @@
                 scheduleJobPolling();
             } else {
                 stopJobPolling();
+                if (typeof isWorkflowActive === 'function' && isWorkflowActive() && typeof scheduleWorkflowPolling === 'function') {
+                    scheduleWorkflowPolling(400);
+                }
             }
         }
 
@@ -2632,7 +2667,7 @@
                 return { keys: [], missingPeriod: true, totalCount: 0, failedCount: 0, skippedWithoutIdentity: 0 };
             }
             const sourceRows = dashboardResultsForRequiredWeek(Array.isArray(resultsArray) ? resultsArray : []);
-            const failedRows = sourceRows.filter(r => ['MISSING', 'REVIEW'].includes(resolveRowCategory(r)));
+            const failedRows = sourceRows.filter(r => resolveRowIsFailed(r));
             const keys = [];
             const seen = new Set();
             let skippedWithoutIdentity = 0;
@@ -3357,6 +3392,9 @@
         // Một lần tải ban đầu để khôi phục job đang chạy sau khi reload.
         // Các lần tiếp theo chỉ được lên lịch khi job thực sự còn hoạt động.
         updateDashboardData();
+        if (typeof refreshWorkflowStatus === 'function') {
+            refreshWorkflowStatus({ silent: true });
+        }
         if (typeof refreshZaloScanPlan === 'function') {
             refreshZaloScanPlan();
         }

@@ -20,6 +20,7 @@ from api.lms_routes import router as lms_router
 from api.today_routes import router as today_router
 from api.upload_routes import router as upload_router
 from api.view_routes import router as view_router
+from api.workflow_routes import router as workflow_router
 from api.zalo_routes import router as zalo_router
 from core.container import AppContainer
 from core.settings import AppSettings
@@ -198,7 +199,7 @@ def create_app(
             if request.url.path.startswith("/api/"):
                 response.headers["Cache-Control"] = "no-store"
             polling_read = request.method == "GET" and (
-                request.url.path in {"/api/logs", "/api/jobs/latest"}
+                request.url.path in {"/api/logs", "/api/jobs/latest", "/api/workflow/status"}
                 or re.fullmatch(r"/api/jobs/\d+", request.url.path) is not None
             )
             if not polling_read or response.status_code >= 400:
@@ -220,6 +221,7 @@ def create_app(
     application.include_router(auth_router)
     application.include_router(evidence_router)
     application.include_router(zalo_router)
+    application.include_router(workflow_router)
     application.include_router(today_router)
     application.include_router(googleform_router)
     application.include_router(lms_router)

@@ -61,6 +61,15 @@ async def run_zalo_automation(
                 cancelled_payload["selected_target_keys"] = list(
                     scan_plan.get("selected_target_keys") or []
                 )
+                raw_base_id = scan_plan.get("baseline_job_id")
+                if (
+                    isinstance(raw_base_id, int)
+                    and not isinstance(raw_base_id, bool)
+                    and raw_base_id > 0
+                ):
+                    cancelled_payload["baseline_job_id"] = raw_base_id
+                if scan_plan.get("rescan_mode"):
+                    cancelled_payload["rescan_mode"] = str(scan_plan["rescan_mode"])
         await job_repo.update_job(
             job_id,
             status="PARTIAL_SUCCESS" if verified else "CANCELLED",
