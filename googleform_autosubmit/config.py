@@ -148,7 +148,7 @@ class Config:
     )
     BCNB_CLASS_STATUS_URL = os.getenv(
         "BCNB_CLASS_STATUS_URL",
-        "https://teachingmindx.top/hocsinh.php?datatable=students",
+        "https://teachingmindx.top/hocsinh.php?get_classes_grouped=1&teacher=&teacher_role=all&class_status=all",
     ).strip()
     EVIDENCE_RETENTION_DAYS = max(
         1, int(os.getenv("EVIDENCE_RETENTION_DAYS", 7))

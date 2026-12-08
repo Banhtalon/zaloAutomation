@@ -1843,6 +1843,138 @@ class LmsServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(expected_frag, self.job_repo.updates[-1]["message"])
             self.assertFalse(any("Nguyễn Trùng Tên" in m for m in fail_logs))
 
+    async def test_read_lms_table_supports_teaching_2026_12_13_columns(self):
+        headers = [
+            "#", "Mã lớp / Khối", "Buổi", "Giảng viên & Trợ giảng",
+            "ĐD LMS", "Deadline Zalo", "NX Zalo", "Deadline LMS",
+            "NX LMS", "Mô tả vấn đề (QC)", "Ghi chú Giảng viên",
+            "Tình trạng", "Thao tác",
+        ]
+
+        class _Cb:
+            def __init__(self, checked):
+                self._checked = checked
+
+            async def count(self):
+                return 1
+
+            async def is_checked(self):
+                return self._checked
+
+        class _Cell13:
+            def __init__(self, text, *, cb=None, link=None, badge=None):
+                self._text = text
+                self._cb = cb
+                self._link = link
+                self._badge = badge
+
+            async def inner_text(self):
+                return self._text
+
+            def locator(self, selector):
+                cell = self
+
+                class _Loc:
+                    @property
+                    def first(self_inner):
+                        if "checkbox" in selector:
+                            return cell._cb
+                        return self_inner
+
+                    async def count(self_inner):
+                        if "cnx-class-link" in selector and cell._link:
+                            return 1
+                        if "cs-badge" in selector and cell._badge:
+                            return 1
+                        return 0
+
+                    async def inner_text(self_inner):
+                        if "cnx-class-link" in selector and cell._link:
+                            return cell._link
+                        if "cs-badge" in selector and cell._badge:
+                            return cell._badge
+                        return ""
+
+                return _Loc()
+
+        class _Row13:
+            def __init__(self, cells, attrs=None, *, is_header=False):
+                self._cells = cells
+                self._attrs = attrs or {}
+                self._is_header = is_header
+
+            async def get_attribute(self, name):
+                return self._attrs.get(name)
+
+            def locator(self, selector):
+                cells = [] if (self._is_header and selector == "td") else self._cells
+
+                class _Cells:
+                    async def all(self_inner):
+                        return cells
+
+                return _Cells()
+
+        header_row = _Row13([_Cell13(h) for h in headers], is_header=True)
+        data_row = _Row13(
+            [
+                _Cell13("1"),
+                _Cell13("VT-ROB-ARMA15\nRobotics\n4 HS", link="VT-ROB-ARMA15", badge="Robotics"),
+                _Cell13("B14\n02/01"),
+                _Cell13("LEC\nGV A"),
+                _Cell13("4/4"),
+                _Cell13("20:00 05/01/2027"),
+                _Cell13("", cb=_Cb(True)),
+                _Cell13("20:00 05/01/2027"),
+                _Cell13("4/4 LMS", cb=_Cb(False)),
+                _Cell13("+ Ghi chú QC"),
+                _Cell13("+ GV giải trình"),
+                _Cell13("Chưa kiểm tra"),
+                _Cell13(""),
+            ],
+            {
+                "data-class-code": "vt-rob-arma15",
+                "data-session-num": "14",
+                "data-block": "Robotics",
+            },
+        )
+
+        class _Page13:
+            def locator(self, selector):
+                if selector != "table tr":
+                    raise AssertionError(selector)
+
+                class _Rows:
+                    first = header_row
+
+                    async def all(self_inner):
+                        return [header_row, data_row]
+
+                return _Rows()
+
+        snapshot, class_idx, lms_idx = await service._read_lms_table(
+            _Page13(), week=53, year=2026
+        )
+        self.assertEqual((class_idx, lms_idx), (1, 8))
+        self.assertEqual(len(snapshot), 1)
+        self.assertEqual(snapshot[0]["class_code"], "VT-ROB-ARMA15")
+        self.assertEqual(snapshot[0]["lesson"], "14")
+        self.assertEqual(snapshot[0]["class_date"], "02/01/2027")
+        self.assertEqual(snapshot[0]["class_date_iso"], "2027-01-02")
+        self.assertEqual(snapshot[0]["khoi"], "Robotics")
+        self.assertIs(snapshot[0]["checked"], False)
+
+        # Strict CLASS_CODE_PATTERN enforcement: reject non-class / underscored / conflicting cells
+        for bad_raw in ("Khong co du lieu", "Tong so lop", "VT_C4K_SI25", "", "VT-A"):
+            with self.assertRaises(service.LmsSafetyError):
+                service._extract_lms_row_class_code(bad_raw)
+        with self.assertRaises(service.LmsSafetyError):
+            service._extract_lms_row_class_code(
+                "VT-ROB-ARMA15",
+                link_text="VT-ROB-ARMA15",
+                attr_class_code="VT-ROB-ARMA99",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

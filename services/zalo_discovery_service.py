@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import json
-import re
 from datetime import datetime
 
 from googleform_autosubmit.config import Config
@@ -12,7 +11,6 @@ from repositories.job_repository import JobRepository
 from core.time_utils import previous_iso_week
 from services.bcnb_safety import (
     dismiss_current_week_notice,
-    extract_bcnb_extended_row_fields,
     read_current_week_checked,
     resolve_extended_bcnb_columns,
     resolve_instructor_column,
@@ -25,6 +23,7 @@ from services.zalo_discovery_collection import (
     BcnbClassStatusError,
     collect_bcnb_class_states,
     collect_zalo_group_names,
+    read_bcnb_week_row_entry,
 )
 from services.zalo_discovery_matching import find_bcnb_match
 from services.zalo_discovery_plan import BcnbWeekRowList, build_discovery_plan
@@ -36,19 +35,6 @@ job_repo = JobRepository()
 
 class DiscoverySafetyError(RuntimeError):
     pass
-
-
-def _schedule_date_iso(value: str) -> str | None:
-    """Extract an ISO lesson date from a BCNB date cell."""
-    matches = re.findall(r"(?<!\d)(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})(?!\d)", value or "")
-    if not matches:
-        return None
-    day, month, year = matches[-1]
-    year_value = int(year) if len(year) == 4 else 2000 + int(year)
-    try:
-        return datetime(year_value, int(month), int(day)).date().isoformat()
-    except ValueError:
-        return None
 
 
 def _build_discovery_plan(
@@ -123,29 +109,22 @@ async def _read_bcnb_week_rows(
         required_index = max(class_index, lesson_index, date_index, deadline_index)
         if len(cells) <= required_index:
             continue
-        class_code = (await cells[class_index].inner_text()).strip()
-        class_date = (await cells[date_index].inner_text()).strip()
-        lesson_val = (await cells[lesson_index].inner_text()).strip()
-        if not class_code or not class_date:
-            result.skipped_empty.append({
-                "ma_lop": class_code, "class_code": class_code,
-                "buoi_so": lesson_val, "lesson": lesson_val,
-                "ngay_hoc": class_date, "class_date": class_date,
-                "week": str(week), "year": str(year), "reason": "SKIPPED_EMPTY",
-            })
-            continue
-        instructor_name = (
-            (await cells[instructor_index].inner_text()).strip()
-            if instructor_index is not None and len(cells) > instructor_index
-            else ""
+        entry, skipped = await read_bcnb_week_row_entry(
+            row,
+            cells,
+            class_index=class_index,
+            lesson_index=lesson_index,
+            date_index=date_index,
+            deadline_index=deadline_index,
+            instructor_index=instructor_index,
+            ext_cols=ext_cols,
+            week=week,
+            year=year,
         )
-        ext = await extract_bcnb_extended_row_fields(row, cells, ext_cols, include_empty=False)
-        result.append({
-            "ma_lop": class_code, "buoi_so": lesson_val, "ngay_hoc": class_date,
-            "ngay_hoc_iso": _schedule_date_iso(class_date) or "", "giao_vien": instructor_name,
-            "zalo_deadline": (await cells[deadline_index].inner_text()).strip(),
-            "week": str(week), "year": str(year), **ext,
-        })
+        if skipped is not None:
+            result.skipped_empty.append(skipped)
+        elif entry is not None:
+            result.append(entry)
     log_message(f"Đã lấy thành công {len(result)} dòng BCNB W{week}/{year}.")
     return result
 

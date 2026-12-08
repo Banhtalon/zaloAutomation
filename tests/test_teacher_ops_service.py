@@ -561,6 +561,266 @@ class TeacherOpsWorkerTests(unittest.IsolatedAsyncioTestCase):
         cancel_call = job_repo.update_job.await_args_list[-1]
         self.assertEqual(cancel_call.kwargs.get("status"), "CANCELLED")
 
+    def test_extract_bcnb_table_js_parses_teaching_2026_12_13_columns(self):
+        import json as _json
+        import subprocess as _subprocess
+        from services.teacher_ops_service import _EXTRACT_BCNB_TABLE_JS
+
+        harness = f"""
+const extractFn = {_EXTRACT_BCNB_TABLE_JS};
+function makeEl(text, opts = {{}}) {{
+  const attrs = opts.attrs || {{}};
+  const classes = new Set(opts.classes || []);
+  return {{
+    nodeType: 1,
+    tagName: (opts.tagName || 'SPAN').toUpperCase(),
+    classList: {{ contains: (c) => classes.has(c) }},
+    innerText: text,
+    textContent: text,
+    checked: Boolean(opts.checked),
+    nextSibling: opts.nextSibling || null,
+    nextElementSibling: opts.nextSibling || null,
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    hasAttribute: (k) => (k in attrs),
+    querySelector: (sel) => {{
+      if (opts.children) {{
+        for (const [key, val] of Object.entries(opts.children)) {{
+          if (sel.includes(key)) return val;
+        }}
+      }}
+      return null;
+    }},
+  }};
+}}
+const headers = [
+  '#', 'Mã lớp / Khối', 'Buổi', 'Giảng viên & Trợ giảng', 'ĐD LMS',
+  'Deadline Zalo', 'NX Zalo', 'Deadline LMS', 'NX LMS',
+  'Mô tả vấn đề (QC)', 'Ghi chú Giảng viên', 'Tình trạng', 'Thao tác'
+].map(h => makeEl(h));
+const tds1 = [
+  makeEl('1'),
+  makeEl('VT-ROB-ARMA15\\nRobotics\\n4 HS', {{
+    children: {{
+      'cnx-class-link': makeEl('VT-ROB-ARMA15'),
+      'cs-badge': makeEl('Robotics'),
+    }},
+  }}),
+  makeEl('B14\\n07/12'),
+  makeEl('LEC\\nTa Minh Hoang\\nTA\\nTrần Văn B', {{
+    children: {{
+      'role-lec': makeEl('LEC', {{ nextSibling: makeEl('Ta Minh Hoang') }}),
+      'role-ta': makeEl('TA', {{ nextSibling: makeEl('Trần Văn B') }}),
+    }},
+  }}),
+  makeEl('4/4'),
+  makeEl('20:00 10/12/2026\\nHết hạn', {{
+    children: {{ 'data-deadline': makeEl('Hết hạn', {{ attrs: {{ 'data-deadline': '1700000000' }} }}) }},
+  }}),
+  makeEl('', {{ children: {{ checkbox: makeEl('', {{ checked: false }}) }} }}),
+  makeEl('20:00 10/12/2026\\nCòn 2d', {{
+    children: {{ 'data-deadline': makeEl('Còn 2d', {{ attrs: {{ 'data-deadline': '4102444800' }} }}) }},
+  }}),
+  makeEl('4/4 LMS', {{ children: {{ checkbox: makeEl('', {{ checked: true }}) }} }}),
+  makeEl('[LMS] Thiếu xếp hạng', {{
+    attrs: {{ 'data-note-type': 'checker', 'data-current-note': '"[LMS] Thiếu xếp hạng"' }},
+  }}),
+  makeEl('+ GV giải trình', {{
+    attrs: {{ 'data-note-type': 'teacher', 'data-current-note': '""' }},
+  }}),
+  makeEl('Đã hoàn tất nhận xét LMS, chưa nhận xét Zalo'),
+  makeEl(''),
+];
+const tr1 = {{
+  getAttribute: (k) => ({{
+    'data-session-id': '9012',
+    'data-class-code': 'vt-rob-arma15',
+    'data-session-num': '14',
+    'data-block': 'Robotics',
+    'data-zalo-late': '1',
+    'data-lms-late': '0',
+  }}[k] ?? null),
+  querySelectorAll: (sel) => (sel === 'td' ? tds1 : []),
+}};
+global.document = {{
+  querySelectorAll: (sel) => {{
+    if (sel.includes('th')) return headers;
+    if (sel.includes('tbody tr')) return [tr1];
+    return [];
+  }},
+}};
+console.log(JSON.stringify(extractFn()));
+"""
+        proc = _subprocess.run(
+            ["node", "-e", harness],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        rows = _json.loads(proc.stdout.strip())
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["class_code"], "VT-ROB-ARMA15")
+        self.assertEqual(row["session_number"], "14")
+        self.assertEqual(row["main_teacher"], "Ta Minh Hoang")
+        self.assertEqual(row["assistant_teacher"], "Trần Văn B")
+        self.assertEqual(row["block"], "Robotics")
+        self.assertIs(row["nx_zalo_checked"], False)
+        self.assertIs(row["nx_lms_checked"], True)
+        self.assertTrue(row["zalo_overdue"])
+        self.assertFalse(row["lms_overdue"])
+        self.assertEqual(row["qc_issue_note"], "[LMS] Thiếu xếp hạng")
+        self.assertEqual(
+            row["evaluation_status"],
+            "Đã hoàn tất nhận xét LMS, chưa nhận xét Zalo",
+        )
+
+    def test_extract_bcnb_table_js_edge_cases_and_date_session_guard(self):
+        import json as _json
+        import subprocess as _subprocess
+        from services.teacher_ops_service import (
+            _EXTRACT_BCNB_TABLE_JS,
+            parse_teaching_bcnb_rows,
+        )
+
+        # parse_teaching_bcnb_rows must NOT parse "14/12" as session 14
+        parsed_map = parse_teaching_bcnb_rows(
+            [{"class_code": "VT-ROB-ARMA15", "session_number": "14/12"}]
+        )
+        self.assertEqual(parsed_map["VT-ROB-ARMA15"]["session_number"], 0)
+
+        harness = f"""
+const extractFn = {_EXTRACT_BCNB_TABLE_JS};
+function makeText(text, nextSibling = null) {{
+  return {{ nodeType: 3, textContent: text, nextSibling }};
+}}
+function makeEl(text, opts = {{}}) {{
+  const attrs = opts.attrs || {{}};
+  const classes = new Set(opts.classes || []);
+  return {{
+    nodeType: 1,
+    tagName: (opts.tagName || 'SPAN').toUpperCase(),
+    classList: {{ contains: (c) => classes.has(c) }},
+    innerText: text,
+    textContent: text,
+    checked: Boolean(opts.checked),
+    nextSibling: opts.nextSibling || null,
+    nextElementSibling: opts.nextElementSibling || opts.nextSibling || null,
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    hasAttribute: (k) => (k in attrs),
+    querySelector: (sel) => {{
+      if (opts.children) {{
+        for (const [key, val] of Object.entries(opts.children)) {{
+          if (sel.includes(key)) return val;
+        }}
+      }}
+      return null;
+    }},
+  }};
+}}
+// Renamed/missing 13-col headers: "Giảng viên" without "Trợ giảng", missing "NX Zalo", "Ghi chú QC"
+const headers = [
+  '#', 'Mã lớp / Khối', 'Buổi', 'Giảng viên', 'ĐD LMS',
+  'Deadline Zalo', 'Deadline LMS', 'NX LMS',
+  'Ghi chú QC', 'Ghi chú Giảng viên', 'Tình trạng', 'Thao tác'
+].map(h => makeEl(h));
+
+// Row 1: bare text nodes after .role-pill.role-lec and .role-pill.role-ta
+const taText1 = makeText(' Trần Văn B');
+const taPill1 = makeEl('TA', {{ classes: ['role-pill', 'role-ta'], nextSibling: taText1 }});
+const lecText1 = makeText(' Ta Minh Hoang ', taPill1);
+const lecPill1 = makeEl('LEC', {{ classes: ['role-pill', 'role-lec'], nextSibling: lecText1, nextElementSibling: taPill1 }});
+const tds1 = [
+  makeEl('1'),
+  makeEl('VT-ROB-ARMA15\\nRobotics', {{ children: {{ 'cnx-class-link': makeEl('VT-ROB-ARMA15'), 'cs-badge': makeEl('Robotics') }} }}),
+  makeEl('B14\\n07/12'),
+  makeEl('LEC Ta Minh Hoang TA Trần Văn B', {{ children: {{ 'role-lec': lecPill1, 'role-ta': taPill1 }} }}),
+  makeEl('4/4'),
+  makeEl('20:00 10/12/2026 Hết hạn'),
+  makeEl('20:00 10/12/2026 Còn 2d'),
+  makeEl('4/4 LMS', {{ children: {{ checkbox: makeEl('', {{ checked: true }}) }} }}),
+  makeEl('[LMS] Thiếu tóm tắt', {{ attrs: {{ 'data-note-type': 'checker', 'data-current-note': '"[LMS] Thiếu tóm tắt"' }} }}),
+  makeEl('+ GV giải trình'),
+  makeEl('Chưa kiểm tra'),
+  makeEl(''),
+];
+const tr1 = {{
+  getAttribute: () => null,
+  querySelectorAll: (sel) => (sel === 'td' ? tds1 : []),
+}};
+
+// Row 2: empty name between LEC pill and TA pill, and explicit empty data-current-note=""
+const taText2 = makeText(' Nguyễn Trợ Giảng');
+const taPill2 = makeEl('TA', {{ classes: ['role-pill', 'role-ta'], nextSibling: taText2 }});
+const lecPill2 = makeEl('LEC', {{ classes: ['role-pill', 'role-lec'], nextSibling: taPill2, nextElementSibling: taPill2 }});
+const tds2 = [
+  makeEl('2'),
+  makeEl('VT-C4K-SI25\\nCoding', {{ children: {{ 'cnx-class-link': makeEl('VT-C4K-SI25'), 'cs-badge': makeEl('Coding') }} }}),
+  makeEl('B9\\n07/12'),
+  makeEl('LEC TA Nguyễn Trợ Giảng', {{ children: {{ 'role-lec': lecPill2, 'role-ta': taPill2 }} }}),
+  makeEl('4/4'),
+  makeEl('20:00 10/12/2026'),
+  makeEl('20:00 10/12/2026'),
+  makeEl('4/4 LMS', {{ children: {{ checkbox: makeEl('', {{ checked: false }}) }} }}),
+  makeEl('Stale inner text that must be ignored', {{ attrs: {{ 'data-note-type': 'checker', 'data-current-note': '' }} }}),
+  makeEl('+ GV giải trình'),
+  makeEl('Chưa kiểm tra'),
+  makeEl(''),
+];
+const tr2 = {{
+  getAttribute: (k) => (k === 'data-session-num' ? '13' : null),
+  querySelectorAll: (sel) => (sel === 'td' ? tds2 : []),
+}};
+
+// Row 3: conflicting a.cnx-class-link vs tr[data-class-code] must fail closed (skipped)
+const tds3 = [
+  makeEl('3'),
+  makeEl('VT-C4K-OK01\\nCoding', {{ children: {{ 'cnx-class-link': makeEl('VT-C4K-OK01') }} }}),
+  makeEl('B9\\n07/12'),
+  makeEl('GV A'),
+  makeEl('4/4'),
+  makeEl('20:00 10/12/2026'),
+  makeEl('20:00 10/12/2026'),
+  makeEl('4/4 LMS'),
+  makeEl(''),
+  makeEl(''),
+  makeEl('Chưa kiểm tra'),
+  makeEl(''),
+];
+const tr3 = {{
+  getAttribute: (k) => (k === 'data-class-code' ? 'VT-OTHER-99' : null),
+  querySelectorAll: (sel) => (sel === 'td' ? tds3 : []),
+}};
+
+global.document = {{
+  querySelectorAll: (sel) => {{
+    if (sel.includes('th')) return headers;
+    if (sel.includes('tbody tr')) return [tr1, tr2, tr3];
+    return [];
+  }},
+}};
+console.log(JSON.stringify(extractFn()));
+"""
+        proc = _subprocess.run(
+            ["node", "-e", harness],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        rows = _json.loads(proc.stdout.strip())
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["main_teacher"], "Ta Minh Hoang")
+        self.assertEqual(rows[0]["assistant_teacher"], "Trần Văn B")
+        self.assertIsNone(rows[0]["nx_zalo_checked"])
+        self.assertIs(rows[0]["nx_lms_checked"], True)
+        self.assertEqual(rows[0]["qc_issue_note"], "[LMS] Thiếu tóm tắt")
+        self.assertEqual(rows[1]["main_teacher"], "")
+        self.assertEqual(rows[1]["assistant_teacher"], "Nguyễn Trợ Giảng")
+        self.assertEqual(rows[1]["qc_issue_note"], "")
+        # Row 2 had data-session-num="13" conflicting with cell "B9\n07/12" -> fail closed ""
+        self.assertEqual(rows[1]["session_number"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

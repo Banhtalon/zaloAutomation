@@ -1,6 +1,8 @@
 """Shared, fail-closed helpers for reading the BCNB table."""
 
 from collections.abc import Mapping, Sequence
+import contextlib
+from datetime import date
 import json
 import re
 from typing import Any
@@ -142,7 +144,8 @@ def match_bcnb_column_indexes(headers: Sequence[str]) -> dict[str, list[int]]:
     evaluation_status_indexes = [
         i
         for i, text in enumerate(headers)
-        if any(sub in text for sub in BCNB_EVALUATION_STATUS_HEADER_SUBSTRINGS)
+        if text == "tinh trang"
+        or any(sub in text for sub in BCNB_EVALUATION_STATUS_HEADER_SUBSTRINGS)
     ]
     return {
         "class_indexes": class_indexes,
@@ -157,6 +160,301 @@ def match_bcnb_column_indexes(headers: Sequence[str]) -> dict[str, list[int]]:
         "instructor_note_indexes": instructor_note_indexes,
         "evaluation_status_indexes": evaluation_status_indexes,
     }
+
+
+def is_merged_2026_12_schedule_layout(
+    headers: Sequence[str],
+    matched: Mapping[str, list[int]],
+) -> bool:
+    """Return True only for Teaching 2026-12's 13-col layout where date sits inside Buổi."""
+    if matched.get("class_date_indexes"):
+        return False
+    class_indexes = matched.get("class_indexes") or []
+    lesson_indexes = matched.get("lesson_indexes") or []
+    zalo_deadline_indexes = matched.get("zalo_deadline_indexes") or []
+    lms_deadline_indexes = matched.get("lms_deadline_indexes") or []
+    if (
+        len(class_indexes) != 1
+        or len(lesson_indexes) != 1
+        or len(zalo_deadline_indexes) != 1
+    ):
+        return False
+    folded_headers = [fold_text(str(h or "")).strip() for h in headers]
+    class_idx = class_indexes[0]
+    if not (0 <= class_idx < len(folded_headers)):
+        return False
+    class_header = folded_headers[class_idx]
+    if not ("ma lop" in class_header and "khoi" in class_header):
+        return False
+    has_dd_lms = any("dd lms" in h for h in folded_headers)
+    return len(lms_deadline_indexes) == 1 or has_dd_lms
+
+
+def extract_bcnb_class_code(
+    raw_text: object,
+    *,
+    attr_class_code: object = None,
+    link_text: object = None,
+) -> str:
+    """Extract canonical class code from either legacy cell or Teaching 2026-12 merged cell."""
+    clean_link = str(link_text or "").strip()
+    clean_attr = str(attr_class_code or "").strip()
+    if clean_link and clean_attr:
+        norm_link = _canonical_class_code(clean_link)
+        norm_attr = _canonical_class_code(clean_attr)
+        return norm_link if norm_link and norm_link == norm_attr else ""
+    if clean_link:
+        return _canonical_class_code(clean_link)
+    if clean_attr:
+        return _canonical_class_code(clean_attr)
+    lines = [
+        line.strip()
+        for line in str(raw_text or "").splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        return ""
+    first_line = lines[0]
+    first_line = re.sub(
+        r"\s+(?:robotics|coding|art)\b.*$",
+        "",
+        first_line,
+        flags=re.IGNORECASE,
+    ).strip()
+    first_line = re.sub(
+        r"\s+\d+\s*hs\b.*$",
+        "",
+        first_line,
+        flags=re.IGNORECASE,
+    ).strip()
+    return _canonical_class_code(first_line)
+
+
+def extract_bcnb_lesson_number(
+    raw_text: object,
+    *,
+    attr_session_num: object = None,
+) -> str:
+    """Extract normalized session number from legacy ('14') or 2026-12 ('B14\\n07/12') cell."""
+    clean_attr = str(attr_session_num or "").strip()
+    attr_num: str | None = None
+    if clean_attr and re.fullmatch(r"\d+", clean_attr):
+        parsed_attr = int(clean_attr)
+        if parsed_attr > 0:
+            attr_num = str(parsed_attr)
+    lines = [
+        line.strip()
+        for line in str(raw_text or "").splitlines()
+        if line.strip()
+    ]
+    first_line = lines[0] if lines else ""
+    cell_num: str | None = None
+    cell_invalid_zero = False
+    if first_line:
+        folded = fold_text(first_line).strip()
+        # Accept bare digits only when the entire first line is a positive integer
+        # (never parse date/time tokens like "14/12", "14.12", "14-12", or "14:00").
+        bare_match = re.fullmatch(r"(\d{1,2})", folded)
+        if bare_match:
+            num = int(bare_match.group(1))
+            if num > 0:
+                cell_num = str(num)
+            else:
+                cell_invalid_zero = True
+        else:
+            # Explicit B / Buổi prefix may be followed by trailing date or status text.
+            prefixed_match = re.match(
+                r"^b(?:uoi)?\.?\s*(\d{1,2})(?=$|[\s/.,:;-])",
+                folded,
+            )
+            if prefixed_match:
+                num = int(prefixed_match.group(1))
+                if num > 0:
+                    cell_num = str(num)
+                else:
+                    cell_invalid_zero = True
+    if attr_num is not None:
+        if cell_invalid_zero or (cell_num is not None and cell_num != attr_num):
+            return ""
+        return attr_num
+    if cell_num is not None:
+        return cell_num
+    if cell_invalid_zero:
+        return ""
+    return first_line
+
+
+def format_bcnb_date_display_from_iso(date_iso: str | None) -> str:
+    """Convert YYYY-MM-DD to canonical DD/MM/YYYY for merged Teaching 2026-12 Buổi cells."""
+    cleaned = str(date_iso or "").strip()
+    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", cleaned)
+    if not match:
+        return ""
+    return f"{match.group(3)}/{match.group(2)}/{match.group(1)}"
+
+
+def resolve_bcnb_date_iso_for_week(
+    raw_text: object,
+    *,
+    week: int | None = None,
+    year: int | None = None,
+) -> str | None:
+    """Resolve YYYY-MM-DD from full dates or yearless DD/MM cells using ISO (week, year)."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    iso_match = re.search(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)", text)
+    if iso_match:
+        try:
+            year_i, month_i, day_i = (int(part) for part in iso_match.groups())
+            return date(year_i, month_i, day_i).isoformat()
+        except ValueError:
+            return None
+    full_matches = re.findall(
+        r"(?<!\d)(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})(?!\d)",
+        text,
+    )
+    if full_matches:
+        day_s, month_s, year_s = full_matches[-1]
+        year_val = int(year_s)
+        if year_val < 100:
+            year_val += 2000
+        try:
+            return date(year_val, int(month_s), int(day_s)).isoformat()
+        except ValueError:
+            return None
+    short_matches = re.findall(
+        r"(?<!\d)(\d{1,2})[/.-](\d{1,2})(?!\d)",
+        text,
+    )
+    if not short_matches:
+        return None
+    day_i, month_i = (int(part) for part in short_matches[-1])
+    if week is not None and year is not None:
+        if (
+            isinstance(week, bool)
+            or isinstance(year, bool)
+            or not isinstance(week, int)
+            or not isinstance(year, int)
+        ):
+            return None
+        if not (1 <= week <= 53 and 2000 < year <= 2100):
+            return None
+        try:
+            week_days = [date.fromisocalendar(year, week, d) for d in range(1, 8)]
+        except ValueError:
+            return None
+        for wd in week_days:
+            if wd.day == day_i and wd.month == month_i:
+                return wd.isoformat()
+        monday, sunday = week_days[0], week_days[-1]
+        candidates: list[date] = []
+        for cand_year in (year - 1, year, year + 1):
+            try:
+                cand = date(cand_year, month_i, day_i)
+            except ValueError:
+                continue
+            dist = (
+                0
+                if monday <= cand <= sunday
+                else min(abs((cand - monday).days), abs((cand - sunday).days))
+            )
+            if dist <= 14:
+                candidates.append(cand)
+        if len(candidates) == 1:
+            return candidates[0].isoformat()
+        return None
+    if (
+        year is not None
+        and not isinstance(year, bool)
+        and isinstance(year, int)
+        and 2000 < year <= 2100
+    ):
+        try:
+            return date(year, month_i, day_i).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def extract_bcnb_main_instructor(
+    raw_text: object,
+    *,
+    attr_main_instructor: object = None,
+) -> str:
+    """Extract main instructor name from legacy cell or 2026-12 merged LEC/TA cell."""
+    clean_attr = str(attr_main_instructor or "").strip()
+    if clean_attr:
+        return clean_attr
+    lines = [
+        line.strip()
+        for line in str(raw_text or "").splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        return ""
+    # Match uppercase role badges ("LEC", "TA") case-sensitively, or explicit
+    # colon-delimited labels ("lec:", "ta:"), so unaccented Vietnamese names
+    # like "Ta Minh Hoang" are never misidentified as the TA badge.
+    def _is_lec_line(s: str) -> bool:
+        return bool(
+            re.match(r"^LEC(?:$|[:\s-])", s)
+            or re.match(r"^lec\s*:", s, flags=re.IGNORECASE)
+        )
+
+    def _is_ta_line(s: str) -> bool:
+        return bool(
+            re.match(r"^TA(?:$|[:\s-])", s)
+            or re.match(r"^ta\s*:", s, flags=re.IGNORECASE)
+        )
+
+    has_role_marker = any(_is_lec_line(line) or _is_ta_line(line) for line in lines)
+    if has_role_marker:
+        for idx, line in enumerate(lines):
+            if _is_lec_line(line):
+                rest = re.sub(
+                    r"^(?:LEC[:\s-]*|lec\s*:\s*)", "", line
+                ).strip()
+                rest = re.sub(r"\s+(?:TA(?:\b|:)|ta\s*:).*$", "", rest).strip()
+                if rest:
+                    return rest
+                if idx + 1 < len(lines) and not _is_ta_line(lines[idx + 1]):
+                    return lines[idx + 1].strip()
+                return ""
+        return ""
+    return " ".join(lines).strip()
+
+
+async def _read_row_class_code(row: Any, cell: Any) -> str:
+    link_text = ""
+    if hasattr(cell, "locator"):
+        with contextlib.suppress(Exception):
+            link = cell.locator("a.cnx-class-link").first
+            if hasattr(link, "count") and await link.count() > 0:
+                link_text = str((await link.inner_text()) or "").strip()
+    attr_code = ""
+    if hasattr(row, "get_attribute"):
+        with contextlib.suppress(Exception):
+            attr_code = str((await row.get_attribute("data-class-code")) or "").strip()
+    raw_text = ""
+    if hasattr(cell, "inner_text"):
+        with contextlib.suppress(Exception):
+            raw_text = str((await cell.inner_text()) or "")
+    return extract_bcnb_class_code(
+        raw_text, attr_class_code=attr_code, link_text=link_text
+    )
+
+
+async def _read_row_lesson_number(row: Any, cell: Any) -> str:
+    attr_num = ""
+    if hasattr(row, "get_attribute"):
+        with contextlib.suppress(Exception):
+            attr_num = str((await row.get_attribute("data-session-num")) or "").strip()
+    raw_text = ""
+    if hasattr(cell, "inner_text"):
+        with contextlib.suppress(Exception):
+            raw_text = str((await cell.inner_text()) or "")
+    return extract_bcnb_lesson_number(raw_text, attr_session_num=attr_num)
 
 
 async def select_week_checked(page, week: int, year: int) -> tuple[int, int]:
@@ -307,18 +605,7 @@ async def select_week_checked(page, week: int, year: int) -> tuple[int, int]:
     return week, year
 
 
-async def read_current_week_checked(page) -> tuple[int, int]:
-    """Read BCNB's server-provided current week without changing the filter.
-
-    The BCNB page exposes both the selected filter and its current calendar
-    week in the inline page script.  Prefer that server value so a stale
-    workstation clock cannot move discovery to the wrong week.  If a
-    persistent session is filtered to another week, switch it to the server
-    current period and verify the selection before returning.
-    """
-    await page.wait_for_selector("table", timeout=60000)
-    values = await page.evaluate(
-        """
+_READ_CURRENT_WEEK_STATE_JS = """
         () => {
             const inputs = Array.from(document.querySelectorAll('input'));
             const descriptor = i => [i.name, i.id, i.placeholder, i.getAttribute('aria-label')]
@@ -351,34 +638,167 @@ async def read_current_week_checked(page) -> tuple[int, int]:
                 const match = source.match(new RegExp(String.raw`(?:const|let|var)\\s+${name}\\s*=\\s*(\\d+)`));
                 return match ? Number.parseInt(match[1], 10) : null;
             };
+            const noticeEl = document.getElementById('currentWeekNotice');
+            let noticeVisible = false;
+            if (noticeEl && !noticeEl.hidden) {
+                const cs = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+                    ? window.getComputedStyle(noticeEl)
+                    : null;
+                noticeVisible = (
+                    (!cs || (cs.display !== 'none' && cs.visibility !== 'hidden')) &&
+                    noticeEl.offsetParent !== null
+                );
+            }
+            const currentWeekNoticeText = noticeVisible
+                ? String(noticeEl.innerText || '').replace(/\\s+/g, ' ').trim()
+                : '';
+            const fold = s => String(s || '')
+                .normalize('NFD')
+                .replace(/[\\u0300-\\u036f]/g, '')
+                .replace(/[đĐ]/g, 'd')
+                .toLowerCase()
+                .replace(/\\s+/g, ' ')
+                .trim();
+            const links = Array.from(document.querySelectorAll('a[href]'));
+            const currentWeekLink = links.find(a => {
+                if (a.offsetParent === null) return false;
+                const href = String(a.getAttribute('href') || '').trim().toLowerCase();
+                if (!href.includes('check_nhanxet.php') || /[?&](week|year)=/.test(href)) return false;
+                return fold(a.innerText || a.textContent) === 'tuan nay';
+            });
+            const hasWeekQuery = /[?&](week|year)=/i.test(
+                (typeof window !== 'undefined' && window.location && window.location.search) || ''
+            );
+            const cleanBaseUrl = (
+                typeof window !== 'undefined' &&
+                window.location &&
+                window.location.origin &&
+                window.location.pathname
+            ) ? (window.location.origin + window.location.pathname) : '';
             return {
                 selectedWeek: weekInput ? Number.parseInt(weekInput.value, 10) : null,
                 selectedYear: yearInput ? Number.parseInt(yearInput.value, 10) : null,
+                serverWeek: readScriptNumber('selectedWeek'),
+                serverYear: readScriptNumber('selectedYear'),
                 currentWeek: readScriptNumber('currentWeek'),
                 currentYear: readScriptNumber('currentYear'),
+                currentWeekNoticeText,
+                hasCurrentWeekLink: Boolean(currentWeekLink),
+                hasWeekQuery: Boolean(hasWeekQuery),
+                cleanBaseUrl,
             };
         }
         """
-    )
+
+
+def _verify_2026_12_current_week(values: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Validate server-rendered current-week proof on Teaching 2026-12 (no currentWeek JS var)."""
+    server_week = values.get("serverWeek")
+    server_year = values.get("serverYear")
+    selected_week = values.get("selectedWeek")
+    selected_year = values.get("selectedYear")
+    if (
+        not isinstance(server_week, int)
+        or not isinstance(server_year, int)
+        or isinstance(server_week, bool)
+        or isinstance(server_year, bool)
+        or not isinstance(selected_week, int)
+        or not isinstance(selected_year, int)
+        or isinstance(selected_week, bool)
+        or isinstance(selected_year, bool)
+    ):
+        return None
+    if not (1 <= server_week <= 53 and 2000 < server_year <= 2100):
+        return None
+    try:
+        iso_monday = date.fromisocalendar(server_year, server_week, 1)
+        iso_sunday = date.fromisocalendar(server_year, server_week, 7)
+    except ValueError:
+        return None
+    if (selected_week, selected_year) != (server_week, server_year):
+        return None
+    if values.get("hasCurrentWeekLink") or values.get("hasWeekQuery"):
+        return None
+    notice_text = str(values.get("currentWeekNoticeText") or "").strip()
+    if not notice_text:
+        return None
+    folded_notice = fold_text(notice_text)
+    if not re.search(rf"\btuan\s*{server_week}(?!\d)", folded_notice):
+        return None
+    expected_years = {str(server_year), str(iso_monday.year), str(iso_sunday.year)}
+    if not any(re.search(rf"(?<!\d){re.escape(y)}(?!\d)", notice_text) for y in expected_years):
+        return None
+    return int(server_week), int(server_year)
+
+
+async def read_current_week_checked(page) -> tuple[int, int]:
+    """Read BCNB's server-provided current week without changing the filter.
+
+    The BCNB page exposes both the selected filter and its current calendar
+    week in the inline page script (legacy) or via ``selectedWeek``/``selectedYear``
+    paired with ``#currentWeekNotice`` and absence of the ``Tuần này`` reset link
+    (Teaching 2026-12).  Prefer that server value so a stale workstation clock
+    cannot move discovery to the wrong week.  If a persistent session is
+    filtered to another week, switch it to the server current period and verify
+    the selection before returning.
+    """
+    await page.wait_for_selector("table", timeout=60000)
+    values = await page.evaluate(_READ_CURRENT_WEEK_STATE_JS)
     current_week = values.get("currentWeek")
     current_year = values.get("currentYear")
     selected_week = values.get("selectedWeek")
     selected_year = values.get("selectedYear")
-    if current_week is None or current_year is None:
-        raise RuntimeError("BCNB không cung cấp tuần hiện tại từ máy chủ.")
-    if not 1 <= current_week <= 53 or not 2000 < current_year <= 2100:
-        raise RuntimeError("BCNB trả về tuần/năm hiện tại không hợp lệ.")
-    if (selected_week, selected_year) != (current_week, current_year):
-        # A persistent browser session may have been left on the predecessor
-        # week.  The server-provided current period is authoritative, so
-        # select it explicitly before discovery continues.
-        try:
-            return await select_week_checked(page, int(current_week), int(current_year))
-        except Exception as exc:
-            raise RuntimeError(
-                "BCNB đang hiển thị không đúng tuần hiện tại; không thể chọn lại an toàn."
-            ) from exc
-    return int(current_week), int(current_year)
+    if current_week is not None or current_year is not None:
+        if current_week is None or current_year is None:
+            raise RuntimeError("BCNB không cung cấp tuần hiện tại từ máy chủ.")
+        if not 1 <= current_week <= 53 or not 2000 < current_year <= 2100:
+            raise RuntimeError("BCNB trả về tuần/năm hiện tại không hợp lệ.")
+        if (selected_week, selected_year) != (current_week, current_year):
+            # A persistent browser session may have been left on the predecessor
+            # week.  The server-provided current period is authoritative, so
+            # select it explicitly before discovery continues.
+            try:
+                return await select_week_checked(page, int(current_week), int(current_year))
+            except Exception as exc:
+                raise RuntimeError(
+                    "BCNB đang hiển thị không đúng tuần hiện tại; không thể chọn lại an toàn."
+                ) from exc
+        return int(current_week), int(current_year)
+
+    # Teaching 2026-12 path: currentWeek/currentYear script variables were removed;
+    # if the page is on a non-current week (shows "Tuần này" link or ?week= query),
+    # navigate back to the clean server-default URL once and re-verify.
+    if values.get("hasCurrentWeekLink") or values.get("hasWeekQuery"):
+        navigated = False
+        if hasattr(page, "locator"):
+            with contextlib.suppress(Exception):
+                reset_link = page.locator(
+                    'a[href*="check_nhanxet.php"]:not([href*="week="]):not([href*="year="]):has-text("Tuần này")'
+                ).first
+                if hasattr(reset_link, "count") and await reset_link.count() > 0:
+                    is_vis = True
+                    if hasattr(reset_link, "is_visible"):
+                        with contextlib.suppress(Exception):
+                            is_vis = bool(await reset_link.is_visible())
+                    if is_vis:
+                        await reset_link.click()
+                        navigated = True
+        if not navigated and hasattr(page, "goto"):
+            clean_url = str(values.get("cleanBaseUrl") or "").strip()
+            if clean_url:
+                with contextlib.suppress(Exception):
+                    await page.goto(clean_url, wait_until="domcontentloaded")
+                    navigated = True
+        if navigated:
+            with contextlib.suppress(PlaywrightTimeoutError, Exception):
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            await page.wait_for_selector("table", timeout=60000)
+            values = await page.evaluate(_READ_CURRENT_WEEK_STATE_JS)
+
+    verified_2026_12 = _verify_2026_12_current_week(values)
+    if verified_2026_12 is not None:
+        return verified_2026_12
+    raise RuntimeError("BCNB không cung cấp tuần hiện tại từ máy chủ.")
 
 
 async def dismiss_current_week_notice(page) -> bool:
@@ -452,6 +872,8 @@ async def resolve_schedule_columns(page) -> tuple[int, int, int, int]:
     class_indexes = matched["class_indexes"]
     lesson_indexes = matched["lesson_indexes"]
     class_date_indexes = matched["class_date_indexes"]
+    if not class_date_indexes and is_merged_2026_12_schedule_layout(headers, matched):
+        class_date_indexes = list(lesson_indexes)
     deadline_indexes = matched["zalo_deadline_indexes"]
     if not all(
         len(indexes) == 1
@@ -511,7 +933,20 @@ async def resolve_instructor_column(page) -> int | None:
             or text in {"instructor", "teacher", "gv"}
         )
     ]
-    return fallback_indexes[0] if len(fallback_indexes) == 1 else None
+    if len(fallback_indexes) == 1:
+        return fallback_indexes[0]
+    if len(fallback_indexes) > 1:
+        return None
+    merged_indexes = [
+        i
+        for i, text in enumerate(headers)
+        if "ghi chu" not in text
+        and "note" not in text
+        and ("giang vien" in text or "giao vien" in text)
+        and "tro giang" in text
+        and ("&" in text or "/" in text)
+    ]
+    return merged_indexes[0] if len(merged_indexes) == 1 else None
 
 
 async def resolve_lms_columns(page) -> tuple[int, int]:
@@ -589,7 +1024,9 @@ async def verify_checkbox_persisted(
         raw_date_iso = str(class_date_iso).strip() if isinstance(class_date_iso, str) else ""
         if not raw_date_iso:
             raise RuntimeError("Ngày học cần xác minh trên BCNB không được rỗng.")
-        target_date_iso = _parse_bcnb_cell_date_iso(raw_date_iso, fallback_year=year)
+        target_date_iso = resolve_bcnb_date_iso_for_week(
+            raw_date_iso, week=week, year=year
+        )
         if target_date_iso is None:
             raise RuntimeError("Ngày học cần xác minh trên BCNB không hợp lệ.")
     target_session_id: str | None = None
@@ -612,6 +1049,8 @@ async def verify_checkbox_persisted(
             lesson_index = lesson_indexes[0]
         if target_date_iso is not None:
             date_indexes = matched["class_date_indexes"]
+            if not date_indexes and is_merged_2026_12_schedule_layout(headers, matched):
+                date_indexes = list(matched["lesson_indexes"])
             if len(date_indexes) != 1:
                 raise RuntimeError(
                     "Cấu trúc bảng BCNB đã thay đổi: thiếu cột Ngày học để xác minh duy nhất dòng."
@@ -619,7 +1058,11 @@ async def verify_checkbox_persisted(
             date_index = date_indexes[0]
 
     target_code = _canonical_class_code(class_code)
-    target_lesson = str(lesson).strip() if lesson is not None else None
+    target_lesson: str | None = None
+    if lesson is not None:
+        target_lesson = extract_bcnb_lesson_number(lesson)
+        if not (re.fullmatch(r"\d+", target_lesson) and int(target_lesson) > 0):
+            raise RuntimeError("Số buổi cần xác minh trên BCNB không hợp lệ.")
     matches = []
     rows = await page.locator("table tr").all()
     for row in rows:
@@ -632,17 +1075,18 @@ async def verify_checkbox_persisted(
         )
         if len(cells) <= required_index:
             continue
-        observed_code = _canonical_class_code((await cells[class_index].inner_text()).strip())
+        observed_code = await _read_row_class_code(row, cells[class_index])
         if observed_code != target_code:
             continue
         if lesson_index is not None:
-            observed_lesson = (await cells[lesson_index].inner_text()).strip()
+            observed_lesson = await _read_row_lesson_number(row, cells[lesson_index])
             if observed_lesson != target_lesson:
                 continue
         if date_index is not None and target_date_iso is not None:
-            observed_date = _parse_bcnb_cell_date_iso(
+            observed_date = resolve_bcnb_date_iso_for_week(
                 await cells[date_index].inner_text(),
-                fallback_year=year,
+                week=week,
+                year=year,
             )
             if observed_date != target_date_iso:
                 continue
@@ -673,6 +1117,8 @@ _BCNB_NOTE_PLACEHOLDERS = frozenset(
         "ghi chu qc",
         "+ gv nhap giai trinh",
         "gv nhap giai trinh",
+        "+ gv giai trinh",
+        "gv giai trinh",
     }
 )
 
@@ -758,17 +1204,31 @@ async def _read_optional_checkbox_state(cell) -> bool | None:
 async def _read_optional_note_cell(cell, *, note_type: str) -> str | None:
     if cell is None:
         return None
+    accepted_types = (
+        ("teacher", "instructor") if note_type == "instructor" else (note_type,)
+    )
     attr_value: str | None = None
+    # Teaching 2026-12 places `.note-cell[data-note-type][data-current-note]` directly on `<td>`.
+    if hasattr(cell, "get_attribute"):
+        try:
+            direct_type = str((await cell.get_attribute("data-note-type")) or "").strip().lower()
+            if direct_type in accepted_types:
+                direct_raw = await cell.get_attribute("data-current-note")
+                if direct_raw is not None and not isinstance(direct_raw, Exception):
+                    return preserve_bcnb_note_text(str(direct_raw))
+        except Exception:
+            attr_value = None
     if hasattr(cell, "locator"):
         try:
-            note_el = cell.locator(f'.note-cell[data-note-type="{note_type}"]').first
-            if hasattr(note_el, "count") and await note_el.count() > 0:
-                if hasattr(note_el, "get_attribute"):
-                    raw_attr = await note_el.get_attribute("data-current-note")
-                    if raw_attr is not None and not isinstance(raw_attr, Exception):
-                        attr_value = preserve_bcnb_note_text(str(raw_attr))
-                        if attr_value:
-                            return attr_value
+            for cand_type in accepted_types:
+                note_el = cell.locator(f'.note-cell[data-note-type="{cand_type}"]').first
+                if hasattr(note_el, "count") and await note_el.count() > 0:
+                    if hasattr(note_el, "get_attribute"):
+                        raw_attr = await note_el.get_attribute("data-current-note")
+                        if raw_attr is not None and not isinstance(raw_attr, Exception):
+                            attr_value = preserve_bcnb_note_text(str(raw_attr))
+                            if attr_value:
+                                return attr_value
         except Exception:
             attr_value = None
     if hasattr(cell, "inner_text"):
@@ -787,6 +1247,7 @@ async def extract_bcnb_extended_row_fields(
     ext_cols: Mapping[str, int | None] | None,
     *,
     include_empty: bool = True,
+    class_index: int | None = None,
 ) -> dict[str, Any]:
     """Extract extended BCNB columns safely for both real Playwright rows and unit-test fakes."""
     cols = ext_cols or {}
@@ -808,15 +1269,50 @@ async def extract_bcnb_extended_row_fields(
             return cells[idx]
         return None
 
+    block_idx = cols.get("block_index")
     block_cell = _cell_at("block_index")
-    khoi = ""
+    row_class_code_attr = ""
+    if hasattr(row, "get_attribute"):
+        with contextlib.suppress(Exception):
+            row_class_code_attr = str(
+                (await row.get_attribute("data-class-code")) or ""
+            ).strip()
+    merged_block_cell = (
+        isinstance(block_idx, int)
+        and isinstance(class_index, int)
+        and block_idx == class_index
+    )
+    if not merged_block_cell and block_cell is not None and hasattr(block_cell, "locator"):
+        with contextlib.suppress(Exception):
+            for sel in ("a.cnx-class-link", ".cs-badge"):
+                loc = block_cell.locator(sel).first
+                if hasattr(loc, "count") and await loc.count() > 0:
+                    merged_block_cell = True
+                    break
+    block_cell_raw = ""
     if block_cell is not None and hasattr(block_cell, "inner_text"):
-        try:
-            khoi = str((await block_cell.inner_text()) or "").strip()
-        except Exception:
-            khoi = ""
-    if not khoi and row_block_attr:
-        khoi = row_block_attr
+        with contextlib.suppress(Exception):
+            block_cell_raw = str((await block_cell.inner_text()) or "").strip()
+    if not merged_block_cell and block_cell_raw:
+        if "\n" in block_cell_raw:
+            merged_block_cell = True
+        elif row_class_code_attr and _canonical_class_code(
+            row_class_code_attr
+        ) in _canonical_class_code(block_cell_raw):
+            merged_block_cell = True
+    khoi = ""
+    if merged_block_cell:
+        if row_block_attr:
+            khoi = row_block_attr
+        elif block_cell is not None and hasattr(block_cell, "locator"):
+            with contextlib.suppress(Exception):
+                badge = block_cell.locator(".cs-badge").first
+                if hasattr(badge, "count") and await badge.count() > 0:
+                    khoi = str((await badge.inner_text()) or "").strip()
+    else:
+        khoi = block_cell_raw
+        if not khoi and row_block_attr:
+            khoi = row_block_attr
 
     lms_deadline_cell = _cell_at("lms_deadline_index")
     lms_deadline = ""
@@ -1041,7 +1537,13 @@ def extract_proven_auto_issues_from_audits(
     if not target_code or not target_lesson:
         return []
     row_sid = str(session_id or "").strip()
-    row_date = _normalize_bcnb_date_iso(str(class_date_iso or ""))
+    raw_row_date = str(class_date_iso or "").strip()
+    row_date = (
+        resolve_bcnb_date_iso_for_week(
+            raw_row_date, week=target_week, year=target_year
+        )
+        or _normalize_bcnb_date_iso(raw_row_date)
+    )
     if not row_sid and not row_date:
         return []
 
@@ -1084,8 +1586,14 @@ def extract_proven_auto_issues_from_audits(
             )
             or ""
         ).strip()
-        audit_date = _normalize_bcnb_date_iso(
-            str(reason.get("class_date") or reason.get("class_date_iso") or "")
+        raw_audit_date = str(
+            reason.get("class_date") or reason.get("class_date_iso") or ""
+        ).strip()
+        audit_date = (
+            resolve_bcnb_date_iso_for_week(
+                raw_audit_date, week=target_week, year=target_year
+            )
+            or _normalize_bcnb_date_iso(raw_audit_date)
         )
         if row_sid and audit_sid and row_sid != audit_sid:
             continue
@@ -1547,12 +2055,23 @@ async def verify_checker_note_persisted(
 
     header_cells = await page.locator("table tr").first.locator("th, td").all()
     headers = [fold_text((await cell.inner_text()).strip()) for cell in header_cells]
-    date_indexes = [i for i, text in enumerate(headers) if "ngay hoc" in text]
+    matched = match_bcnb_column_indexes(headers)
+    date_indexes = matched["class_date_indexes"]
+    if not date_indexes and is_merged_2026_12_schedule_layout(headers, matched):
+        date_indexes = list(matched["lesson_indexes"])
     date_index = date_indexes[0] if len(date_indexes) == 1 else None
 
     target_code = _canonical_class_code(class_code)
-    target_lesson = str(lesson).strip() if lesson is not None else None
-    target_date_iso = _normalize_bcnb_date_iso(class_date_iso or "")
+    target_lesson: str | None = None
+    if lesson is not None:
+        target_lesson = extract_bcnb_lesson_number(lesson)
+        if not (re.fullmatch(r"\d+", target_lesson) and int(target_lesson) > 0):
+            raise RuntimeError("Số buổi cần xác minh ghi chú trên BCNB không hợp lệ.")
+    raw_target_date = str(class_date_iso or "").strip()
+    target_date_iso = (
+        resolve_bcnb_date_iso_for_week(raw_target_date, week=week, year=year)
+        or _normalize_bcnb_date_iso(raw_target_date)
+    )
     target_sid = str(session_id or "").strip()
 
     if target_date_iso and date_index is None and not target_sid:
@@ -1570,11 +2089,11 @@ async def verify_checker_note_persisted(
         )
         if len(cells) <= required_index:
             continue
-        observed_code = _canonical_class_code((await cells[class_index].inner_text()).strip())
+        observed_code = await _read_row_class_code(row, cells[class_index])
         if observed_code != target_code:
             continue
         if target_lesson is not None:
-            observed_lesson = (await cells[lesson_index].inner_text()).strip()
+            observed_lesson = await _read_row_lesson_number(row, cells[lesson_index])
             if observed_lesson != target_lesson:
                 continue
         if target_sid:
@@ -1587,8 +2106,13 @@ async def verify_checker_note_persisted(
             if row_sid != target_sid:
                 continue
         if target_date_iso and date_index is not None:
-            observed_date_iso = _normalize_bcnb_date_iso(
-                (await cells[date_index].inner_text()).strip()
+            observed_date_iso = (
+                resolve_bcnb_date_iso_for_week(
+                    (await cells[date_index].inner_text()).strip(),
+                    week=week,
+                    year=year,
+                )
+                or ""
             )
             if observed_date_iso != target_date_iso:
                 continue
@@ -1644,7 +2168,11 @@ async def read_checker_note_by_session(
         return (True, None)
 
     target_code = _canonical_class_code(class_code or "") if class_code else ""
-    target_lesson = str(lesson).strip() if lesson is not None else None
+    target_lesson: str | None = None
+    if lesson is not None:
+        target_lesson = extract_bcnb_lesson_number(lesson)
+        if not (re.fullmatch(r"\d+", target_lesson) and int(target_lesson) > 0):
+            return (True, None)
     matched_cells = []
     for row in rows:
         row_sid = ""
@@ -1660,13 +2188,11 @@ async def read_checker_note_by_session(
         if len(cells) <= required_index:
             return (True, None)
         if target_code:
-            observed_code = _canonical_class_code(
-                (await cells[class_index].inner_text()).strip()
-            )
+            observed_code = await _read_row_class_code(row, cells[class_index])
             if observed_code != target_code:
                 return (True, None)
         if target_lesson is not None:
-            observed_lesson = (await cells[lesson_index].inner_text()).strip()
+            observed_lesson = await _read_row_lesson_number(row, cells[lesson_index])
             if observed_lesson != target_lesson:
                 return (True, None)
         matched_cells.append(cells[checker_index])

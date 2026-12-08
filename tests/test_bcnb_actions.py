@@ -688,6 +688,47 @@ class BcnbActionTests(unittest.IsolatedAsyncioTestCase):
             "VERIFIED",
         )
 
+        # 3b. Production blank/zero lesson fails closed before write for note and checkbox actions
+        for bad_lesson in ("", "   ", "0", "B0"):
+            page_bad, cb_bad, audit_bad, job_bad = self.make_dependencies()
+            page_bad.evaluate = AsyncMock()
+            with self.assertRaises(BcnbBeforeWriteError):
+                await execute_verified_checker_note_action(
+                    page=page_bad,
+                    audit_repo=audit_bad,
+                    job_repo=job_bad,
+                    job_id=12,
+                    action_key=f"note-prod-bad-lesson-{bad_lesson!r}",
+                    class_code="VT-C4K-PTB16",
+                    week=43,
+                    year=2026,
+                    lesson=bad_lesson,
+                    execution_mode="production",
+                    existing_note="",
+                    auto_issues=["[LMS] Chưa ghi nội dung bài học"],
+                    session_id="6274",
+                    reason={"test": True},
+                )
+            page_bad.evaluate.assert_not_awaited()
+            with self.assertRaises(BcnbBeforeWriteError):
+                await execute_verified_checkbox_action(
+                    page=page_bad,
+                    checkbox=cb_bad,
+                    audit_repo=audit_bad,
+                    job_repo=job_bad,
+                    job_id=12,
+                    action_key=f"cb-prod-bad-lesson-{bad_lesson!r}",
+                    action_type="BCNB_ZALO_TICK",
+                    class_code="VT-C4K-PTB16",
+                    column_kind="report",
+                    week=43,
+                    year=2026,
+                    execution_mode="production",
+                    lesson=bad_lesson,
+                    reason={"test": True},
+                )
+            cb_bad.check.assert_not_awaited()
+
         # 3. Production missing session_id fails closed before write
         page, _, audit_repo, job_repo = self.make_dependencies()
         page.evaluate = AsyncMock()
@@ -2931,6 +2972,258 @@ class BcnbActionTests(unittest.IsolatedAsyncioTestCase):
         eff_spck_texts = [x.get("text") if isinstance(x, dict) else str(x) for x in eff_spck_dup]
         self.assertEqual(eff_spck_texts, ["[LMS] Chưa có nội dung bài", "[SPCK] Chưa nộp (0/6)"])
         self.assertNotIn("[SPCK] Kiểm tra tay trên LMS", eff_spck_texts)
+
+    def test_teaching_2026_12_js_checkbox_fallback_and_update_note_string_success(self):
+        # Execute the real embedded JS payloads in Node against a 13-col Teaching 2026-12 DOM mock
+        harness = f"""
+const clickFallback = {_CLICK_CHECKBOX_FALLBACK_JS};
+const updateNote = {_UPDATE_CHECKER_NOTE_JS};
+
+function makeCell(innerText, opts = {{}}) {{
+  const attrs = opts.attrs || {{}};
+  return {{
+    innerText,
+    textContent: innerText,
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    hasAttribute: (k) => (k in attrs),
+    querySelector: (sel) => {{
+      if (sel.includes('cnx-class-link') && opts.linkText) {{
+        return {{ innerText: opts.linkText, textContent: opts.linkText }};
+      }}
+      return null;
+    }},
+  }};
+}}
+
+const headers = [
+  '#', 'Mã lớp / Khối', 'Buổi', 'Giảng viên & Trợ giảng', 'ĐD LMS',
+  'Deadline Zalo', 'NX Zalo', 'Deadline LMS', 'NX LMS',
+  'Mô tả vấn đề (QC)', 'Ghi chú Giảng viên', 'Tình trạng', 'Thao tác'
+].map(h => makeCell(h));
+
+function buildDom(noteAttr, fetchPayload, opts = {{}}) {{
+  const hasNoteCellClass = opts.hasNoteCellClass !== false;
+  const linkCode = opts.linkCode || 'VT-ROB-ARMA15';
+  const rowAttrCode = opts.rowAttrCode || 'vt-rob-arma15';
+  const customHeaders = opts.headers ? opts.headers.map(h => makeCell(h)) : headers;
+  const tds = [
+    makeCell('1'),
+    makeCell(linkCode + '\\nRobotics\\n4 HS', {{ linkText: linkCode }}),
+    makeCell('B14\\n07/12'),
+    makeCell('LEC\\nNguyễn Văn A\\nTA\\nTrần Văn B'),
+    makeCell('4/4'),
+    makeCell('20:00 10/12/2026'),
+    makeCell(''),
+    makeCell('20:00 10/12/2026'),
+    makeCell('4/4 LMS'),
+    makeCell(noteAttr === '""' ? '+ Ghi chú QC' : JSON.parse(noteAttr), {{
+      attrs: {{
+        'data-note-type': 'checker',
+        'data-current-note': noteAttr,
+        class: hasNoteCellClass ? 'cnx-note-cell note-cell is-editable' : 'cnx-note-cell is-editable',
+      }},
+    }}),
+    makeCell('+ GV giải trình', {{
+      attrs: {{ 'data-note-type': 'teacher', 'data-current-note': '""', class: 'cnx-note-cell note-cell' }},
+    }}),
+    makeCell('Đã hoàn tất nhận xét Zalo, chưa nhận xét LMS'),
+    makeCell(''),
+  ];
+  const headerTr = {{
+    getAttribute: () => null,
+    querySelectorAll: (sel) => (sel.includes('th') ? customHeaders : []),
+  }};
+  const dataTr = {{
+    getAttribute: (k) => ({{
+      'data-session-id': '9012',
+      'data-class-code': rowAttrCode,
+      'data-session-num': '14',
+    }}[k] ?? null),
+    querySelectorAll: (sel) => (sel === 'td' ? tds : []),
+    querySelector: (sel) => {{
+      if (sel.includes('a.cnx-class-link')) {{
+        return {{ innerText: linkCode, textContent: linkCode }};
+      }}
+      if (sel.includes('td[data-note-type="checker"]')) return tds[9];
+      if (sel.includes('.note-cell[data-note-type="checker"]') && hasNoteCellClass) return tds[9];
+      return null;
+    }},
+    closest: (sel) => (sel === 'table' ? table : null),
+  }};
+  const table = {{
+    querySelectorAll: (sel) => (sel === 'tr' ? [headerTr, dataTr] : []),
+  }};
+  global.document = {{
+    querySelectorAll: (sel) => (sel === 'table tr' ? [headerTr, dataTr] : []),
+    querySelector: (sel) => (sel.includes('csrf_token') ? {{ value: 'tok_2026' }} : null),
+    scripts: [],
+  }};
+  global.window = {{ location: {{ href: 'https://teachingmindx.top/check_nhanxet.php' }} }};
+  global.fetch = async () => ({{
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify(fetchPayload),
+  }});
+  const checkbox = {{
+    disabled: false,
+    checked: false,
+    closest: (sel) => (sel === 'tr' ? dataTr : null),
+    click() {{ this.checked = true; }},
+  }};
+  return {{ checkbox, dataTr }};
+}}
+
+(async () => {{
+  // 1. Checkbox fallback matches merged Mã lớp / Khối and B14\\n07/12
+  const d1 = buildDom('""', {{ success: 'Đã lưu ghi chú!' }});
+  const clickOk = clickFallback(d1.checkbox, {{ classCode: 'VT-ROB-ARMA15', lesson: '14' }});
+  const clickWrongLesson = clickFallback(
+    {{ ...d1.checkbox, checked: false }},
+    {{ classCode: 'VT-ROB-ARMA15', lesson: '13' }}
+  );
+
+  // 2. update_note accepts non-empty Vietnamese string data.success
+  const noteStrOk = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: '14',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+
+  // 3. update_note rejects string success if error is also present, and rejects empty string success
+  buildDom('""', {{ success: 'ok', error: 'CSRF invalid' }});
+  const noteWithError = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: '14',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+  buildDom('""', {{ success: '   ' }});
+  const noteBlankSuccess = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: '14',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+
+  // 4. Direct <td> note-cell (even without .note-cell class) detects CONCURRENT_NOTE_EDIT
+  buildDom(JSON.stringify('QC đã ghi tay'), {{ success: 'Đã lưu' }}, {{ hasNoteCellClass: false }});
+  const noteConcurrent = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: '14',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+
+  // 5. Invalid non-empty lesson inputs ("0", "B0") must fail closed (never bypass lesson guard)
+  const dZero = buildDom('""', {{ success: 'Đã lưu' }});
+  const clickZeroLesson = clickFallback(dZero.checkbox, {{ classCode: 'VT-ROB-ARMA15', lesson: '0' }});
+  const clickB0Lesson = clickFallback({{ ...dZero.checkbox, checked: false }}, {{ classCode: 'VT-ROB-ARMA15', lesson: 'B0' }});
+  const noteZeroLesson = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: '0',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+  const noteB0Lesson = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: 'B0',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+
+  // 6. Conflicting a.cnx-class-link vs tr[data-class-code] when class header is absent must fail closed
+  buildDom('""', {{ success: 'Đã lưu' }}, {{
+    headers: ['#', 'Khác', 'Buổi', 'GV', 'ĐD', 'DL', 'Z', 'DL2', 'L', 'Mô tả vấn đề (QC)', 'GC', 'TT', 'Act'],
+    linkCode: 'VT-OTHER-99',
+    rowAttrCode: 'vt-rob-arma15',
+  }});
+  const noteConflictLink = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: '14',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+
+  // 7. Blank lesson string in JS guards & conflicting row attributes WITH standard headers must fail closed
+  buildDom('""', {{ success: 'Đã lưu' }});
+  const clickBlankLesson = clickFallback(global._cbEl, {{ classCode: 'VT-ROB-ARMA15', lesson: '' }});
+  const noteBlankLesson = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: '',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+  buildDom('""', {{ success: 'Đã lưu' }}, {{
+    linkCode: 'VT-ROB-ARMA15',
+    rowAttrCode: 'VT-OTHER-99',
+  }});
+  const clickConflictCodeStd = clickFallback(global._cbEl, {{ classCode: 'VT-ROB-ARMA15', lesson: '14' }});
+  const noteConflictCodeStd = await updateNote({{
+    sessionId: '9012',
+    classCode: 'VT-ROB-ARMA15',
+    lesson: '14',
+    note: '[LMS] Thiếu xếp hạng',
+    expectedExistingNote: '',
+  }});
+
+  console.log(JSON.stringify({{
+    clickOk,
+    clickWrongLesson,
+    clickZeroLesson,
+    clickB0Lesson,
+    clickBlankLesson,
+    clickConflictCodeStd,
+    noteStrOk,
+    noteWithError,
+    noteBlankSuccess,
+    noteConcurrent,
+    noteZeroLesson,
+    noteB0Lesson,
+    noteBlankLesson,
+    noteConflictLink,
+    noteConflictCodeStd,
+  }}));
+}})();
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        out = json.loads(proc.stdout.strip())
+        self.assertTrue(out["clickOk"])
+        self.assertFalse(out["clickWrongLesson"])
+        self.assertFalse(out["clickZeroLesson"])
+        self.assertFalse(out["clickB0Lesson"])
+        self.assertFalse(out["clickBlankLesson"])
+        self.assertFalse(out["clickConflictCodeStd"])
+        self.assertTrue(out["noteStrOk"]["ok"])
+        self.assertFalse(out["noteWithError"]["ok"])
+        self.assertFalse(out["noteBlankSuccess"]["ok"])
+        self.assertFalse(out["noteConcurrent"]["ok"])
+        self.assertEqual(out["noteConcurrent"]["error"], "CONCURRENT_NOTE_EDIT")
+        self.assertEqual(out["noteConcurrent"]["observed_note"], "QC đã ghi tay")
+        self.assertFalse(out["noteZeroLesson"]["ok"])
+        self.assertEqual(out["noteZeroLesson"]["error"], "SESSION_ROW_LESSON_MISMATCH")
+        self.assertFalse(out["noteB0Lesson"]["ok"])
+        self.assertEqual(out["noteB0Lesson"]["error"], "SESSION_ROW_LESSON_MISMATCH")
+        self.assertFalse(out["noteBlankLesson"]["ok"])
+        self.assertEqual(out["noteBlankLesson"]["error"], "SESSION_ROW_LESSON_MISMATCH")
+        self.assertFalse(out["noteConflictLink"]["ok"])
+        self.assertEqual(out["noteConflictLink"]["error"], "SESSION_ROW_CLASS_MISMATCH")
+        self.assertFalse(out["noteConflictCodeStd"]["ok"])
+        self.assertEqual(out["noteConflictCodeStd"]["error"], "SESSION_ROW_CLASS_MISMATCH")
 
 
 if __name__ == "__main__":

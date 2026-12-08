@@ -30,11 +30,15 @@ from services.bcnb_actions import (
     execute_verified_checker_note_action,
 )
 from services.bcnb_safety import (
+    extract_bcnb_class_code,
     extract_bcnb_extended_row_fields,
+    extract_bcnb_lesson_number,
     fold_text,
+    format_bcnb_date_display_from_iso,
     merge_checker_issue_note,
     normalize_auto_issue_text,
     preserve_bcnb_note_text,
+    resolve_bcnb_date_iso_for_week,
     resolve_extended_bcnb_columns,
     resolve_lms_columns,
     resolve_report_columns,
@@ -287,7 +291,7 @@ def _result_matches_schedule_row(
     if _result_target_week(result) != pair:
         return False
     lesson_date = _result_lesson_date(result)
-    if lesson_date and row.get("ngay_hoc_iso") and lesson_date != row["ngay_hoc_iso"]:
+    if lesson_date and row.get("ngay_hoc_iso") != lesson_date:
         return False
     target_lesson = str(
         (result.get("evidence", {}).get("date_context", {}) or {}).get(
@@ -538,17 +542,37 @@ _READ_BCNB_ROWS_FAST_JS = """
     const cb = tds[idx].querySelector('input[type="checkbox"]');
     return cb ? Boolean(cb.checked) : null;
   };
-  const readNote = (tds, idx, noteType) => {
+  const readNote = (tds, idx, noteTypes) => {
     if (typeof idx !== "number" || idx < 0 || idx >= tds.length) {
-      return { present: false, attrRaw: null, fieldVal: null, textRaw: null };
+      return { present: false, directAttrPresent: false, attrRaw: null, fieldVal: null, textRaw: null };
     }
     const td = tds[idx];
-    const noteEl = td.querySelector('.note-cell[data-note-type="' + noteType + '"]');
-    const attrRaw = noteEl ? noteEl.getAttribute("data-current-note") : null;
+    const accepted = Array.isArray(noteTypes) ? noteTypes : [noteTypes];
+    let directAttrPresent = false;
+    let attrRaw = null;
+    const tdNoteType = String(td.getAttribute("data-note-type") || "").trim().toLowerCase();
+    if (accepted.includes(tdNoteType) && td.hasAttribute("data-current-note")) {
+      directAttrPresent = true;
+      attrRaw = td.getAttribute("data-current-note");
+    } else {
+      for (const nt of accepted) {
+        const noteEl = td.querySelector('.note-cell[data-note-type="' + nt + '"]');
+        if (noteEl) {
+          attrRaw = noteEl.getAttribute("data-current-note");
+          break;
+        }
+      }
+    }
     const fieldEl = td.querySelector('textarea, input:not([type="checkbox"]):not([type="hidden"])');
     const fieldVal = fieldEl && typeof fieldEl.value === "string" ? fieldEl.value : null;
     const textRaw = typeof td.innerText === "string" ? td.innerText : String(td.textContent || "");
-    return { present: true, attrRaw, fieldVal, textRaw };
+    return { present: true, directAttrPresent, attrRaw, fieldVal, textRaw };
+  };
+  const readChildText = (tds, idx, selector) => {
+    if (typeof idx !== "number" || idx < 0 || idx >= tds.length) return "";
+    const el = tds[idx].querySelector(selector);
+    if (!el) return "";
+    return String(typeof el.innerText === "string" ? el.innerText : (el.textContent || "")).trim();
   };
   const out = [];
   for (const tr of trs) {
@@ -563,11 +587,15 @@ _READ_BCNB_ROWS_FAST_JS = """
       cellCount: tds.length,
       texts,
       sessionId: String(tr.getAttribute("data-session-id") || "").trim(),
+      classCodeAttr: String(tr.getAttribute("data-class-code") || "").trim(),
+      sessionNumAttr: String(tr.getAttribute("data-session-num") || "").trim(),
       rowBlock: String(tr.getAttribute("data-block") || "").trim(),
+      classLinkText: readChildText(tds, cols.class_index, "a.cnx-class-link"),
+      blockBadgeText: readChildText(tds, cols.block_index, ".cs-badge"),
       nxZaloChecked: readCheckbox(tds, cols.zalo_checkbox_index),
       nxLmsChecked: readCheckbox(tds, cols.lms_checkbox_index),
-      checkerNote: readNote(tds, cols.checker_note_index, "checker"),
-      instructorNote: readNote(tds, cols.instructor_note_index, "instructor"),
+      checkerNote: readNote(tds, cols.checker_note_index, ["checker"]),
+      instructorNote: readNote(tds, cols.instructor_note_index, ["teacher", "instructor"]),
     });
   }
   return out;
@@ -582,6 +610,8 @@ def _resolve_evaluated_note_cell(note_info: Any) -> str | None:
         return None
     attr_value: str | None = None
     raw_attr = note_info.get("attrRaw")
+    if note_info.get("directAttrPresent") and raw_attr is not None:
+        return preserve_bcnb_note_text(str(raw_attr))
     if raw_attr is not None:
         attr_value = preserve_bcnb_note_text(str(raw_attr))
         if attr_value:
@@ -618,7 +648,11 @@ async def _read_bcnb_schedule_rows(
     ) and callable(getattr(page, "evaluate", None))
     if is_playwright_page:
         try:
-            raw_rows = await page.evaluate(_READ_BCNB_ROWS_FAST_JS, ext_cols)
+            fast_cols = {
+                **(ext_cols if isinstance(ext_cols, Mapping) else {}),
+                "class_index": class_index,
+            }
+            raw_rows = await page.evaluate(_READ_BCNB_ROWS_FAST_JS, fast_cols)
             if not isinstance(raw_rows, list) or len(raw_rows) != len(rows):
                 raise RuntimeError("BCNB fast table read row count mismatch.")
             fast_snapshot: list[dict[str, Any]] = []
@@ -638,21 +672,47 @@ async def _read_bcnb_schedule_rows(
                     raise RuntimeError("BCNB fast table read cell count mismatch.")
                 if cell_count <= required_index:
                     continue
-                class_code = str(texts[class_index] or "").strip()
+                class_code = extract_bcnb_class_code(
+                    texts[class_index],
+                    attr_class_code=raw_item.get("classCodeAttr"),
+                    link_text=raw_item.get("classLinkText"),
+                )
                 class_date = str(texts[date_index] or "").strip()
                 if not class_code or not class_date:
                     continue
-                parsed_class_date = _parse_bcnb_date(class_date, today=today)
-                iso_date = (
-                    parsed_class_date.date().isoformat() if parsed_class_date else None
+                iso_date = resolve_bcnb_date_iso_for_week(
+                    class_date, week=week, year=year
                 )
-                khoi = (
-                    str(texts[block_idx] or "").strip()
-                    if isinstance(block_idx, int) and 0 <= block_idx < cell_count
-                    else ""
+                lesson_str = extract_bcnb_lesson_number(
+                    texts[lesson_index],
+                    attr_session_num=raw_item.get("sessionNumAttr"),
                 )
-                if not khoi:
-                    khoi = str(raw_item.get("rowBlock") or "").strip()
+                if not lesson_str or (
+                    date_index == lesson_index
+                    and normalize_lesson_number(lesson_str) is None
+                ):
+                    continue
+                display_class_date = (
+                    format_bcnb_date_display_from_iso(iso_date) or class_date
+                    if date_index == lesson_index and iso_date
+                    else class_date
+                )
+                merged_block = (
+                    isinstance(block_idx, int) and block_idx == class_index
+                )
+                if merged_block:
+                    khoi = (
+                        str(raw_item.get("rowBlock") or "").strip()
+                        or str(raw_item.get("blockBadgeText") or "").strip()
+                    )
+                else:
+                    khoi = (
+                        str(texts[block_idx] or "").strip()
+                        if isinstance(block_idx, int) and 0 <= block_idx < cell_count
+                        else ""
+                    )
+                    if not khoi:
+                        khoi = str(raw_item.get("rowBlock") or "").strip()
                 lms_deadline = (
                     str(texts[lms_dl_idx] or "").strip()
                     if isinstance(lms_dl_idx, int) and 0 <= lms_dl_idx < cell_count
@@ -709,8 +769,8 @@ async def _read_bcnb_schedule_rows(
                         "week": week,
                         "year": year,
                         "ma_lop": class_code,
-                        "buoi_so": str(texts[lesson_index] or "").strip(),
-                        "ngay_hoc": class_date,
+                        "buoi_so": lesson_str,
+                        "ngay_hoc": display_class_date,
                         "ngay_hoc_iso": iso_date,
                         "zalo_deadline": str(texts[deadline_index] or "").strip(),
                         "checker_note_unreadable": checker_note_unreadable,
@@ -729,14 +789,47 @@ async def _read_bcnb_schedule_rows(
         cells = await row.locator("td").all()
         if len(cells) <= required_index:
             continue
-        class_code = (await cells[class_index].inner_text()).strip()
+        link_text = ""
+        if hasattr(cells[class_index], "locator"):
+            with contextlib.suppress(Exception):
+                link_loc = cells[class_index].locator("a.cnx-class-link").first
+                if hasattr(link_loc, "count") and await link_loc.count() > 0:
+                    link_text = str((await link_loc.inner_text()) or "").strip()
+        row_code_attr = ""
+        row_sess_attr = ""
+        if hasattr(row, "get_attribute"):
+            with contextlib.suppress(Exception):
+                row_code_attr = str(
+                    (await row.get_attribute("data-class-code")) or ""
+                ).strip()
+            with contextlib.suppress(Exception):
+                row_sess_attr = str(
+                    (await row.get_attribute("data-session-num")) or ""
+                ).strip()
+        class_code = extract_bcnb_class_code(
+            (await cells[class_index].inner_text()).strip(),
+            attr_class_code=row_code_attr,
+            link_text=link_text,
+        )
         class_date = (await cells[date_index].inner_text()).strip()
         if not class_code or not class_date:
             continue
-        parsed_class_date = _parse_bcnb_date(class_date, today=today)
-        iso_date = parsed_class_date.date().isoformat() if parsed_class_date else None
+        iso_date = resolve_bcnb_date_iso_for_week(class_date, week=week, year=year)
+        lesson_str = extract_bcnb_lesson_number(
+            (await cells[lesson_index].inner_text()).strip(),
+            attr_session_num=row_sess_attr,
+        )
+        if not lesson_str or (
+            date_index == lesson_index and normalize_lesson_number(lesson_str) is None
+        ):
+            continue
+        display_class_date = (
+            format_bcnb_date_display_from_iso(iso_date) or class_date
+            if date_index == lesson_index and iso_date
+            else class_date
+        )
         ext_fields = await extract_bcnb_extended_row_fields(
-            row, cells, ext_cols, include_empty=False
+            row, cells, ext_cols, include_empty=False, class_index=class_index
         )
         checker_note_unreadable = "qc_issue_note" not in ext_fields or not isinstance(
             ext_fields.get("qc_issue_note"), str
@@ -748,8 +841,8 @@ async def _read_bcnb_schedule_rows(
                 "week": week,
                 "year": year,
                 "ma_lop": class_code,
-                "buoi_so": (await cells[lesson_index].inner_text()).strip(),
-                "ngay_hoc": class_date,
+                "buoi_so": lesson_str,
+                "ngay_hoc": display_class_date,
                 "ngay_hoc_iso": iso_date,
                 "zalo_deadline": (await cells[deadline_index].inner_text()).strip(),
                 "checker_note_unreadable": checker_note_unreadable,
@@ -1896,7 +1989,16 @@ async def update_bcnb_reports(
                 if row_canonical_key not in selected_target_key_set:
                     continue
             is_ineligible_current_week = False
-            if is_current_week:
+            if not bcnb_row.get("ngay_hoc_iso"):
+                if not check_only:
+                    log_message(
+                        f"Bỏ qua {bcnb_row['ma_lop']}/{bcnb_row['buoi_so']}: "
+                        "chưa xác định được ngày học hợp lệ trên bảng BCNB.",
+                        level="WARNING",
+                    )
+                    continue
+                is_ineligible_current_week = True
+            if is_current_week and not is_ineligible_current_week:
                 row_identity = scan_target_identity(
                     {
                         "week": selected_week,
@@ -2987,11 +3089,13 @@ async def run_zalo_manual_approve(
                     job_repo=selected_job_repo,
                 )
                 _, _, report_index = await resolve_report_columns(page)
+                normalized_target_code = normalize_class_code(class_code)
+                normalized_target_lesson = _normalized_lesson_token(lesson)
                 if group_name:
                     matched_group_row = find_bcnb_match(group_name, bcnb_rows)
                     if (
                         matched_group_row is None
-                        or matched_group_row["ma_lop"].strip().upper() != class_code
+                        or normalize_class_code(matched_group_row["ma_lop"]) != normalized_target_code
                     ):
                         raise RuntimeError(
                             f"Tên nhóm '{group_name}' không khớp duy nhất với mã lớp {class_code} trên bảng BCNB W{week}/{year}; dừng an toàn."
@@ -2999,8 +3103,8 @@ async def run_zalo_manual_approve(
                 row_matches = [
                     row
                     for row in bcnb_rows
-                    if row["ma_lop"].strip().upper() == class_code
-                    and row["buoi_so"].strip() == lesson
+                    if normalize_class_code(row["ma_lop"]) == normalized_target_code
+                    and _normalized_lesson_token(row["buoi_so"]) == normalized_target_lesson
                     and row.get("ngay_hoc_iso") == class_date_iso
                 ]
                 if not row_matches:
@@ -3012,6 +3116,7 @@ async def run_zalo_manual_approve(
                         f"Tìm thấy nhiều dòng BCNB trùng cho {class_code} buổi {lesson} ngày {class_date_iso}; dừng an toàn."
                     )
                 bcnb_row = row_matches[0]
+                bcnb_session_id = str(bcnb_row.get("bcnb_session_id") or "").strip() or None
                 checkbox = bcnb_row["cells"][report_index].locator('input[type="checkbox"]').first
                 if await checkbox.count() == 0:
                     raise RuntimeError(
@@ -3033,6 +3138,8 @@ async def run_zalo_manual_approve(
                     week=week,
                     year=year,
                     lesson=lesson,
+                    class_date_iso=class_date_iso,
+                    session_id=bcnb_session_id,
                     execution_mode=execution_mode,
                     reason={
                         "manual_approve": True,

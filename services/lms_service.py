@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import re
 import secrets
 import traceback
 from urllib.parse import urlsplit
@@ -15,8 +16,12 @@ from repositories.lms_repository import LmsRepository
 from services.browser_job_guard import exclusive_browser_job
 from services.bcnb_safety import (
     _parse_bcnb_cell_date_iso,
+    extract_bcnb_lesson_number,
     fold_text,
+    format_bcnb_date_display_from_iso,
+    is_merged_2026_12_schedule_layout,
     match_bcnb_column_indexes,
+    resolve_bcnb_date_iso_for_week,
     resolve_lms_columns,
     select_last_week_checked,
 )
@@ -450,7 +455,42 @@ async def _login_and_select_last_week(page):
     return week, year
 
 
-async def _read_lms_table(page, *, year: int | None = None):
+def _extract_lms_row_class_code(
+    cell_text: str,
+    *,
+    attr_class_code: str = "",
+    link_text: str = "",
+) -> str:
+    """Extract and strictly validate an LMS row class code via lms_plan.normalize_class_code."""
+    clean_link = str(link_text or "").strip()
+    clean_attr = str(attr_class_code or "").strip()
+    if clean_link and clean_attr:
+        normalized_link = normalize_class_code(clean_link)
+        normalized_attr = normalize_class_code(clean_attr)
+        if normalized_link != normalized_attr:
+            raise LmsSafetyError(
+                f"Mã lớp BCNB không khớp giữa liên kết và thuộc tính dòng: "
+                f"{normalized_link} != {normalized_attr}."
+            )
+        return normalized_link
+    if clean_link:
+        return normalize_class_code(clean_link)
+    if clean_attr:
+        return normalize_class_code(clean_attr)
+    lines = [line.strip() for line in str(cell_text or "").splitlines() if line.strip()]
+    raw_token = lines[0] if lines else ""
+    raw_token = re.sub(
+        r"\s+(?:robotics|coding|art)\b.*$", "", raw_token, flags=re.IGNORECASE
+    ).strip()
+    raw_token = re.sub(
+        r"\s+\d+\s*hs\b.*$", "", raw_token, flags=re.IGNORECASE
+    ).strip()
+    return normalize_class_code(raw_token)
+
+
+async def _read_lms_table(
+    page, *, week: int | None = None, year: int | None = None
+):
     try:
         class_index, lms_index = await resolve_lms_columns(page)
     except RuntimeError as exc:
@@ -471,6 +511,12 @@ async def _read_lms_table(page, *, year: int | None = None):
                 lesson_index = matched["lesson_indexes"][0]
             if len(matched["class_date_indexes"]) == 1:
                 date_index = matched["class_date_indexes"][0]
+            elif (
+                not matched["class_date_indexes"]
+                and lesson_index is not None
+                and is_merged_2026_12_schedule_layout(headers, matched)
+            ):
+                date_index = lesson_index
             if len(matched["block_indexes"]) == 1:
                 block_index = matched["block_indexes"][0]
     except Exception:
@@ -485,7 +531,33 @@ async def _read_lms_table(page, *, year: int | None = None):
         cells = await row.locator("td").all()
         if len(cells) <= max(class_index, lms_index):
             continue
-        class_code = normalize_class_code((await cells[class_index].inner_text()).strip())
+        link_text = ""
+        if hasattr(cells[class_index], "locator"):
+            with contextlib.suppress(Exception):
+                link_loc = cells[class_index].locator("a.cnx-class-link").first
+                if hasattr(link_loc, "count") and await link_loc.count() > 0:
+                    link_text = str((await link_loc.inner_text()) or "").strip()
+        row_code_attr = ""
+        row_sess_attr = ""
+        row_block_attr = ""
+        if hasattr(row, "get_attribute"):
+            with contextlib.suppress(Exception):
+                row_code_attr = str(
+                    (await row.get_attribute("data-class-code")) or ""
+                ).strip()
+            with contextlib.suppress(Exception):
+                row_sess_attr = str(
+                    (await row.get_attribute("data-session-num")) or ""
+                ).strip()
+            with contextlib.suppress(Exception):
+                row_block_attr = str(
+                    (await row.get_attribute("data-block")) or ""
+                ).strip()
+        class_code = _extract_lms_row_class_code(
+            (await cells[class_index].inner_text()).strip(),
+            attr_class_code=row_code_attr,
+            link_text=link_text,
+        )
         checkbox = cells[lms_index].locator('input[type="checkbox"]').first
         if await checkbox.count() == 0:
             raise LmsSafetyError(f"Không tìm thấy checkbox LMS của lớp {class_code}.")
@@ -494,24 +566,46 @@ async def _read_lms_table(page, *, year: int | None = None):
             "checked": await checkbox.is_checked(),
         }
         if lesson_index is not None and lesson_index < len(cells):
-            lesson_raw = (await cells[lesson_index].inner_text()).strip()
+            lesson_raw = extract_bcnb_lesson_number(
+                (await cells[lesson_index].inner_text()).strip(),
+                attr_session_num=row_sess_attr,
+            )
             if lesson_raw:
                 entry["lesson"] = lesson_raw
         if date_index is not None and date_index < len(cells):
             date_raw = (await cells[date_index].inner_text()).strip()
             if date_raw:
-                entry["class_date"] = date_raw
-                date_iso = _parse_bcnb_cell_date_iso(
-                    date_raw, fallback_year=fallback_year
+                date_iso = (
+                    resolve_bcnb_date_iso_for_week(
+                        date_raw, week=week, year=fallback_year
+                    )
+                    if week is not None
+                    else _parse_bcnb_cell_date_iso(
+                        date_raw, fallback_year=fallback_year
+                    )
+                )
+                entry["class_date"] = (
+                    format_bcnb_date_display_from_iso(date_iso) or date_raw
+                    if lesson_index is not None
+                    and date_index == lesson_index
+                    and date_iso
+                    else date_raw
                 )
                 if date_iso:
                     entry["class_date_iso"] = date_iso
         khoi = ""
-        if block_index is not None and block_index < len(cells):
-            khoi = (await cells[block_index].inner_text()).strip()
-        if not khoi and hasattr(row, "get_attribute"):
-            with contextlib.suppress(Exception):
-                khoi = str((await row.get_attribute("data-block")) or "").strip()
+        if block_index is not None and block_index == class_index:
+            khoi = row_block_attr
+            if not khoi and hasattr(cells[block_index], "locator"):
+                with contextlib.suppress(Exception):
+                    badge = cells[block_index].locator(".cs-badge").first
+                    if hasattr(badge, "count") and await badge.count() > 0:
+                        khoi = str((await badge.inner_text()) or "").strip()
+        else:
+            if block_index is not None and block_index < len(cells):
+                khoi = (await cells[block_index].inner_text()).strip()
+            if not khoi and row_block_attr:
+                khoi = row_block_attr
         if khoi:
             entry["khoi"] = khoi
         snapshot.append(entry)
@@ -683,7 +777,7 @@ async def _read_bcnb_snapshot(page):
         lambda dialog: asyncio.create_task(_handle_bcnb_dialog(dialog)),
     )
     week, year = await _login_and_select_last_week(page)
-    snapshot, class_index, lms_index = await _read_lms_table(page, year=year)
+    snapshot, class_index, lms_index = await _read_lms_table(page, week=week, year=year)
     return page, week, year, snapshot, class_index, lms_index
 
 
@@ -1013,8 +1107,22 @@ async def run_lms_automation(
                     cells = await row.locator("td").all()
                     if len(cells) <= max(class_index, lms_index):
                         continue
-                    code = normalize_class_code(
-                        (await cells[class_index].inner_text()).strip()
+                    link_text = ""
+                    if hasattr(cells[class_index], "locator"):
+                        with contextlib.suppress(Exception):
+                            link_loc = cells[class_index].locator("a.cnx-class-link").first
+                            if hasattr(link_loc, "count") and await link_loc.count() > 0:
+                                link_text = str((await link_loc.inner_text()) or "").strip()
+                    row_code_attr = ""
+                    if hasattr(row, "get_attribute"):
+                        with contextlib.suppress(Exception):
+                            row_code_attr = str(
+                                (await row.get_attribute("data-class-code")) or ""
+                            ).strip()
+                    code = _extract_lms_row_class_code(
+                        (await cells[class_index].inner_text()).strip(),
+                        attr_class_code=row_code_attr,
+                        link_text=link_text,
                     )
                     if code not in targets:
                         continue

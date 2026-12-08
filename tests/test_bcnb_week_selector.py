@@ -147,6 +147,148 @@ class BcnbWeekSelectorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(await bcnb_safety.dismiss_current_week_notice(FakeWeekPage()))
 
+    async def test_reads_current_period_from_teaching_2026_12_notice_without_current_week_var(self):
+        class _Teaching202612Page(FakeWeekPage):
+            def __init__(self, payloads):
+                super().__init__()
+                self._payloads = list(payloads)
+                self.goto_urls = []
+                self.clicked_reset = False
+
+            def locator(self, selector):
+                page_self = self
+
+                class _ResetLoc:
+                    @property
+                    def first(self_inner):
+                        return self_inner
+
+                    async def count(self_inner):
+                        return 1 if "Tuần này" in selector else 0
+
+                    async def click(self_inner):
+                        page_self.clicked_reset = True
+
+                return _ResetLoc()
+
+            async def goto(self, url, **_kwargs):
+                self.goto_urls.append(url)
+
+            async def evaluate(self, script, args=None):
+                self.evaluate_calls.append(script)
+                return self._payloads.pop(0)
+
+        # Case 1: Already on current week with #currentWeekNotice matching selectedWeek/Year
+        page_ok = _Teaching202612Page(
+            [
+                {
+                    "selectedWeek": 50,
+                    "selectedYear": 2026,
+                    "serverWeek": 50,
+                    "serverYear": 2026,
+                    "currentWeek": None,
+                    "currentYear": None,
+                    "currentWeekNoticeText": "Đang xem Tuần 50 (07/12/2026 - 13/12/2026)",
+                    "hasCurrentWeekLink": False,
+                    "hasWeekQuery": False,
+                    "cleanBaseUrl": "https://teachingmindx.top/check_nhanxet.php",
+                }
+            ]
+        )
+        self.assertEqual(await bcnb_safety.read_current_week_checked(page_ok), (50, 2026))
+        self.assertFalse(page_ok.clicked_reset)
+
+        # Case 2: Persistent session left on W49 -> clicks "Tuần này" and verifies W50
+        page_reset = _Teaching202612Page(
+            [
+                {
+                    "selectedWeek": 49,
+                    "selectedYear": 2026,
+                    "serverWeek": 49,
+                    "serverYear": 2026,
+                    "currentWeek": None,
+                    "currentYear": None,
+                    "currentWeekNoticeText": "",
+                    "hasCurrentWeekLink": True,
+                    "hasWeekQuery": True,
+                    "cleanBaseUrl": "https://teachingmindx.top/check_nhanxet.php",
+                },
+                {
+                    "selectedWeek": 50,
+                    "selectedYear": 2026,
+                    "serverWeek": 50,
+                    "serverYear": 2026,
+                    "currentWeek": None,
+                    "currentYear": None,
+                    "currentWeekNoticeText": "Đang xem Tuần 50 (07/12/2026 - 13/12/2026)",
+                    "hasCurrentWeekLink": False,
+                    "hasWeekQuery": False,
+                    "cleanBaseUrl": "https://teachingmindx.top/check_nhanxet.php",
+                },
+            ]
+        )
+        self.assertEqual(
+            await bcnb_safety.read_current_week_checked(page_reset), (50, 2026)
+        )
+        self.assertTrue(page_reset.clicked_reset)
+
+        # Case 3: Missing #currentWeekNotice or mismatched week fails closed
+        for bad_payload in (
+            {
+                "selectedWeek": 50,
+                "selectedYear": 2026,
+                "serverWeek": 50,
+                "serverYear": 2026,
+                "currentWeek": None,
+                "currentYear": None,
+                "currentWeekNoticeText": "",
+                "hasCurrentWeekLink": False,
+                "hasWeekQuery": False,
+                "cleanBaseUrl": "https://teachingmindx.top/check_nhanxet.php",
+            },
+            {
+                "selectedWeek": 49,
+                "selectedYear": 2026,
+                "serverWeek": 50,
+                "serverYear": 2026,
+                "currentWeek": None,
+                "currentYear": None,
+                "currentWeekNoticeText": "Đang xem Tuần 50 (07/12/2026 - 13/12/2026)",
+                "hasCurrentWeekLink": False,
+                "hasWeekQuery": False,
+                "cleanBaseUrl": "https://teachingmindx.top/check_nhanxet.php",
+            },
+            # Impossible ISO W53/2025 must fail closed
+            {
+                "selectedWeek": 53,
+                "selectedYear": 2025,
+                "serverWeek": 53,
+                "serverYear": 2025,
+                "currentWeek": None,
+                "currentYear": None,
+                "currentWeekNoticeText": "Đang xem Tuần 53 (2025)",
+                "hasCurrentWeekLink": False,
+                "hasWeekQuery": False,
+                "cleanBaseUrl": "https://teachingmindx.top/check_nhanxet.php",
+            },
+            # Boolean selectedWeek must fail closed
+            {
+                "selectedWeek": True,
+                "selectedYear": 2026,
+                "serverWeek": 1,
+                "serverYear": 2026,
+                "currentWeek": None,
+                "currentYear": None,
+                "currentWeekNoticeText": "Đang xem Tuần 1 (2026)",
+                "hasCurrentWeekLink": False,
+                "hasWeekQuery": False,
+                "cleanBaseUrl": "https://teachingmindx.top/check_nhanxet.php",
+            },
+        ):
+            page_bad = _Teaching202612Page([bad_payload])
+            with self.assertRaisesRegex(RuntimeError, "không cung cấp"):
+                await bcnb_safety.read_current_week_checked(page_bad)
+
 
 async def _evaluate_current(page, script, args, values):
     page.evaluate_calls.append(script)

@@ -17,6 +17,7 @@ from services.bcnb_safety import (
     BCNB_LESSON_HEADER_SUBSTRINGS,
     _BCNB_NOTE_PLACEHOLDERS,
     dismiss_current_week_notice,
+    extract_bcnb_lesson_number,
     merge_checker_issue_note,
     preserve_bcnb_note_text,
     read_checker_note_by_session,
@@ -25,7 +26,7 @@ from services.bcnb_safety import (
     verify_checkbox_persisted,
     verify_checker_note_persisted,
 )
-from services.report_status import issue_text
+from services.report_status import issue_text, normalize_lesson_number
 
 
 class BcnbBeforeWriteError(RuntimeError):
@@ -146,6 +147,19 @@ async def execute_verified_checkbox_action(
         )
         return "DRY_RUN"
 
+    if lesson is not None and (
+        normalize_lesson_number(extract_bcnb_lesson_number(lesson)) is None
+    ):
+        await audit_repo.complete_action(
+            audit["id"],
+            outcome="FAILED",
+            after_state={"checked": before_checked},
+            error_message="Số buổi BCNB không hợp lệ trước khi tích checkbox.",
+        )
+        raise BcnbBeforeWriteError(
+            f"Số buổi BCNB không hợp lệ cho {class_code} trước khi tích checkbox."
+        )
+
     after_checked = None
     terminal_audit_recorded = False
     write_started = False
@@ -204,7 +218,7 @@ async def execute_verified_checkbox_action(
                         _CLICK_CHECKBOX_FALLBACK_JS,
                         {
                             "classCode": str(class_code or "").strip(),
-                            "lesson": str(lesson or "").strip() if lesson is not None else "",
+                            "lesson": str(lesson).strip() if lesson is not None else None,
                         },
                     )
                 if raw_dom_clicked is not True:
@@ -312,10 +326,81 @@ _CLICK_CHECKBOX_FALLBACK_JS = (
       .replace(/[\\u0111\\u0110]/g, 'd')
       .toLowerCase()
       .trim();
+  const extractClassCode = (trEl, cellEl) => {
+    const linkEl =
+      cellEl && typeof cellEl.querySelector === 'function'
+        ? cellEl.querySelector('a.cnx-class-link')
+        : null;
+    const linkTxt = linkEl ? normCode(linkEl.innerText || linkEl.textContent) : '';
+    const attrCode =
+      trEl && typeof trEl.getAttribute === 'function'
+        ? normCode(trEl.getAttribute('data-class-code'))
+        : '';
+    if (linkTxt && attrCode) {
+      return linkTxt === attrCode ? linkTxt : '';
+    }
+    if (linkTxt) return linkTxt;
+    if (attrCode) return attrCode;
+    const raw = String((cellEl && (cellEl.innerText || cellEl.textContent)) || '');
+    const firstLine =
+      raw
+        .split(/\\r?\\n/)
+        .map((s) => s.trim())
+        .find(Boolean) || '';
+    const cleaned = firstLine
+      .replace(/\\s+(?:robotics|coding|art)\\b.*$/i, '')
+      .replace(/\\s+\\d+\\s*hs\\b.*$/i, '')
+      .trim();
+    return normCode(cleaned);
+  };
+  const extractLessonNum = (trEl, cellEl) => {
+    const rawAttr =
+      trEl && typeof trEl.getAttribute === 'function'
+        ? String(trEl.getAttribute('data-session-num') || '').trim()
+        : '';
+    const attrNum =
+      /^\\d+$/.test(rawAttr) && Number(rawAttr) > 0 ? String(Number(rawAttr)) : '';
+    const raw = String((cellEl && (cellEl.innerText || cellEl.textContent)) || '');
+    const firstLine =
+      raw
+        .split(/\\r?\\n/)
+        .map((s) => s.trim())
+        .find(Boolean) || '';
+    let cellNum = '';
+    let cellZero = false;
+    if (firstLine) {
+      const folded = foldHeader(firstLine);
+      const bare = folded.match(/^(\\d{1,2})$/);
+      if (bare) {
+        const n = Number(bare[1]);
+        if (n > 0) cellNum = String(n);
+        else cellZero = true;
+      } else {
+        const prefixed = folded.match(/^b(?:uoi)?\\.?\\s*(\\d{1,2})(?=$|[\\s/.,:;-])/);
+        if (prefixed) {
+          const n = Number(prefixed[1]);
+          if (n > 0) cellNum = String(n);
+          else cellZero = true;
+        }
+      }
+    }
+    if (attrNum) {
+      if (cellZero || (cellNum && cellNum !== attrNum)) return '';
+      return attrNum;
+    }
+    if (cellNum) return cellNum;
+    if (cellZero) return '';
+    return firstLine;
+  };
+  const normExpectedLesson = (val) => extractLessonNum(null, { innerText: String(val || '') });
   if (!el || el.disabled) return false;
   const expectedCode = normCode(args && args.classCode);
-  const expectedLesson = String((args && args.lesson) || '').trim();
+  const hasLessonArg = Boolean(args && args.lesson !== undefined && args.lesson !== null);
+  const rawExpectedLesson = hasLessonArg ? String(args.lesson).trim() : '';
+  const expectedLesson = rawExpectedLesson ? normExpectedLesson(rawExpectedLesson) : '';
+  const expectedLessonValid = /^\\d+$/.test(expectedLesson) && Number(expectedLesson) > 0;
   if (!expectedCode) return false;
+  if (hasLessonArg && !expectedLessonValid) return false;
   const row = typeof el.closest === 'function' ? el.closest('tr') : null;
   if (!row || typeof row.querySelectorAll !== 'function') return false;
   const rowCells = Array.from(row.querySelectorAll('td'));
@@ -342,9 +427,7 @@ _CLICK_CHECKBOX_FALLBACK_JS = (
   if (classIndexes.length !== 1 || classIndexes[0] >= rowCells.length) {
     return false;
   }
-  const observedCode = normCode(
-    rowCells[classIndexes[0]].innerText || rowCells[classIndexes[0]].textContent
-  );
+  const observedCode = extractClassCode(row, rowCells[classIndexes[0]]);
   if (observedCode !== expectedCode) {
     return false;
   }
@@ -356,9 +439,7 @@ _CLICK_CHECKBOX_FALLBACK_JS = (
     if (lessonIndexes.length !== 1 || lessonIndexes[0] >= rowCells.length) {
       return false;
     }
-    const observedLesson = String(
-      rowCells[lessonIndexes[0]].innerText || rowCells[lessonIndexes[0]].textContent || ''
-    ).trim();
+    const observedLesson = extractLessonNum(row, rowCells[lessonIndexes[0]]);
     if (observedLesson !== expectedLesson) {
       return false;
     }
@@ -402,12 +483,84 @@ async (args) => {
       .replace(/[\\u0111\\u0110]/g, 'd')
       .toLowerCase()
       .trim();
+  const extractClassCode = (trEl, cellEl) => {
+    const linkEl =
+      cellEl && typeof cellEl.querySelector === 'function'
+        ? cellEl.querySelector('a.cnx-class-link')
+        : null;
+    const linkTxt = linkEl ? normCode(linkEl.innerText || linkEl.textContent) : '';
+    const attrCode =
+      trEl && typeof trEl.getAttribute === 'function'
+        ? normCode(trEl.getAttribute('data-class-code'))
+        : '';
+    if (linkTxt && attrCode) {
+      return linkTxt === attrCode ? linkTxt : '';
+    }
+    if (linkTxt) return linkTxt;
+    if (attrCode) return attrCode;
+    const raw = String((cellEl && (cellEl.innerText || cellEl.textContent)) || '');
+    const firstLine =
+      raw
+        .split(/\\r?\\n/)
+        .map((s) => s.trim())
+        .find(Boolean) || '';
+    const cleaned = firstLine
+      .replace(/\\s+(?:robotics|coding|art)\\b.*$/i, '')
+      .replace(/\\s+\\d+\\s*hs\\b.*$/i, '')
+      .trim();
+    return normCode(cleaned);
+  };
+  const extractLessonNum = (trEl, cellEl) => {
+    const rawAttr =
+      trEl && typeof trEl.getAttribute === 'function'
+        ? String(trEl.getAttribute('data-session-num') || '').trim()
+        : '';
+    const attrNum =
+      /^\\d+$/.test(rawAttr) && Number(rawAttr) > 0 ? String(Number(rawAttr)) : '';
+    const raw = String((cellEl && (cellEl.innerText || cellEl.textContent)) || '');
+    const firstLine =
+      raw
+        .split(/\\r?\\n/)
+        .map((s) => s.trim())
+        .find(Boolean) || '';
+    let cellNum = '';
+    let cellZero = false;
+    if (firstLine) {
+      const folded = foldHeader(firstLine);
+      const bare = folded.match(/^(\\d{1,2})$/);
+      if (bare) {
+        const n = Number(bare[1]);
+        if (n > 0) cellNum = String(n);
+        else cellZero = true;
+      } else {
+        const prefixed = folded.match(/^b(?:uoi)?\\.?\\s*(\\d{1,2})(?=$|[\\s/.,:;-])/);
+        if (prefixed) {
+          const n = Number(prefixed[1]);
+          if (n > 0) cellNum = String(n);
+          else cellZero = true;
+        }
+      }
+    }
+    if (attrNum) {
+      if (cellZero || (cellNum && cellNum !== attrNum)) return '';
+      return attrNum;
+    }
+    if (cellNum) return cellNum;
+    if (cellZero) return '';
+    return firstLine;
+  };
   const sessionId = String((args && args.sessionId) || '').trim();
   const targetCode = normCode(args && args.classCode);
-  const targetLesson = String((args && args.lesson) || '').trim();
+  const hasLessonArg = Boolean(args && args.lesson !== undefined && args.lesson !== null);
+  const rawTargetLesson = hasLessonArg ? String(args.lesson).trim() : '';
+  const targetLesson = rawTargetLesson ? extractLessonNum(null, { innerText: rawTargetLesson }) : '';
+  const targetLessonValid = /^\\d+$/.test(targetLesson) && Number(targetLesson) > 0;
   const noteText = String((args && args.note) ?? '');
   if (!/^\\d+$/.test(sessionId)) {
     return { ok: false, stage: 'before_write', error: 'INVALID_SESSION_ID' };
+  }
+  if (hasLessonArg && !targetLessonValid) {
+    return { ok: false, stage: 'before_write', error: 'SESSION_ROW_LESSON_MISMATCH' };
   }
   const allTrs = Array.from(document.querySelectorAll('table tr'));
   const rows = allTrs.filter(
@@ -444,18 +597,34 @@ async (args) => {
         .filter((x) => LESSON_HEADER_SUBSTRINGS.some((sub) => x.text.includes(sub)))
         .map((x) => x.idx);
       if (classIndexes.length === 1 && classIndexes[0] < rowCells.length) {
-        const observedCode = normCode(
-          rowCells[classIndexes[0]].innerText || rowCells[classIndexes[0]].textContent
-        );
+        const observedCode = extractClassCode(targetRow, rowCells[classIndexes[0]]);
         if (observedCode !== targetCode) {
           return { ok: false, stage: 'before_write', error: 'SESSION_ROW_CLASS_MISMATCH' };
         }
       } else {
-        const anyExactCell = rowCells.some(
-          (td) => normCode(td.innerText || td.textContent) === targetCode
-        );
-        if (!anyExactCell) {
-          return { ok: false, stage: 'before_write', error: 'SESSION_ROW_CLASS_MISMATCH' };
+        const rowLinkEl =
+          typeof targetRow.querySelector === 'function'
+            ? targetRow.querySelector('a.cnx-class-link')
+            : null;
+        const rowAttrCode =
+          typeof targetRow.getAttribute === 'function'
+            ? normCode(targetRow.getAttribute('data-class-code'))
+            : '';
+        if (rowLinkEl) {
+          const linkCode = normCode(rowLinkEl.innerText || rowLinkEl.textContent);
+          if (
+            linkCode !== targetCode ||
+            (rowAttrCode && rowAttrCode !== linkCode)
+          ) {
+            return { ok: false, stage: 'before_write', error: 'SESSION_ROW_CLASS_MISMATCH' };
+          }
+        } else {
+          const anyExactCell =
+            rowAttrCode === targetCode ||
+            rowCells.some((td) => extractClassCode(null, td) === targetCode);
+          if (!anyExactCell) {
+            return { ok: false, stage: 'before_write', error: 'SESSION_ROW_CLASS_MISMATCH' };
+          }
         }
       }
       if (
@@ -463,9 +632,7 @@ async (args) => {
         lessonIndexes.length === 1 &&
         lessonIndexes[0] < rowCells.length
       ) {
-        const observedLesson = String(
-          rowCells[lessonIndexes[0]].innerText || rowCells[lessonIndexes[0]].textContent || ''
-        ).trim();
+        const observedLesson = extractLessonNum(targetRow, rowCells[lessonIndexes[0]]);
         if (observedLesson !== targetLesson) {
           return { ok: false, stage: 'before_write', error: 'SESSION_ROW_LESSON_MISMATCH' };
         }
@@ -518,7 +685,9 @@ async (args) => {
   if (args && typeof args.expectedExistingNote === 'string') {
     let observedCurrentNote = null;
     if (typeof targetRow.querySelector === 'function') {
-      const noteEl = targetRow.querySelector('.note-cell[data-note-type="checker"]');
+      const noteEl = targetRow.querySelector(
+        '.note-cell[data-note-type="checker"], td[data-note-type="checker"]'
+      );
       if (noteEl && typeof noteEl.getAttribute === 'function') {
         const rawAttr = noteEl.getAttribute('data-current-note');
         if (rawAttr !== null && rawAttr !== undefined) {
@@ -541,7 +710,15 @@ async (args) => {
         .map((x) => x.idx);
       if (checkerIndexes.length === 1 && checkerIndexes[0] < rowCells.length) {
         const cell = rowCells[checkerIndexes[0]];
-        observedCurrentNote = preserveDomNote(cell.innerText || cell.textContent || '');
+        const rawCellAttr =
+          typeof cell.getAttribute === 'function'
+            ? cell.getAttribute('data-current-note')
+            : null;
+        if (rawCellAttr !== null && rawCellAttr !== undefined) {
+          observedCurrentNote = preserveDomNote(rawCellAttr);
+        } else {
+          observedCurrentNote = preserveDomNote(cell.innerText || cell.textContent || '');
+        }
       }
     }"""
     + """
@@ -614,10 +791,19 @@ async (args) => {
   try {
     data = JSON.parse(rawText);
   } catch (_e) {}
+  const hasStringSuccess = Boolean(
+    data &&
+      typeof data.success === 'string' &&
+      data.success.trim().length > 0 &&
+      !data.error
+  );
   const success = Boolean(
     resp.ok &&
       data &&
-      (data.success === true || data.status === 'success' || data.ok === true)
+      (data.success === true ||
+        hasStringSuccess ||
+        data.status === 'success' ||
+        data.ok === true)
   );
   return {
     ok: success,
@@ -811,6 +997,17 @@ async def execute_verified_checker_note_action(
         )
         raise BcnbBeforeWriteError(
             f"Thiếu session_id hợp lệ cho {class_code}/{lesson} trước khi ghi Mô tả vấn đề."
+        )
+
+    if normalize_lesson_number(extract_bcnb_lesson_number(lesson)) is None:
+        await audit_repo.complete_action(
+            audit["id"],
+            outcome="FAILED",
+            after_state=before_state,
+            error_message="Thiếu số buổi hợp lệ để cập nhật Mô tả vấn đề BCNB.",
+        )
+        raise BcnbBeforeWriteError(
+            f"Thiếu số buổi hợp lệ cho {class_code} trước khi ghi Mô tả vấn đề."
         )
 
     observed_after: str | None = None

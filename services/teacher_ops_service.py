@@ -51,7 +51,12 @@ from services.lms_quality_service import (
     evaluate_lms_lesson_14_ranking,
     evaluate_lms_slot_summary,
 )
-from services.report_status import issue_text, normalize_class_code, sanitize_teacher_display
+from services.report_status import (
+    issue_text,
+    normalize_class_code,
+    normalize_lesson_number,
+    sanitize_teacher_display,
+)
 from services.runtime import WorkerRuntime
 from services.zalo_discovery_service import _login_bcnb_if_needed
 
@@ -190,8 +195,7 @@ def parse_teaching_bcnb_rows(
         if not code:
             continue
         raw_session = _clean_text(row.get("session_number") or row.get("buoi_so"))
-        m_num = re.search(r"\d+", raw_session)
-        session_num = int(m_num.group(0)) if m_num else 0
+        session_num = normalize_lesson_number(raw_session) or 0
         main_teacher = _sanitize_bcnb_teacher(row.get("main_teacher") or row.get("giao_vien"))
         assistant_teacher = _sanitize_bcnb_teacher(row.get("assistant_teacher") or row.get("tro_giang"))
         nx_zalo_checked = row.get("nx_zalo_checked")
@@ -988,63 +992,256 @@ def build_teacher_ops_report(
 
 _EXTRACT_BCNB_TABLE_JS = """() => {
     const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-    const fold = (s) => clean(s).normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+    const fold = (s) => clean(s).normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[đĐ]/g, 'd').toLowerCase();
     const headers = Array.from(document.querySelectorAll('table thead th, table tr:first-child th')).map(th => fold(th.innerText || th.textContent));
+    const hasHeaders = headers.length > 0;
     const findIdx = (needles, fallback, excludes = []) => {
+        if (!hasHeaders) return fallback;
         for (let i = 0; i < headers.length; i++) {
             const h = headers[i];
             if (excludes.some(ex => h.includes(ex))) continue;
             if (needles.some(n => h.includes(n))) return i;
         }
-        return fallback;
+        return -1;
     };
+    const cellAt = (tds, idx) => (idx >= 0 && idx < tds.length ? tds[idx] : null);
     const iCode = findIdx(['ma lop', 'lop'], 1);
     const iSess = findIdx(['buoi'], 2);
-    const iMain = findIdx(['giang vien chinh', 'giang vien'], 4, ['ghi chu']);
-    const iTa = findIdx(['tro giang'], 5);
+    const iMain = findIdx(['giang vien chinh', 'giang vien & tro giang', 'giang vien'], 4, ['ghi chu']);
+    const iTa = findIdx(['tro giang'], 5, ['ghi chu']);
     const iBlock = findIdx(['khoi'], 6);
     const iZaloDl = findIdx(['deadline zalo'], 7);
-    const iZalo = findIdx(['nx zalo'], 8);
+    const iZalo = findIdx(['nx zalo', 'nhan xet zalo'], 8, ['deadline']);
     const iLmsDl = findIdx(['deadline lms'], 9);
-    const iLms = findIdx(['nx lms'], 10);
-    const iIssue = findIdx(['mo ta van de'], 11);
-    const iEval = findIdx(['tinh trang danh gia'], 13);
+    const iLms = findIdx(['nx lms', 'nhan xet lms'], 10, ['deadline']);
+    const iIssue = findIdx(['mo ta van de', 'te/tf/qc', 'ghi chu qc'], 11);
+    let iEval = findIdx(['tinh trang danh gia', 'tinh trang kiem tra', 'trang thai danh gia'], -1);
+    if (iEval < 0 && hasHeaders) {
+        iEval = headers.findIndex(h => h === 'tinh trang');
+    }
     const nowMs = Date.now();
+
+    const normCode = (v) => clean(v).toUpperCase().replace(/[\\u2013\\u2014]/g, '-').replace(/\\s+/g, '');
+
+    const extractClassCode = (tr, td) => {
+        let linkTxt = '';
+        if (td && typeof td.querySelector === 'function') {
+            const link = td.querySelector('a.cnx-class-link');
+            if (link) {
+                linkTxt = clean(link.innerText || link.textContent);
+            }
+        }
+        const attrCode = clean(tr.getAttribute ? tr.getAttribute('data-class-code') : '');
+        if (linkTxt && attrCode) {
+            return normCode(linkTxt) === normCode(attrCode) ? linkTxt : '';
+        }
+        if (linkTxt) return linkTxt;
+        if (attrCode) return attrCode.toUpperCase();
+        const raw = String((td && (td.innerText || td.textContent)) || '');
+        const firstLine = raw.split(/\\r?\\n/).map(s => s.trim()).find(Boolean) || '';
+        return clean(firstLine.replace(/\\s+(?:robotics|coding|art)\\b.*$/i, '').replace(/\\s+\\d+\\s*hs\\b.*$/i, ''));
+    };
+
+    const extractSessionNumber = (tr, td) => {
+        const rawAttr = clean(tr.getAttribute ? tr.getAttribute('data-session-num') : '');
+        const attrNum = /^\\d+$/.test(rawAttr) && Number(rawAttr) > 0 ? String(Number(rawAttr)) : '';
+        const raw = String((td && (td.innerText || td.textContent)) || '');
+        const firstLine = raw.split(/\\r?\\n/).map(s => s.trim()).find(Boolean) || '';
+        let cellNum = '';
+        let cellZero = false;
+        if (firstLine) {
+            const f = fold(firstLine);
+            const bare = f.match(/^(\\d{1,2})$/);
+            if (bare) {
+                const n = Number(bare[1]);
+                if (n > 0) cellNum = String(n);
+                else cellZero = true;
+            } else {
+                const prefixed = f.match(/^b(?:uoi)?\\.?\\s*(\\d{1,2})(?=$|[\\s/.,:;-])/);
+                if (prefixed) {
+                    const n = Number(prefixed[1]);
+                    if (n > 0) cellNum = String(n);
+                    else cellZero = true;
+                }
+            }
+        }
+        if (attrNum) {
+            if (cellZero || (cellNum && cellNum !== attrNum)) return '';
+            return attrNum;
+        }
+        if (cellNum) return cellNum;
+        return '';
+    };
+
+    const extractInstructors = (tr, mainTd, taTd) => {
+        const attrMain = clean(tr.getAttribute ? tr.getAttribute('data-main-instructor') : '');
+        const attrTa = clean(tr.getAttribute ? tr.getAttribute('data-ast-instructor') : '');
+        if (attrMain || attrTa) {
+            return { mainTeacher: attrMain, assistantTeacher: attrTa };
+        }
+        const hasRolePills = Boolean(
+            mainTd && typeof mainTd.querySelector === 'function' &&
+            mainTd.querySelector('.role-pill.role-lec, .role-pill.role-ta')
+        );
+        const rawMainText = String((mainTd && (mainTd.innerText || mainTd.textContent)) || '');
+        const lines = rawMainText.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+        const isLec = (s) => /^LEC(?:$|[:\\s-])/.test(s) || /^lec\\s*:/i.test(s);
+        const isTa = (s) => /^TA(?:$|[:\\s-])/.test(s) || /^ta\\s*:/i.test(s);
+        const hasMarker = lines.some(l => isLec(l) || isTa(l));
+        if (iTa >= 0 && iTa !== iMain && !hasRolePills && !hasMarker) {
+            return {
+                mainTeacher: clean(rawMainText),
+                assistantTeacher: clean(taTd ? (taTd.innerText || taTd.textContent) : ''),
+            };
+        }
+        // Merged "Giảng viên & Trợ giảng" column without data-* attributes
+        let mainTeacher = '';
+        let assistantTeacher = '';
+        const isRoleToken = (s) => /^(?:LEC|TA)$/i.test(clean(s));
+        const readAfterRolePill = (pill) => {
+            if (!pill) return '';
+            const parts = [];
+            let node = pill.nextSibling;
+            while (node) {
+                if (node.nodeType === 1) {
+                    const tag = String(node.tagName || '').toUpperCase();
+                    if (tag === 'BR') break;
+                    if (
+                        (node.classList && node.classList.contains('role-pill')) ||
+                        (typeof node.querySelector === 'function' && node.querySelector('.role-pill'))
+                    ) {
+                        break;
+                    }
+                    const t = clean(node.innerText || node.textContent);
+                    if (t && !isRoleToken(t)) parts.push(t);
+                    if (parts.length > 0 && (tag === 'DIV' || tag === 'P' || tag === 'LI')) break;
+                } else if (node.nodeType === 3) {
+                    const t = clean(node.textContent);
+                    if (t && !isRoleToken(t)) parts.push(t);
+                }
+                node = node.nextSibling;
+            }
+            return clean(parts.join(' '));
+        };
+        if (hasRolePills && mainTd && typeof mainTd.querySelector === 'function') {
+            const lecPill = mainTd.querySelector('.role-pill.role-lec');
+            if (lecPill) {
+                mainTeacher = readAfterRolePill(lecPill);
+            }
+            const taPill = mainTd.querySelector('.role-pill.role-ta');
+            if (taPill) {
+                assistantTeacher = readAfterRolePill(taPill);
+            }
+            return { mainTeacher, assistantTeacher };
+        }
+        if (!hasMarker) {
+            return {
+                mainTeacher: clean(lines.join(' ')),
+                assistantTeacher: (iTa >= 0 && iTa !== iMain)
+                    ? clean(taTd ? (taTd.innerText || taTd.textContent) : '')
+                    : '',
+            };
+        }
+        for (let idx = 0; idx < lines.length; idx++) {
+            const ln = lines[idx];
+            if (isLec(ln) && !mainTeacher) {
+                const rest = ln.replace(/^(?:LEC[:\\s-]*|lec\\s*:\\s*)/, '').replace(/\\s+(?:TA(?:\\b|:)|ta\\s*:).*$/, '').trim();
+                if (rest && !isRoleToken(rest)) mainTeacher = rest;
+                else if (idx + 1 < lines.length && !isTa(lines[idx + 1]) && !isRoleToken(lines[idx + 1])) mainTeacher = lines[idx + 1];
+            } else if (isTa(ln) && !assistantTeacher) {
+                const rest = ln.replace(/^(?:TA[:\\s-]*|ta\\s*:\\s*)/, '').trim();
+                if (rest && !isRoleToken(rest)) assistantTeacher = rest;
+                else if (idx + 1 < lines.length && !isLec(lines[idx + 1]) && !isRoleToken(lines[idx + 1])) assistantTeacher = lines[idx + 1];
+            }
+        }
+        return { mainTeacher: clean(mainTeacher), assistantTeacher: clean(assistantTeacher) };
+    };
+
+    const extractBlock = (tr, blockTd) => {
+        const attrBlock = clean(tr.getAttribute ? tr.getAttribute('data-block') : '');
+        if (iBlock === iCode) {
+            if (attrBlock) return attrBlock;
+            if (blockTd && typeof blockTd.querySelector === 'function') {
+                const badge = blockTd.querySelector('.cs-badge');
+                if (badge) return clean(badge.innerText || badge.textContent);
+            }
+            return '';
+        }
+        return clean(blockTd ? (blockTd.innerText || blockTd.textContent) : '') || attrBlock;
+    };
+
+    const extractCheckerNote = (td) => {
+        if (!td) return '';
+        let hasNoteAttr = false;
+        let raw = '';
+        if (typeof td.hasAttribute === 'function' && td.hasAttribute('data-current-note')) {
+            hasNoteAttr = true;
+            raw = String(td.getAttribute('data-current-note') || '');
+        } else if (typeof td.querySelector === 'function') {
+            const inner = td.querySelector('.note-cell[data-note-type="checker"]');
+            if (inner && typeof inner.hasAttribute === 'function' && inner.hasAttribute('data-current-note')) {
+                hasNoteAttr = true;
+                raw = String(inner.getAttribute('data-current-note') || '');
+            }
+        }
+        if (hasNoteAttr) {
+            const trimmed = raw.trim();
+            if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+                try {
+                    const parsed = JSON.parse(trimmed);
+                    if (typeof parsed === 'string') raw = parsed;
+                } catch (_e) {}
+            }
+        } else {
+            raw = String(td.innerText || td.textContent || '');
+        }
+        const cleaned = clean(raw);
+        const f = fold(cleaned);
+        if (f === '+ ghi chu qc' || f === 'ghi chu qc') return '';
+        return cleaned;
+    };
 
     const isDeadlineExpired = (td) => {
         if (!td) return false;
-        const el = td.querySelector('[data-deadline]') || td;
+        const el = (typeof td.querySelector === 'function' ? td.querySelector('[data-deadline]') : null) || td;
         const raw = el.getAttribute ? (el.getAttribute('data-deadline') || '') : '';
         if (/^\\d{9,13}$/.test(raw.trim())) {
             const num = Number(raw.trim());
             const ms = num > 1e11 ? num : num * 1000;
             if (Number.isFinite(ms)) return ms < nowMs;
         }
-        return /qua han|tre|muon/i.test(fold(td.innerText || ''));
+        return /qua han|het han|tre|muon/i.test(fold(td.innerText || ''));
     };
 
     const rows = [];
     for (const tr of document.querySelectorAll('table tbody tr')) {
         const tds = Array.from(tr.querySelectorAll('td'));
         if (tds.length < 6) continue;
-        const code = clean(tds[iCode] ? tds[iCode].innerText : '');
+        const codeTd = cellAt(tds, iCode);
+        const code = extractClassCode(tr, codeTd);
         if (!code) continue;
-        const zaloCb = tds[iZalo] ? tds[iZalo].querySelector('input[type="checkbox"]') : null;
-        const lmsCb = tds[iLms] ? tds[iLms].querySelector('input[type="checkbox"]') : null;
-        const evalText = clean(tds[iEval] ? tds[iEval].innerText : '');
+        const zaloTd = cellAt(tds, iZalo);
+        const lmsTd = cellAt(tds, iLms);
+        const zaloCb = zaloTd ? zaloTd.querySelector('input[type="checkbox"]') : null;
+        const lmsCb = lmsTd ? lmsTd.querySelector('input[type="checkbox"]') : null;
+        const evalTd = cellAt(tds, iEval);
+        const evalText = clean(evalTd ? (evalTd.innerText || evalTd.textContent) : '');
         const zaloChecked = zaloCb ? Boolean(zaloCb.checked) : null;
         const lmsChecked = lmsCb ? Boolean(lmsCb.checked) : null;
+        const { mainTeacher, assistantTeacher } = extractInstructors(tr, cellAt(tds, iMain), cellAt(tds, iTa));
+        const attrZaloLate = (tr.getAttribute ? tr.getAttribute('data-zalo-late') : '') === '1';
+        const attrLmsLate = (tr.getAttribute ? tr.getAttribute('data-lms-late') : '') === '1';
         rows.push({
             class_code: code,
-            session_number: clean(tds[iSess] ? tds[iSess].innerText : ''),
-            main_teacher: clean(tds[iMain] ? tds[iMain].innerText : ''),
-            assistant_teacher: clean(tds[iTa] ? tds[iTa].innerText : ''),
-            block: clean(tds[iBlock] ? tds[iBlock].innerText : ''),
+            session_number: extractSessionNumber(tr, cellAt(tds, iSess)),
+            main_teacher: mainTeacher,
+            assistant_teacher: assistantTeacher,
+            block: extractBlock(tr, cellAt(tds, iBlock)),
             nx_zalo_checked: zaloChecked,
             nx_lms_checked: lmsChecked,
-            zalo_overdue: zaloChecked === false && (isDeadlineExpired(tds[iZaloDl]) || /tre|qua han|chua nhan xet zalo/i.test(fold(evalText))),
-            lms_overdue: lmsChecked === false && (isDeadlineExpired(tds[iLmsDl]) || /tre|qua han|chua nhan xet lms/i.test(fold(evalText))),
-            qc_issue_note: clean(tds[iIssue] ? tds[iIssue].innerText : ''),
+            zalo_overdue: zaloChecked === false && (attrZaloLate || isDeadlineExpired(cellAt(tds, iZaloDl)) || /tre|qua han|chua nhan xet zalo/i.test(fold(evalText))),
+            lms_overdue: lmsChecked === false && (attrLmsLate || isDeadlineExpired(cellAt(tds, iLmsDl)) || /tre|qua han|chua nhan xet lms/i.test(fold(evalText))),
+            qc_issue_note: extractCheckerNote(cellAt(tds, iIssue)),
             evaluation_status: evalText,
         });
     }

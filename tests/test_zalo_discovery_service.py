@@ -1341,6 +1341,388 @@ class ZaloDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
                 "DEFERRED_FUTURE_CLASS_DATE",
             )
 
+    async def test_build_grouped_url_and_read_bcnb_week_rows_teaching_2026_12(self):
+        from urllib.parse import parse_qs, urlsplit
+        from services.zalo_discovery_collection import (
+            GROUPED_CLASS_STATUS_PER_PAGE,
+            build_grouped_class_status_url,
+            is_grouped_class_status_url,
+        )
+
+        grouped_url = build_grouped_class_status_url(
+            "https://bcnb.example.test/hocsinh.php?datatable=students",
+            page=2,
+            per_page=500,
+        )
+        self.assertTrue(is_grouped_class_status_url(grouped_url))
+        self.assertFalse(
+            is_grouped_class_status_url("https://bcnb.example.test/hocsinh.php?datatable=students")
+        )
+        q = parse_qs(urlsplit(grouped_url).query)
+        self.assertEqual(q["get_classes_grouped"], ["1"])
+        self.assertEqual(q["class_status"], ["all"])
+        self.assertEqual(q["page"], ["2"])
+        self.assertEqual(q["per_page"], [str(GROUPED_CLASS_STATUS_PER_PAGE)])
+
+        headers = [
+            "#", "Mã lớp / Khối", "Buổi", "Giảng viên & Trợ giảng",
+            "ĐD LMS", "Deadline Zalo", "NX Zalo", "Deadline LMS",
+            "NX LMS", "Mô tả vấn đề (QC)", "Ghi chú Giảng viên",
+            "Tình trạng", "Thao tác",
+        ]
+
+        class _Cell13:
+            def __init__(self, text, *, link=None, badge=None, attrs=None):
+                self._text = text
+                self._link = link
+                self._badge = badge
+                self._attrs = attrs or {}
+
+            async def inner_text(self):
+                return self._text
+
+            async def get_attribute(self, name):
+                return self._attrs.get(name)
+
+            def locator(self, selector):
+                cell = self
+
+                class _Loc:
+                    @property
+                    def first(self_inner):
+                        return self_inner
+
+                    async def count(self_inner):
+                        if "cnx-class-link" in selector and cell._link:
+                            return 1
+                        if "cs-badge" in selector and cell._badge:
+                            return 1
+                        return 0
+
+                    async def inner_text(self_inner):
+                        if "cnx-class-link" in selector and cell._link:
+                            return cell._link
+                        if "cs-badge" in selector and cell._badge:
+                            return cell._badge
+                        return ""
+
+                return _Loc()
+
+        class _Row13:
+            def __init__(self, cells, attrs=None, *, is_header=False):
+                self._cells = cells
+                self._attrs = attrs or {}
+                self._is_header = is_header
+
+            async def get_attribute(self, name):
+                return self._attrs.get(name)
+
+            def locator(self, selector):
+                cells = [] if (self._is_header and selector == "td") else self._cells
+
+                class _Cells:
+                    async def all(self_inner):
+                        return cells
+
+                return _Cells()
+
+        header_row = _Row13([_Cell13(h) for h in headers], is_header=True)
+        data_row = _Row13(
+            [
+                _Cell13("1"),
+                _Cell13("VT-ROB-ARMA15\nRobotics\n4 HS", link="VT-ROB-ARMA15", badge="Robotics"),
+                _Cell13("B14\n02/01"),
+                _Cell13("LEC\nTa Minh Hoang\nTA\nTrần Văn B"),
+                _Cell13("4/4"),
+                _Cell13("20:00 05/01/2027"),
+                _Cell13(""),
+                _Cell13("20:00 05/01/2027"),
+                _Cell13(""),
+                _Cell13("+ Ghi chú QC", attrs={"data-note-type": "checker", "data-current-note": '""'}),
+                _Cell13("+ GV giải trình", attrs={"data-note-type": "teacher", "data-current-note": '""'}),
+                _Cell13("Chưa kiểm tra"),
+                _Cell13(""),
+            ],
+            {
+                "data-session-id": "9012",
+                "data-class-code": "vt-rob-arma15",
+                "data-session-num": "14",
+                "data-block": "Robotics",
+            },
+        )
+
+        class _Page13:
+            async def wait_for_selector(self, _sel, **_kw):
+                return None
+
+            def locator(self, selector):
+                if selector == ".swal2-container:visible":
+                    class _Empty:
+                        @property
+                        def first(self_inner):
+                            return self_inner
+
+                        async def count(self_inner):
+                            return 0
+
+                    return _Empty()
+                if selector != "table tr":
+                    raise AssertionError(selector)
+
+                class _Rows:
+                    first = header_row
+
+                    async def all(self_inner):
+                        return [header_row, data_row]
+
+                return _Rows()
+
+        with patch.object(service.asyncio, "sleep", AsyncMock()):
+            rows = await service._read_bcnb_week_rows(
+                _Page13(), 77, week=53, year=2026, already_selected=True
+            )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ma_lop"], "VT-ROB-ARMA15")
+        self.assertEqual(rows[0]["buoi_so"], "14")
+        self.assertEqual(rows[0]["ngay_hoc"], "02/01/2027")
+        self.assertEqual(rows[0]["ngay_hoc_iso"], "2027-01-02")
+        self.assertEqual(rows[0]["giao_vien"], "Ta Minh Hoang")
+        self.assertEqual(rows[0]["khoi"], "Robotics")
+        self.assertEqual(rows[0]["instructor_note"], "")
+
+        # Malformed merged Buoi cells ("07/12" date-only or "B0\n07/12") must route to skipped_empty
+        bad_row_date_only = _Row13(
+            [
+                _Cell13("2"),
+                _Cell13("VT-ROB-ARMA16\nRobotics", link="VT-ROB-ARMA16", badge="Robotics"),
+                _Cell13("07/12"),
+                _Cell13("LEC\nGV B"),
+                _Cell13("4/4"),
+                _Cell13("20:00 05/01/2027"),
+                _Cell13(""),
+                _Cell13("20:00 05/01/2027"),
+                _Cell13(""),
+                _Cell13("+ Ghi chú QC"),
+                _Cell13("+ GV giải trình"),
+                _Cell13("Chưa kiểm tra"),
+                _Cell13(""),
+            ],
+            {"data-class-code": "VT-ROB-ARMA16"},
+        )
+        bad_row_zero = _Row13(
+            [
+                _Cell13("3"),
+                _Cell13("VT-ROB-ARMA17\nRobotics", link="VT-ROB-ARMA17", badge="Robotics"),
+                _Cell13("B0\n07/12"),
+                _Cell13("LEC\nGV C"),
+                _Cell13("4/4"),
+                _Cell13("20:00 05/01/2027"),
+                _Cell13(""),
+                _Cell13("20:00 05/01/2027"),
+                _Cell13(""),
+                _Cell13("+ Ghi chú QC"),
+                _Cell13("+ GV giải trình"),
+                _Cell13("Chưa kiểm tra"),
+                _Cell13(""),
+            ],
+            {"data-class-code": "VT-ROB-ARMA17"},
+        )
+
+        class _Page13Bad(_Page13):
+            def locator(self, selector):
+                if selector == "table tr":
+                    class _BadRows:
+                        first = header_row
+
+                        async def all(self_inner):
+                            return [header_row, data_row, bad_row_date_only, bad_row_zero]
+
+                    return _BadRows()
+                return super().locator(selector)
+
+        with patch.object(service.asyncio, "sleep", AsyncMock()):
+            mixed_rows = await service._read_bcnb_week_rows(
+                _Page13Bad(), 78, week=53, year=2026, already_selected=True
+            )
+        self.assertEqual(len(mixed_rows), 1)
+        self.assertEqual(len(mixed_rows.skipped_empty), 2)
+        self.assertEqual(
+            {item["ma_lop"] for item in mixed_rows.skipped_empty},
+            {"VT-ROB-ARMA16", "VT-ROB-ARMA17"},
+        )
+        self.assertTrue(all(item["buoi_so"] == "" for item in mixed_rows.skipped_empty))
+
+    async def test_collect_grouped_js_fail_closed_validation_cases(self):
+        import json as _json
+        import subprocess as _subprocess
+
+        captured = {}
+
+        class _CapturePage:
+            async def evaluate(self, script, arg):
+                captured["script"] = script
+                captured["arg"] = arg
+                return {
+                    "mode": "grouped",
+                    "body_size_bytes": 100,
+                    "received_count": 1,
+                    "valid_row_count": 1,
+                    "total_count": 1,
+                    "rows": [{"class_code": "VT-A01", "class_status": "RUNNING"}],
+                }
+
+        with patch.object(
+            service.Config,
+            "BCNB_CLASS_STATUS_URL",
+            "https://bcnb.example.test/hocsinh.php?get_classes_grouped=1",
+        ):
+            await service._collect_bcnb_class_states(_CapturePage(), 79)
+        js_fn = captured["script"]
+        base_arg = dict(captured["arg"])
+        base_arg["groupedBaseUrl"] = "/hocsinh.php?get_classes_grouped=1"
+
+        def _run_case(responses):
+            harness = f"""
+const fn = {js_fn};
+const responses = {_json.dumps(responses)};
+let idx = 0;
+global.window = {{ location: {{ href: 'https://bcnb.example.test/check_nhanxet.php' }} }};
+global.fetch = async (_url) => {{
+  const spec = responses[idx++] || responses[responses.length - 1];
+  const bytes = Buffer.from(spec.body, 'utf-8');
+  let sent = false;
+  return {{
+    ok: spec.ok !== false,
+    status: spec.status || 200,
+    headers: {{ get: (k) => k.toLowerCase() === 'content-type' ? (spec.ct || 'application/json') : null }},
+    body: {{
+      getReader: () => ({{
+        read: async () => sent ? {{ done: true, value: undefined }} : ((sent = true), {{ done: false, value: new Uint8Array(bytes) }}),
+        cancel: async () => {{}},
+      }}),
+    }},
+  }};
+}};
+fn({_json.dumps(base_arg)})
+  .then(res => console.log('OK:' + JSON.stringify(res)))
+  .catch(err => console.log('ERR:' + err.message));
+"""
+            proc = _subprocess.run(
+                ["node", "-e", harness],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            return proc.stdout.strip()
+
+        # 1) Relative URL + valid grouped payload + explicit null status -> UNKNOWN
+        ok_out = _run_case([
+            {
+                "body": _json.dumps({
+                    "success": True,
+                    "classes": [{"id": 10, "class_code": "VT-A01", "status": None}],
+                    "pagination": {"page": 1, "total_pages": 1, "total_classes": 1},
+                })
+            }
+        ])
+        self.assertTrue(ok_out.startswith("OK:"), ok_out)
+        self.assertEqual(
+            _json.loads(ok_out[3:])["rows"],
+            [{"class_code": "VT-A01", "class_status": "UNKNOWN"}],
+        )
+
+        # 2) Missing both status and class_status -> INVALID_CLASS_STATUS_ROW
+        self.assertEqual(
+            _run_case([
+                {
+                    "body": _json.dumps({
+                        "success": True,
+                        "classes": [{"id": 10, "class_code": "VT-A01"}],
+                        "pagination": {"page": 1, "total_pages": 1, "total_classes": 1},
+                    })
+                }
+            ]),
+            "ERR:INVALID_CLASS_STATUS_ROW",
+        )
+
+        # 3) Conflicting status vs class_status -> INVALID_CLASS_STATUS_ROW
+        self.assertEqual(
+            _run_case([
+                {
+                    "body": _json.dumps({
+                        "success": True,
+                        "classes": [{"id": 10, "class_code": "VT-A01", "status": "Running", "class_status": "Finished"}],
+                        "pagination": {"page": 1, "total_pages": 1, "total_classes": 1},
+                    })
+                }
+            ]),
+            "ERR:INVALID_CLASS_STATUS_ROW",
+        )
+
+        # 4) Same id across different class_codes -> INCOMPLETE_CLASS_STATUS_PAYLOAD
+        self.assertEqual(
+            _run_case([
+                {
+                    "body": _json.dumps({
+                        "success": True,
+                        "classes": [
+                            {"id": 10, "class_code": "VT-A01", "status": "Running"},
+                            {"id": 10, "class_code": "VT-B02", "status": "Running"},
+                        ],
+                        "pagination": {"page": 1, "total_pages": 1, "total_classes": 2},
+                    })
+                }
+            ]),
+            "ERR:INCOMPLETE_CLASS_STATUS_PAYLOAD",
+        )
+
+        # 5) Mixed id + null id for same class_code -> INCOMPLETE_CLASS_STATUS_PAYLOAD
+        self.assertEqual(
+            _run_case([
+                {
+                    "body": _json.dumps({
+                        "success": True,
+                        "classes": [
+                            {"id": 10, "class_code": "VT-A01", "status": "Running"},
+                            {"id": None, "class_code": "VT-A01", "status": "Finished"},
+                        ],
+                        "pagination": {"page": 1, "total_pages": 1, "total_classes": 2},
+                    })
+                }
+            ]),
+            "ERR:INCOMPLETE_CLASS_STATUS_PAYLOAD",
+        )
+
+        # 6) Non-primitive/boolean/blank id -> INVALID_CLASS_STATUS_ROW
+        for bad_id in ({}, [], True, "   "):
+            self.assertEqual(
+                _run_case([
+                    {
+                        "body": _json.dumps({
+                            "success": True,
+                            "classes": [{"id": bad_id, "class_code": "VT-A01", "status": "Running"}],
+                            "pagination": {"page": 1, "total_pages": 1, "total_classes": 1},
+                        })
+                    }
+                ]),
+                "ERR:INVALID_CLASS_STATUS_ROW",
+            )
+
+        # 7) Boolean pagination values must be rejected
+        self.assertEqual(
+            _run_case([
+                {
+                    "body": _json.dumps({
+                        "success": True,
+                        "classes": [{"id": 10, "class_code": "VT-A01", "status": "Running"}],
+                        "pagination": {"page": True, "total_pages": True, "total_classes": True},
+                    })
+                }
+            ]),
+            "ERR:INCOMPLETE_CLASS_STATUS_PAYLOAD",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
