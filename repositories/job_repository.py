@@ -665,6 +665,36 @@ class JobRepository:
                 row = await cursor.fetchone()
         return self._row_to_job(row, include_payload=False) if row else None
 
+    async def get_previous_completed_job_by_type(
+        self,
+        job_type: str,
+        *,
+        before_job_id: int,
+    ) -> dict | None:
+        clean_type = str(job_type or "").strip().upper()
+        if (
+            not clean_type
+            or not isinstance(before_job_id, int)
+            or isinstance(before_job_id, bool)
+            or before_job_id <= 0
+        ):
+            return None
+        async with get_db_connection() as db:
+            async with db.execute(
+                f"""
+                SELECT {self._columns}
+                FROM scan_jobs
+                WHERE job_type = ?
+                  AND status IN ('SUCCESS', 'PARTIAL_SUCCESS')
+                  AND id < ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (clean_type, before_job_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return self._row_to_job(row, include_payload=False) if row else None
+
     async def get_active_job_by_type(self, job_type: str) -> dict | None:
         clean_type = str(job_type or "").strip().upper()
         if not clean_type:

@@ -246,3 +246,12 @@ class Config:
     )
     SMTP_PORT = max(1, min(65535, int(os.getenv("SMTP_PORT", 587))))
     SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "true").strip().lower() != "false"
+    TEACHER_OPS_AUTO_SYNC_ENABLED = (
+        os.getenv("TEACHER_OPS_AUTO_SYNC_ENABLED", "false").strip().lower() == "true"
+    )
+    TEACHER_OPS_AUTO_SYNC_TIMES = _csv_env(
+        "TEACHER_OPS_AUTO_SYNC_TIMES", "08:00,20:30"
+    )
+    TEACHER_OPS_SCORE_SYNC_MIN_SESSION = max(
+        1, min(14, int(os.getenv("TEACHER_OPS_SCORE_SYNC_MIN_SESSION", 7)))
+    )

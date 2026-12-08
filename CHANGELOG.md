@@ -4,6 +4,27 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-08] — Nâng cấp toàn diện trang `Báo cáo GV` (10 hạng mục: Chi tiết SPCK/Teaching, Chống nhiễu điểm `<B7`, Delta, UX bảng, Zalo nhóm, Mail hàng loạt SMTP & Lịch tự động chỉ-đọc) (`DEC-064`)
+
+- **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only **`Neon XHigh`** (`gemini-4-neon-xhigh`, `@verifier-teachers`, `#18`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`). Loại trừ rõ ràng nút/endpoint xuất CSV theo yêu cầu Owner (giữ nguyên tệp CSV đính kèm trong `Gửi Mail Quản lý` `DEC-062`).
+- **Làm rõ số liệu, chống nhiễu điểm Teaching & biến động Delta (`services/teacher_ops_service.py`, `repositories/job_repository.py`, `googleform_autosubmit/config.py`, `core/settings.py`, `.env.example`)**:
+  - Phân rã SPCK theo từng buổi (`spck_missing_upload_by_session`, `spck_missing_comment_by_session` → `Thiếu N nộp SPCK (B12: x, B13: y)` cho Coding và `(B13–14)` cho LEGO Robotics); hiển thị tỷ lệ chi tiết cho Dự án SPCK Teaching (`(x/5 · y%)`, `(a/b HV)`) và Điểm tổng kết Teaching (`(a/b ô LMS)`).
+  - Chống nhiễu mục `Điểm tổng kết Teaching` qua ngưỡng `TEACHER_OPS_SCORE_SYNC_MIN_SESSION` (mặc định `7`): lớp Coding `< B7` chuyển sang trạng thái mềm `EARLY_DRIFT` (gắn vào `info_tags`, không đánh dấu `has_issues=True` và không đội số lỗi cột `TEACHING`); từ `>= B7` phân biệt `0/N` (`Chưa đồng bộ`) với `k/N` (`Lệch Điểm Teaching`).
+  - Bổ sung `JobRepository.get_previous_completed_job_by_type` và `compute_teacher_ops_delta` tính biến động `▼/▲` so với lần quét hoàn tất trước đó (không đổi DB schema `migrations=[1, 2, 3, 4]`); bổ sung `build_group_zalo_reminder_text` (0 PII học viên) cho nút `Copy Zalo nhóm`.
+- **Gửi Email nhắc giáo viên hàng loạt có kiểm toán SMTP (`services/teacher_reminder_email_service.py`, `api/teacher_report_routes.py`)**:
+  - Thêm `build_teacher_batch_reminder_preview` & `send_teacher_batch_reminder_emails` (`MAX_BATCH_TEACHER_REMINDERS=30`, `TEACHER_BATCH_RECENT_WINDOW_SECONDS=86400`), khóa chặt chỉ dùng email xác minh từ LMS trong snapshot, bắt buộc 2 bước `batch-preview` → `batch-send` với `batch_preview_digest` SHA-256 (`409` khi lệch), `confirm_send=True` (`400`), kiểm toán tuần tự từng GV (`SKIPPED_DUPLICATE` / lỗi từng người không làm gián đoạn đợt), trả `DRY_RUN_PREVIEW` khi `ZALO_QUALITY_ISOLATED=1`, `0` email thô trong log; 2 route mới đều yêu cầu `require_operator`.
+- **Lịch tự động quét chỉ-đọc phía server (`services/teacher_ops_scheduler.py`, `core/container.py`, `api/teacher_report_routes.py`)**:
+  - Thêm `TeacherOpsScheduler` (tắt mặc định `TEACHER_OPS_AUTO_SYNC_ENABLED=false`, khung giờ VN `08:00, 20:30`), lưu cấu hình nguyên tử JSON trong `runtime_root` (`0` DB migration, `0` sửa `.env`), fail-closed khi `ZALO_QUALITY_ISOLATED=1`, tự nhường khi `workflow_coordinator` hoặc job khác đang hoạt động, chống bắn lặp cùng mốc `YYYY-MM-DD HH:MM` kể cả khi khởi động lại, và hủy task sạch khi `AppContainer.stop()`; thêm `POST /api/teachers/schedule` (`require_operator`, `422` khi sai định dạng `HH:MM`).
+- **Nâng cấp UX trang `Báo cáo GV` (`templates/partials/teachers.html`, `templates/partials/teacher_email_modal.html`, `static/js/teachers.js`, `static/css/app.css`)**:
+  - Thẻ KPI bấm lọc nhanh (`.is-active-filter`) kèm badge biến động `▼/▲`; tiêu đề cột có chú thích đơn vị & bấm sắp xếp (`↕/↓/↑`); nút `Mở tất cả / Thu gọn tất cả`, bảng `? Chú thích`, banner cảnh báo `warnings` thu gọn được, panel `⏰ Tự động`, nút `Copy Zalo nhóm`, và hộp thoại `#teacherBatchEmailModal` (`safe-area-modal`, tự bỏ chọn GV đã nhắc trong 24h, bảo vệ race-condition `teachersBatchEmailSeq`).
+  - Phân màu thẻ lỗi theo mức (`Đỏ` Gấp/CP · `Vàng` BTVN · `Tím` SPCK/Teaching · `Xám` Theo dõi `<B7`), hiện thẻ `TA: ...` & `⚠ Lỗi đọc Teaching`, lưu dấu mốc `📋 Zalo HH:mm` bằng `localStorage` an toàn (fallback bộ nhớ), giữ nguyên `0 setInterval` và `0 innerHTML`.
+- **Bằng chứng kiểm chứng (`[FULL GATE]`)**:
+  - Bộ test mở rộng: `tests/test_teacher_ops_scheduler.py` (mới), `tests/test_teacher_ops_service.py`, `tests/test_teacher_reminder_email.py`, `tests/test_teacher_report_routes.py`, `tests/check_template_js.js`.
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`859/859`** regression tests `OK` trong `308.026s`, branch coverage **`80.7%`**, Ruff `0`, Mypy `0` trên `86` source files, `PHASE 9A QUALITY PASS` `lock_entries=73` `secrets=0` `critical_modules=12`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=9 handlers=72 behavior=16`, `compileall` `exit 0`).
+  - Offline Graphify AST sync (`GRAPHIFY_BACKEND=none`): `5056 nodes, 15429 edges, 179 communities` (`exit 0`). Nghiệm thu gửi Mail hàng loạt SMTP live và kích hoạt lịch tự động live vẫn là human gate riêng.
+
+---
+
 ## [2026-12-08] — Nâng cấp tương thích hoàn toàn giao diện Teaching 2026-12 (`check_nhanxet.php` 13 cột & `hocsinh.php?get_classes_grouped=1`) (`DEC-063`)
 
 - **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`) · Kiểm định độc lập Read-Only **`Gemini 4 Carbon (High)`** (`gemini-4-carbon-high`, theo chỉ định `"Carbon High xuyên suốt"` của Owner) đủ 4 chặng không chia sẻ ngữ cảnh: `@verifier-s1` (`#4`: **`VERDICT: PASS`**), `@verifier-s2` (`#8`: **`VERDICT: PASS`**), `@verifier-s3` (`#12`: **`VERDICT: PASS`**), `@verifier-s4` (`#16`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]` trên toàn bộ diff thống nhất 18 file và đối chiếu cross-module).

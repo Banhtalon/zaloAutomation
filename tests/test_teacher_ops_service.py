@@ -11,8 +11,10 @@ from services.external_gateways import QualityIsolationViolation
 from services.teacher_ops_service import (
     TEACHER_OPS_RESULT_KIND,
     _build_lms_teacher_index,
+    build_group_zalo_reminder_text,
     build_teacher_ops_report,
     build_teacher_zalo_reminder_text,
+    compute_teacher_ops_delta,
     evaluate_teaching_score_sync,
     evaluate_teaching_spck_project,
     is_lego_robotics_class,
@@ -820,6 +822,177 @@ console.log(JSON.stringify(extractFn()));
         self.assertEqual(rows[1]["qc_issue_note"], "")
         # Row 2 had data-session-num="13" conflicting with cell "B9\n07/12" -> fail closed ""
         self.assertEqual(rows[1]["session_number"], "")
+
+    def test_detailed_spck_breakdown_early_score_drift_delta_and_group_zalo(self) -> None:
+        # Early Coding class B4 with 0 Teaching scores -> EARLY_DRIFT (info_tags only, has_issues=False)
+        early_eval = evaluate_teaching_score_sync(
+            is_coding=True,
+            lms_graded_btvn_cells=14,
+            teaching_scores=[],
+            teaching_exercises=[],
+            current_session=4,
+            min_session=7,
+        )
+        self.assertEqual(early_eval["status"], "EARLY_DRIFT")
+        self.assertEqual(early_eval["sync_severity"], "EARLY")
+
+        # Session 7 partial Teaching scores -> OUT_OF_SYNC (PARTIAL)
+        partial_eval = evaluate_teaching_score_sync(
+            is_coding=True,
+            lms_graded_btvn_cells=20,
+            teaching_scores=[{"raw_score": 8}, {"raw_score": 9}],
+            teaching_exercises=[{"id": 1}],
+            current_session=7,
+            min_session=7,
+        )
+        self.assertEqual(partial_eval["status"], "OUT_OF_SYNC")
+        self.assertEqual(partial_eval["sync_severity"], "PARTIAL")
+
+        classes_raw = [
+            {
+                "class_code": "VT-C4K-GB43",
+                "lms_class_id": "cls-gb43",
+                "course_name": "Game Basic",
+                "current_session": 13,
+                "active_student_count": 6,
+                "attended_count": 6,
+                "attendance_status": "OK",
+                "summary_ok": True,
+                "btvn_ungraded_count": 3,
+                "lms_graded_btvn_cells": 20,
+                "spck_missing_upload_count": 12,
+                "spck_missing_upload_by_session": {"12": 6, "13": 6},
+                "spck_missing_comment_count": 2,
+                "spck_missing_comment_by_session": {"12": 2},
+                "is_lego_robotics": False,
+            },
+            {
+                "class_code": "VT-C4K-GI36",
+                "lms_class_id": "cls-gi36",
+                "course_name": "Game Intro",
+                "current_session": 4,
+                "active_student_count": 5,
+                "attended_count": 5,
+                "attendance_status": "OK",
+                "summary_ok": True,
+                "btvn_ungraded_count": 0,
+                "lms_graded_btvn_cells": 10,
+            },
+            {
+                "class_code": "VT-ROB-PREA16",
+                "lms_class_id": "cls-prea16",
+                "course_name": "Robotics PreA",
+                "current_session": 14,
+                "active_student_count": 6,
+                "attended_count": 6,
+                "attendance_status": "OK",
+                "lesson14_ranking": {
+                    "presentRanks": [1, 2, 3],
+                    "fullNameRanks": [1, 2, 3],
+                    "incompleteNameRanks": [],
+                    "hasExplicitRanking": True,
+                    "rosterNameCount": 6,
+                },
+                "spck_missing_upload_count": 6,
+                "is_lego_robotics": True,
+            },
+        ]
+        teaching_index = {
+            "VT-C4K-GB43": {"block": "CODING", "instructor_username": "alpha.gv"},
+            "VT-C4K-GI36": {"block": "CODING", "instructor_username": "alpha.gv"},
+            "VT-ROB-PREA16": {"block": "ROBOTICS", "instructor_username": "beta.gv"},
+        }
+        teaching_details = {
+            "VT-C4K-GB43": {
+                "active_teaching_students_count": 6,
+                "project": {"id": 11},
+                "tasks": [{"id": i, "weight_percent": 20, "assigned_students": ["1", "2"]} for i in range(1, 6)],
+                "task_progress": {},
+                "exercises": [{"id": 1}],
+                "scores": [{"raw_score": 9}, {"raw_score": 8}],
+                "fetch_error": False,
+            },
+            "VT-C4K-GI36": {
+                "active_teaching_students_count": 5,
+                "project": None,
+                "tasks": [],
+                "task_progress": {},
+                "exercises": [],
+                "scores": [],
+                "fetch_error": False,
+            },
+            "VT-ROB-PREA16": {
+                "active_teaching_students_count": 6,
+                "project": None,
+                "tasks": [],
+                "task_progress": {},
+                "exercises": [],
+                "scores": [],
+                "fetch_error": False,
+            },
+        }
+
+        curr_report = build_teacher_ops_report(
+            classes_raw=classes_raw,
+            lms_teachers=_sample_lms_teachers(),
+            teaching_index_by_class=teaching_index,
+            teaching_bcnb_by_class={},
+            teaching_details_by_class=teaching_details,
+            generated_at="2026-12-08T15:00:00Z",
+            score_sync_min_session=7,
+        )
+        by_code = {c["class_code"]: c for c in curr_report["classes"]}
+        gb43 = by_code["VT-C4K-GB43"]
+        gi36 = by_code["VT-C4K-GI36"]
+        prea16 = by_code["VT-ROB-PREA16"]
+
+        self.assertIn("Thiếu 12 nộp SPCK (B12: 6, B13: 6)", gb43["issue_tags"])
+        self.assertIn("Thiếu 2 NX SPCK (B12: 2)", gb43["issue_tags"])
+        self.assertIn("Chưa gán đủ HV Dự án SPCK (2/6 HV)", gb43["issue_tags"])
+        self.assertIn("Lệch Điểm Teaching (2/20 ô LMS)", gb43["issue_tags"])
+
+        # Early Coding B4 must NOT be flagged as blocking issue
+        self.assertEqual(gi36["teaching_scores_status"], "EARLY_DRIFT")
+        self.assertFalse(gi36["has_issues"])
+        self.assertEqual(gi36["issue_tags"], [])
+        self.assertEqual(gi36["info_tags"], ["Theo dõi Điểm Teaching (0/10 ô LMS · <B7)"])
+
+        # LEGO Robotics shows (B13–14)
+        self.assertIn("Thiếu 6 nộp SPCK (B13–14)", prea16["issue_tags"])
+
+        # Group Zalo summary text includes both teachers with @username and zero student PII
+        group_text = curr_report["group_zalo_reminder_text"]
+        self.assertIn("@alpha.gv", group_text)
+        self.assertIn("VT-C4K-GB43 (B13)", group_text)
+        self.assertIn("@beta.gv", group_text)
+        self.assertIn("VT-ROB-PREA16 (B14)", group_text)
+        all_clear_text = build_group_zalo_reminder_text([], [], generated_at="2026-12-08T15:00:00Z")
+        self.assertIn("đã hoàn thành đủ", all_clear_text)
+
+        # Delta calculation comparing previous snapshot with higher BTVN count
+        prev_report = {
+            "generated_at": "2026-12-08T01:00:00Z",
+            "kpis": {
+                **curr_report["kpis"],
+                "btvn_ungraded_total": 10,
+                "teachers_with_issues": 2,
+            },
+            "teachers": [
+                {
+                    **t,
+                    "btvn_ungraded_total": 10 if t["username"] == "alpha.gv" else 0,
+                }
+                for t in curr_report["teachers"]
+            ],
+        }
+        delta = compute_teacher_ops_delta(curr_report, prev_report, previous_job_id=500)
+        self.assertIsNotNone(delta)
+        assert delta is not None
+        self.assertEqual(delta["previous_job_id"], 500)
+        self.assertEqual(delta["kpis"]["btvn_ungraded_total"], -7)
+        alpha_key = next(t["teacher_key"] for t in curr_report["teachers"] if t["username"] == "alpha.gv")
+        self.assertEqual(delta["by_teacher"][alpha_key]["btvn_ungraded_total"], -7)
+        self.assertIsNone(compute_teacher_ops_delta(curr_report, None))
 
 
 if __name__ == "__main__":

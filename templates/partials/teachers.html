@@ -1,22 +1,25 @@
 <!-- TAB: BÁO CÁO CÔNG VIỆC GIÁO VIÊN (LMS & TEACHING) -->
 <div id="tab-teachers" class="tab-content hidden shrink-0 flex-col space-y-3" role="tabpanel" aria-labelledby="btn-teachers">
-    <!-- 5 COMPACT KPI CARDS -->
+    <!-- 5 COMPACT INTERACTIVE KPI CARDS (CLICK TO FILTER) -->
     <div class="metrics-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 shrink-0">
-        <div class="metric-card glass-panel glow-card-blue flex items-center justify-between">
+        <div id="teachers-kpi-card-gv" class="metric-card metric-card--interactive glass-panel glow-card-blue flex items-center justify-between cursor-pointer" role="button" tabindex="0" onclick="applyTeachersKpiFilter('GV')" title="Bấm để bật/tắt lọc Chỉ có tồn">
             <div class="flex items-center min-w-0">
                 <div class="metric-card__icon rounded-xl bg-blue-600 text-white border-2 border-blue-800 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
                     <i class="fa-solid fa-chalkboard-user" aria-hidden="true"></i>
                 </div>
                 <div class="min-w-0">
                     <p class="metric-card__label uppercase">Giáo viên</p>
-                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-gv">0</h3>
+                    <div class="flex items-baseline gap-1.5 mt-0.5">
+                        <h3 class="metric-card__value font-extrabold font-mono tabular-nums" id="teachers-kpi-gv">0</h3>
+                        <span id="teachers-kpi-gv-delta" class="hidden teacher-delta"></span>
+                    </div>
                     <p id="teachers-kpi-gv-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">0 GV có tồn</p>
                 </div>
             </div>
             <span class="text-[10px] font-extrabold text-blue-700 bg-blue-50 px-2 py-1 rounded-md border border-blue-300 uppercase shrink-0">GV</span>
         </div>
 
-        <div class="metric-card glass-panel glow-card-green flex items-center justify-between">
+        <div id="teachers-kpi-card-classes" class="metric-card metric-card--interactive glass-panel glow-card-green flex items-center justify-between cursor-pointer" role="button" tabindex="0" onclick="applyTeachersKpiFilter('CLASSES')" title="Bấm để xem chi tiết Theo Lớp (hoặc quay lại Theo GV)">
             <div class="flex items-center min-w-0">
                 <div class="metric-card__icon rounded-xl bg-emerald-600 text-white border-2 border-emerald-800 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
                     <i class="fa-solid fa-layer-group" aria-hidden="true"></i>
@@ -30,42 +33,51 @@
             <span class="text-[10px] font-extrabold text-emerald-800 bg-emerald-50 px-2 py-1 rounded-md border border-emerald-300 uppercase shrink-0">Lớp</span>
         </div>
 
-        <div class="metric-card glass-panel glow-card-rose flex items-center justify-between">
+        <div id="teachers-kpi-card-ops" class="metric-card metric-card--interactive glass-panel glow-card-rose flex items-center justify-between cursor-pointer" role="button" tabindex="0" onclick="applyTeachersKpiFilter('OPS')" title="Bấm để lọc nhanh nhóm gấp ĐD / TK / NX LMS / Zalo">
             <div class="flex items-center min-w-0">
                 <div class="metric-card__icon rounded-xl bg-rose-600 text-white border-2 border-rose-800 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
                     <i class="fa-solid fa-clipboard-check" aria-hidden="true"></i>
                 </div>
                 <div class="min-w-0">
                     <p class="metric-card__label uppercase">ĐD / TK / NX</p>
-                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-ops">0</h3>
+                    <div class="flex items-baseline gap-1.5 mt-0.5">
+                        <h3 class="metric-card__value font-extrabold font-mono tabular-nums" id="teachers-kpi-ops">0</h3>
+                        <span id="teachers-kpi-ops-delta" class="hidden teacher-delta"></span>
+                    </div>
                     <p id="teachers-kpi-ops-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">LMS 0 · Zalo 0</p>
                 </div>
             </div>
             <span class="text-[10px] font-extrabold text-rose-700 bg-rose-50 px-2 py-1 rounded-md border border-rose-300 uppercase shrink-0">Tuần</span>
         </div>
 
-        <div class="metric-card glass-panel glow-card-amber flex items-center justify-between">
+        <div id="teachers-kpi-card-btvn" class="metric-card metric-card--interactive glass-panel glow-card-amber flex items-center justify-between cursor-pointer" role="button" tabindex="0" onclick="applyTeachersKpiFilter('GRADING')" title="Bấm để lọc nhanh nhóm BTVN &amp; Checkpoint chờ chấm">
             <div class="flex items-center min-w-0">
                 <div class="metric-card__icon rounded-xl bg-amber-500 text-white border-2 border-amber-700 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
                     <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>
                 </div>
                 <div class="min-w-0">
                     <p class="metric-card__label uppercase">BTVN &amp; CP</p>
-                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-btvn">0</h3>
+                    <div class="flex items-baseline gap-1.5 mt-0.5">
+                        <h3 class="metric-card__value font-extrabold font-mono tabular-nums" id="teachers-kpi-btvn">0</h3>
+                        <span id="teachers-kpi-btvn-delta" class="hidden teacher-delta"></span>
+                    </div>
                     <p id="teachers-kpi-btvn-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">BTVN 0 · CP 0</p>
                 </div>
             </div>
             <span class="text-[10px] font-extrabold text-amber-800 bg-amber-50 px-2 py-1 rounded-md border border-amber-300 uppercase shrink-0">Chấm</span>
         </div>
 
-        <div class="metric-card glass-panel glow-card-blue flex items-center justify-between">
+        <div id="teachers-kpi-card-spck" class="metric-card metric-card--interactive glass-panel glow-card-blue flex items-center justify-between cursor-pointer" role="button" tabindex="0" onclick="applyTeachersKpiFilter('SPCK_TEACHING')" title="Bấm để lọc nhanh nhóm SPCK &amp; Teaching">
             <div class="flex items-center min-w-0">
                 <div class="metric-card__icon rounded-xl bg-indigo-600 text-white border-2 border-indigo-800 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
                     <i class="fa-solid fa-trophy" aria-hidden="true"></i>
                 </div>
                 <div class="min-w-0">
                     <p class="metric-card__label uppercase">SPCK &amp; Teaching</p>
-                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-spck">0</h3>
+                    <div class="flex items-baseline gap-1.5 mt-0.5">
+                        <h3 class="metric-card__value font-extrabold font-mono tabular-nums" id="teachers-kpi-spck">0</h3>
+                        <span id="teachers-kpi-spck-delta" class="hidden teacher-delta"></span>
+                    </div>
                     <p id="teachers-kpi-spck-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">SPCK 0 · &gt;B9 0 · Điểm 0</p>
                 </div>
             </div>
@@ -73,7 +85,7 @@
         </div>
     </div>
 
-    <!-- COMPACT FILTER & MANUAL REFRESH BAR -->
+    <!-- COMPACT FILTER & ACTION BAR -->
     <div class="glass-panel p-3 space-y-2 shrink-0">
         <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">
@@ -94,11 +106,14 @@
 
                 <select id="teachers-filter-issue" onchange="onTeachersFilterChange()" aria-label="Lọc theo hạng mục tồn" class="input-3d rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 cursor-pointer">
                     <option value="ALL">Mọi hạng mục</option>
+                    <option value="OPS">ĐD / TK / NX (Gấp)</option>
                     <option value="ATT_SUM">ĐD / Nội dung</option>
                     <option value="NX_LMS">NX LMS</option>
                     <option value="ZALO">NX Zalo</option>
+                    <option value="GRADING">BTVN &amp; Checkpoint</option>
                     <option value="BTVN">BTVN chờ chấm</option>
                     <option value="CP">Checkpoint</option>
+                    <option value="SPCK_TEACHING">SPCK &amp; Teaching</option>
                     <option value="SPCK">SPCK / B14</option>
                     <option value="TEACHING">Teaching (&gt;B9 / Điểm)</option>
                 </select>
@@ -115,8 +130,19 @@
                 </label>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button type="button" id="teachers-toggle-expand-all-btn" onclick="toggleExpandAllTeachers()" class="preflight-refresh px-2.5 py-1 text-[11px] font-extrabold" title="Mở rộng hoặc thu gọn chi tiết tất cả giáo viên đang hiển thị">Mở tất cả</button>
+                <button type="button" id="teachers-legend-btn" onclick="toggleTeachersLegend()" class="preflight-refresh px-2.5 py-1 text-[11px] font-extrabold" title="Xem chú thích đơn vị đếm, mốc kiểm tra và màu sắc thẻ lỗi">? Chú thích</button>
+                <button type="button" id="teachers-schedule-btn" onclick="toggleTeachersSchedulePanel()" class="preflight-refresh px-2.5 py-1 text-[11px] font-extrabold" title="Cấu hình lịch tự động quét chỉ-đọc theo khung giờ (giờ VN)">⏰ Tự động: Tắt</button>
                 <span id="teachers-updated-at" class="rounded-lg bg-slate-100 text-slate-700 border border-slate-300 px-2.5 py-1 text-[11px] font-bold">Chưa cập nhật</span>
+                <button type="button" id="teachers-copy-group-zalo-btn" onclick="copyAllTeachersZaloSummary()" class="preflight-refresh px-2.5 py-1 text-xs font-extrabold text-blue-700" title="Copy 1 bản tổng hợp công việc toàn bộ GV đang lọc để dán vào nhóm Zalo (0 PII học viên)" disabled>
+                    <i class="fa-solid fa-copy" aria-hidden="true"></i>
+                    <span>Copy Zalo nhóm</span>
+                </button>
+                <button type="button" id="teachers-batch-email-btn" onclick="openTeacherBatchEmailModal()" class="preflight-refresh px-2.5 py-1 text-xs font-extrabold text-indigo-700" title="Chọn nhiều giáo viên để xem trước và gửi Mail nhắc việc hàng loạt qua SMTP" disabled>
+                    <i class="fa-solid fa-envelopes-bulk" aria-hidden="true"></i>
+                    <span>Gửi Mail hàng loạt</span>
+                </button>
                 <button type="button" id="teachers-manager-email-btn" onclick="openTeacherManagerEmailModal()" class="action-button action-button--lms" title="Xem trước và gửi Mail báo cáo tổng hợp công việc GV về Quản lý" disabled>
                     <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
                     <span>Gửi Mail Quản lý</span>
@@ -126,6 +152,49 @@
                     <span id="teachers-sync-btn-label">Cập nhật</span>
                 </button>
             </div>
+        </div>
+
+        <!-- COLLAPSIBLE COLUMN & COLOR LEGEND -->
+        <div id="teachers-legend-panel" class="hidden rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-[11px] text-slate-700 space-y-1">
+            <div class="font-extrabold text-slate-900">Chú thích đơn vị đếm &amp; ngưỡng kiểm tra (bấm tiêu đề cột để sắp xếp · bấm thẻ KPI để lọc nhanh):</div>
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1">
+                <div><strong>ĐD / TK</strong> (số lớp): thiếu điểm danh hoặc nội dung bài B1–13 / xếp hạng Top 1–3 B14.</div>
+                <div><strong>NX LMS</strong> (số lớp): còn HV thiếu nhận xét LMS (hoặc trống ô Đánh giá chung).</div>
+                <div><strong>Zalo</strong> (số lớp): trễ hạn / chưa tích NX Zalo trên Teaching 2 tuần gần nhất.</div>
+                <div><strong>BTVN</strong> (số bài nộp): bài tập Coding HV đã nộp nhưng GV chưa chấm trên LMS.</div>
+                <div><strong>CP</strong> (số bài nộp): bài Checkpoint chờ chấm trên LMS.</div>
+                <div><strong>SPCK</strong> (số lượt): thiếu nộp/NX SPCK (&ge;B12, miễn PTB/CSB; LEGO gộp B13–14) + thiếu thư B14.</div>
+                <div><strong>Teaching</strong> (số lớp): thiếu Dự án SPCK (&ge;B10) hoặc lệch Điểm tổng kết Coding (&ge;B7; lớp &lt;B7 chỉ hiện theo dõi xám).</div>
+                <div><strong>Biến động ▼ / ▲</strong>: so với lần quét gần nhất (<span class="text-emerald-700 font-bold">▼ xanh = giảm tồn</span>, <span class="text-rose-700 font-bold">▲ đỏ = tăng tồn</span>).</div>
+                <div><strong>Màu thẻ chi tiết</strong>: <span class="teacher-tag--rose px-1 rounded font-bold">Đỏ</span> Gấp/CP · <span class="teacher-tag--amber px-1 rounded font-bold">Vàng</span> BTVN · <span class="teacher-tag--indigo px-1 rounded font-bold">Tím</span> SPCK/Teaching · <span class="teacher-tag--slate px-1 rounded font-bold">Xám</span> Theo dõi.</div>
+            </div>
+        </div>
+
+        <!-- COLLAPSIBLE AUTO-SYNC SCHEDULE PANEL -->
+        <div id="teachers-schedule-panel" class="hidden rounded-xl border border-blue-300 bg-blue-50/70 px-3 py-2 text-xs text-slate-800 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2.5">
+                    <label for="teachers-schedule-enabled" class="inline-flex items-center gap-1.5 font-extrabold text-slate-900 cursor-pointer select-none">
+                        <input type="checkbox" id="teachers-schedule-enabled" class="w-4 h-4 rounded border-blue-500 cursor-pointer">
+                        <span>Bật tự động quét chỉ-đọc Báo cáo GV (giờ VN)</span>
+                    </label>
+                    <label for="teachers-schedule-times-input" class="inline-flex items-center gap-1.5 font-bold text-slate-700">
+                        <span>Khung giờ (HH:MM):</span>
+                        <input type="text" id="teachers-schedule-times-input" class="input-3d rounded-lg px-2 py-1 text-xs font-mono font-bold text-slate-900 w-44" placeholder="08:00, 20:30">
+                    </label>
+                    <button type="button" id="teachers-schedule-save-btn" onclick="saveTeachersSchedule()" class="action-button action-button--scan text-xs px-3 py-1">Lưu lịch</button>
+                </div>
+                <span id="teachers-schedule-status" class="text-[11px] font-bold text-slate-600">Đang tắt · Tự nhường khi có tác vụ khác chạy.</span>
+            </div>
+        </div>
+
+        <!-- COLLAPSIBLE SYNC WARNINGS BANNER -->
+        <div id="teachers-warnings-banner" class="hidden rounded-xl border border-amber-300 bg-amber-50/90 px-3 py-2 text-xs text-amber-950 space-y-1.5" role="status" aria-live="polite">
+            <div class="flex items-center justify-between gap-2">
+                <span id="teachers-warnings-summary" class="font-extrabold">⚠ Có cảnh báo khi quét dữ liệu.</span>
+                <button type="button" id="teachers-warnings-toggle-btn" onclick="toggleTeachersWarnings()" class="preflight-refresh px-2 py-0.5 text-[11px] font-extrabold">Xem chi tiết</button>
+            </div>
+            <ul id="teachers-warnings-list" class="hidden list-disc pl-5 space-y-0.5 text-[11px] font-semibold text-amber-900"></ul>
         </div>
 
         <div id="teachers-sync-banner" class="hidden rounded-xl border-2 border-indigo-300 bg-indigo-50/90 px-3 py-2 text-xs font-bold text-indigo-950 flex items-center justify-between gap-2" role="status" aria-live="polite">

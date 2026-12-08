@@ -77,10 +77,17 @@ const requiredIds = [
   'today-table-title', 'today-results-table', 'today-results-tbody', 'today-select-all',
   'btn-teachers', 'tab-teachers',
   'teachers-kpi-gv', 'teachers-kpi-classes', 'teachers-kpi-ops', 'teachers-kpi-btvn', 'teachers-kpi-spck',
+  'teachers-kpi-card-gv', 'teachers-kpi-card-classes', 'teachers-kpi-card-ops', 'teachers-kpi-card-btvn', 'teachers-kpi-card-spck',
+  'teachers-kpi-gv-delta', 'teachers-kpi-ops-delta', 'teachers-kpi-btvn-delta', 'teachers-kpi-spck-delta',
   'teachers-view-gv-btn', 'teachers-view-class-btn',
   'teachers-filter-teacher', 'teachers-filter-block', 'teachers-filter-issue',
   'teachers-only-issues-checkbox', 'teachers-search-input',
-  'teachers-updated-at', 'teachers-manager-email-btn', 'teachers-sync-btn', 'teachers-sync-banner',
+  'teachers-toggle-expand-all-btn', 'teachers-legend-btn', 'teachers-legend-panel',
+  'teachers-schedule-btn', 'teachers-schedule-panel', 'teachers-schedule-enabled',
+  'teachers-schedule-times-input', 'teachers-schedule-save-btn', 'teachers-schedule-status',
+  'teachers-warnings-banner', 'teachers-warnings-summary', 'teachers-warnings-toggle-btn', 'teachers-warnings-list',
+  'teachers-updated-at', 'teachers-copy-group-zalo-btn', 'teachers-batch-email-btn',
+  'teachers-manager-email-btn', 'teachers-sync-btn', 'teachers-sync-banner',
   'teachers-table', 'teachers-thead', 'teachers-tbody',
   'teacherEmailModal', 'teacher-email-recipient', 'teacher-email-subject',
   'teacher-email-preview-body', 'teacher-email-duplicate-wrap',
@@ -90,6 +97,9 @@ const requiredIds = [
   'teacher-mgr-email-summary', 'teacher-mgr-email-preview-body',
   'teacher-mgr-email-duplicate-wrap', 'teacher-mgr-email-confirm-duplicate',
   'teacher-mgr-email-status-note', 'teacher-mgr-email-send-btn',
+  'teacherBatchEmailModal', 'teacher-batch-email-summary', 'teacher-batch-select-all-btn',
+  'teacher-batch-email-list', 'teacher-batch-email-duplicate-wrap', 'teacher-batch-email-confirm-duplicate',
+  'teacher-batch-email-status-note', 'teacher-batch-email-results', 'teacher-batch-email-send-btn',
 ];
 for (const id of requiredIds) {
   if (!new RegExp(`id=["']${id}["']`).test(templates)) {
@@ -4500,6 +4510,7 @@ async function checkTeachersReportPageWorkflow() {
         main_teacher_key: 'alpha_gv',
         main_teacher_name: 'Nguyen Van Alpha',
         main_teacher_username: 'alpha.gv',
+        assistant_teacher: 'Le Tro Giang',
         att_or_summary_issue: true,
         missing_lms_comments_count: 2,
         outer_only_comments_count: 0,
@@ -4510,8 +4521,9 @@ async function checkTeachersReportPageWorkflow() {
         spck_missing_comment_count: 0,
         s14_missing_letter_count: 0,
         teaching_spck_status: 'NOT_ELIGIBLE',
-        teaching_scores_status: 'SYNCED',
+        teaching_scores_status: 'EARLY_DRIFT',
         issue_tags: ['Thiếu nội dung bài', '3 BTVN chờ chấm'],
+        info_tags: ['Theo dõi Điểm Teaching (0/10 ô LMS · <B7)'],
         has_issues: true,
         lms_url: 'https://lms.mindx.edu.vn/admin/classes/c1/comments',
         teaching_url: 'https://teachingmindx.top/diem-tong-ket.php?class_code=VT-C-JSA01',
@@ -4535,12 +4547,35 @@ async function checkTeachersReportPageWorkflow() {
         teaching_spck_status: 'NOT_ELIGIBLE',
         teaching_scores_status: 'NOT_APPLICABLE',
         issue_tags: [],
+        info_tags: [],
         has_issues: false,
         lms_url: 'https://lms.mindx.edu.vn/admin/classes/c2/comments',
         teaching_url: 'https://teachingmindx.top/diem-tong-ket.php?class_code=VT-ROB-ARMB02',
       },
     ],
-    warnings: [],
+    delta: {
+      previous_job_id: 299,
+      previous_generated_at: '2026-11-27T10:00:00+07:00',
+      kpis: {
+        teachers_with_issues: 0,
+        ops_total: 1,
+        btvn_cp_total: -2,
+        spck_teaching_total: 0,
+      },
+      by_teacher: {
+        alpha_gv: { btvn_ungraded_total: -2, checkpoint_ungraded_total: 0, spck_total: 0, teaching_issues_classes: 0 },
+      },
+    },
+    schedule: {
+      enabled: false,
+      times: ['08:00', '20:30'],
+      next_run_at: null,
+      last_triggered_at: null,
+      last_skip_reason: '',
+      isolated_blocked: false,
+    },
+    group_zalo_reminder_text: '📢 TỔNG HỢP CÔNG VIỆC LMS / TEACHING — 1/2 GV:\n👤 Nguyen Van Alpha (@alpha.gv)',
+    warnings: ['Không đọc đủ dữ liệu Teaching cho lớp VT-TEST-01.'],
   };
 
   const harness = createFrontendHarness(async (url, opts = {}) => {
@@ -4635,6 +4670,68 @@ async function checkTeachersReportPageWorkflow() {
         };
       }
       return { ok: true, status: 200, json: async () => ({ ok: true, delivery_status: 'SENT_SMTP', message: 'Đã gửi Quản lý.' }) };
+    }
+    if (url === '/api/teachers/remind-email/batch-preview' && method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          smtp_ready: true,
+          snapshot_job_id: 301,
+          eligible_count: 1,
+          skipped_count: 0,
+          any_duplicate_recent: false,
+          eligible_items: [
+            {
+              teacher_key: 'alpha_gv',
+              teacher_name: 'Nguyen Van Alpha',
+              recipient_email: 'alpha.gv@mindx.net.vn',
+              issue_class_count: 1,
+              reminded_within_24h: false,
+              duplicate_recent: false,
+              last_sent_at: null,
+            },
+          ],
+          skipped_items: [],
+          batch_preview_digest: 'batch_digest_123',
+        }),
+      };
+    }
+    if (url === '/api/teachers/remind-email/batch-send' && method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          delivery_status: 'SENT_SMTP',
+          total: 1,
+          sent_count: 1,
+          dry_run_count: 0,
+          skipped_count: 0,
+          failed_count: 0,
+          results: [{ teacher_key: 'alpha_gv', teacher_name: 'Nguyen Van Alpha', status: 'SENT_SMTP', message: 'Đã gửi.' }],
+          message: 'Đã xử lý 1 GV: gửi 1.',
+        }),
+      };
+    }
+    if (url === '/api/teachers/schedule' && method === 'POST') {
+      const parsed = JSON.parse(opts.body || '{}');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          schedule: {
+            enabled: Boolean(parsed.enabled),
+            times: ['08:00', '20:30'],
+            next_run_at: '2026-12-09T08:00:00+07:00',
+            last_triggered_at: null,
+            last_skip_reason: '',
+            isolated_blocked: false,
+          },
+        }),
+      };
     }
     if (url.startsWith('/api/jobs/')) {
       return { ok: true, status: 200, json: async () => ({ id: 801, job_type: 'TEACHER_OPS_SYNC', status: 'RUNNING', progress: 40 }) };
@@ -4743,6 +4840,80 @@ async function checkTeachersReportPageWorkflow() {
   assertFrontend(
     harness.elements.get('teachers-sync-banner').classList.contains('hidden'),
     'handleTeacherOpsJobTerminal must hide sync banner',
+  );
+
+  // 9. Delta badge, warnings banner toggle, legend toggle, KPI click filter, expand all, sort, group Zalo copy
+  assertFrontend(
+    harness.elements.get('teachers-kpi-btvn-delta').textContent === '▼2',
+    'KPI BTVN delta badge must show ▼2',
+  );
+  assertFrontend(
+    !harness.elements.get('teachers-warnings-banner').classList.contains('hidden'),
+    'warnings banner must unhide when warnings exist',
+  );
+  vm.runInContext('toggleTeachersWarnings()', harness.context);
+  assertFrontend(
+    !harness.elements.get('teachers-warnings-list').classList.contains('hidden'),
+    'toggleTeachersWarnings must expand warnings list',
+  );
+  harness.context.document.getElementById('teachers-legend-panel').classList.add('hidden');
+  vm.runInContext('toggleTeachersLegend()', harness.context);
+  assertFrontend(
+    !harness.elements.get('teachers-legend-panel').classList.contains('hidden'),
+    'toggleTeachersLegend must toggle legend panel',
+  );
+  vm.runInContext("setTeachersViewMode('teacher')", harness.context);
+  harness.context.document.getElementById('teachers-only-issues-checkbox').checked = false;
+  vm.runInContext("applyTeachersKpiFilter('GRADING')", harness.context);
+  assertFrontend(
+    harness.context.document.getElementById('teachers-filter-issue').value === 'GRADING',
+    'applyTeachersKpiFilter(GRADING) must set issue filter to GRADING',
+  );
+  vm.runInContext("applyTeachersKpiFilter('GRADING')", harness.context);
+  assertFrontend(
+    harness.context.document.getElementById('teachers-filter-issue').value === 'ALL',
+    'clicking active KPI filter again must reset to ALL',
+  );
+  vm.runInContext("sortTeachersBy('name')", harness.context);
+  vm.runInContext('toggleExpandAllTeachers()', harness.context);
+  assertFrontend(
+    harness.elements.get('teachers-toggle-expand-all-btn').textContent === 'Thu gọn tất cả',
+    'toggleExpandAllTeachers must expand all and flip label',
+  );
+  await vm.runInContext('copyAllTeachersZaloSummary()', harness.context);
+  assertFrontend(
+    harness.clipboardWrites.some(txt => txt.includes('TỔNG HỢP CÔNG VIỆC')),
+    'copyAllTeachersZaloSummary must copy group Zalo summary text',
+  );
+
+  // 10. Batch email modal: open -> send -> close
+  await vm.runInContext('openTeacherBatchEmailModal()', harness.context);
+  assertFrontend(
+    !harness.elements.get('teacherBatchEmailModal').classList.contains('hidden'),
+    'openTeacherBatchEmailModal must show batch modal',
+  );
+  await vm.runInContext('confirmSendTeacherBatchEmail()', harness.context);
+  assertFrontend(
+    requests.some(r => r.url === '/api/teachers/remind-email/batch-send' && r.method === 'POST'),
+    'confirmSendTeacherBatchEmail must POST /api/teachers/remind-email/batch-send',
+  );
+  vm.runInContext('closeTeacherBatchEmailModal()', harness.context);
+  assertFrontend(
+    harness.elements.get('teacherBatchEmailModal').classList.contains('hidden'),
+    'closeTeacherBatchEmailModal must hide batch modal',
+  );
+
+  // 11. Schedule panel save posts /api/teachers/schedule
+  harness.context.document.getElementById('teachers-schedule-enabled').checked = true;
+  harness.context.document.getElementById('teachers-schedule-times-input').value = '08:00, 20:30';
+  await vm.runInContext('saveTeachersSchedule()', harness.context);
+  assertFrontend(
+    requests.some(r => r.url === '/api/teachers/schedule' && r.method === 'POST'),
+    'saveTeachersSchedule must POST /api/teachers/schedule',
+  );
+  assertFrontend(
+    harness.elements.get('teachers-schedule-btn').textContent.includes('08:00, 20:30'),
+    'saveTeachersSchedule must update schedule button label',
   );
 }
 

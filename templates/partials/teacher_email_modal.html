@@ -110,3 +110,45 @@
             </div>
         </div>
     </div>
+
+    <!-- BATCH TEACHER REMINDER EMAIL MODAL -->
+    <div id="teacherBatchEmailModal" class="safe-area-modal fixed inset-0 z-50 hidden flex items-center justify-center bg-slate-950/60 backdrop-blur-sm transition-opacity duration-150" role="dialog" aria-modal="true" aria-labelledby="teacherBatchEmailModalTitle">
+        <div class="modal-card glass-panel w-full max-w-3xl mx-4 relative overflow-hidden">
+            <div class="bg-slate-900 text-white px-5 py-3.5 border-b-2 border-slate-950 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                    <span class="w-8 h-8 rounded-lg bg-indigo-600 text-white border border-indigo-400 flex items-center justify-center text-sm shrink-0">
+                        <i class="fa-solid fa-envelopes-bulk" aria-hidden="true"></i>
+                    </span>
+                    <h3 id="teacherBatchEmailModalTitle" class="text-sm font-extrabold text-white">Gửi Mail nhắc việc Giáo viên hàng loạt</h3>
+                </div>
+                <button type="button" aria-label="Đóng hộp thoại gửi mail nhắc hàng loạt" onclick="closeTeacherBatchEmailModal()" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 flex items-center justify-center transition-colors duration-150">
+                    <i class="fa-solid fa-xmark text-base" aria-hidden="true"></i>
+                </button>
+            </div>
+
+            <div class="p-5 space-y-3 text-xs text-slate-800 max-h-[78dvh] overflow-y-auto">
+                <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-100 border border-slate-300 rounded-xl p-2.5">
+                    <div id="teacher-batch-email-summary" class="font-bold text-slate-800">Đang tải danh sách giáo viên...</div>
+                    <button type="button" id="teacher-batch-select-all-btn" onclick="toggleBatchTeacherSelectAll()" class="preflight-refresh px-2.5 py-1 text-[11px] font-extrabold">Chọn tất cả hợp lệ</button>
+                </div>
+
+                <div id="teacher-batch-email-list" class="rounded-xl border border-slate-300 bg-white divide-y divide-slate-200 max-h-64 overflow-y-auto"></div>
+
+                <label id="teacher-batch-email-duplicate-wrap" for="teacher-batch-email-confirm-duplicate" class="hidden flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-amber-950 font-bold cursor-pointer">
+                    <input type="checkbox" id="teacher-batch-email-confirm-duplicate" class="w-4 h-4 rounded border-amber-500">
+                    <span>Có giáo viên vừa được gửi nhắc gần đây — tích để cho phép gửi lại (nếu không tích sẽ tự bỏ qua người trùng)</span>
+                </label>
+
+                <div id="teacher-batch-email-status-note" class="hidden rounded-lg border px-3 py-2 font-bold"></div>
+                <div id="teacher-batch-email-results" class="hidden rounded-xl border border-slate-300 bg-slate-50 p-2.5 space-y-1"></div>
+
+                <div class="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
+                    <button type="button" onclick="closeTeacherBatchEmailModal()" class="preflight-refresh px-3.5 py-1.5 text-xs font-extrabold">Đóng</button>
+                    <button type="button" id="teacher-batch-email-send-btn" onclick="confirmSendTeacherBatchEmail()" class="action-button action-button--discover text-xs px-4 py-1.5" disabled>
+                        <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
+                        <span>Gửi Mail hàng loạt</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>

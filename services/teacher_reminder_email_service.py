@@ -14,7 +14,7 @@ Strictly isolated from `report_email_service.MANAGER_EMAIL_ALLOWLIST`:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import csv
 from email.message import EmailMessage
 import hashlib
@@ -53,6 +53,8 @@ TEACHER_EMAIL_ACTION_TYPE = "TEACHER_REMINDER_EMAIL_SMTP_SEND"
 TEACHER_EMAIL_TARGET_TYPE = "teacher_reminder_email"
 TEACHER_EMAIL_ANCHOR_JOB_TYPE = "TEACHER_REMINDER_EMAIL"
 TEACHER_EMAIL_DUPLICATE_WINDOW_SECONDS = 300
+MAX_BATCH_TEACHER_REMINDERS = 30
+TEACHER_BATCH_RECENT_WINDOW_SECONDS = 24 * 60 * 60
 
 TEACHER_MANAGER_EMAIL_ACTION_TYPE = "TEACHER_MANAGER_REPORT_EMAIL_SMTP_SEND"
 TEACHER_MANAGER_EMAIL_TARGET_TYPE = "teacher_manager_report_email"
@@ -1558,5 +1560,271 @@ async def send_teacher_manager_report_email(
         "message": (
             f"Đã gửi Báo cáo tổng hợp GV ({mode_label}) tới {', '.join(package['recipients'])} "
             f"(đính kèm {package['filename']})."
+        ),
+    }
+
+
+def _normalize_batch_teacher_keys(
+    report_payload: Mapping[str, Any],
+    teacher_keys: Sequence[str] | None,
+) -> list[str]:
+    if teacher_keys is None:
+        keys: list[str] = []
+        seen: set[str] = set()
+        for row in report_payload.get("teachers") or ():
+            if not isinstance(row, Mapping) or not row.get("has_issues"):
+                continue
+            tkey = str(row.get("teacher_key") or "").strip().lower()
+            if tkey and tkey not in seen:
+                seen.add(tkey)
+                keys.append(tkey)
+        return keys
+
+    if isinstance(teacher_keys, (str, bytes)):
+        raise TeacherReminderEmailError(
+            "Danh sách teacher_keys phải là mảng chuỗi hợp lệ.",
+            code="INVALID_TEACHER_SELECTION",
+            status_code=422,
+        )
+    deduped: list[str] = []
+    seen = set()
+    for raw in teacher_keys:
+        clean = str(raw or "").strip().lower()
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        deduped.append(clean)
+    if not deduped:
+        raise TeacherReminderEmailError(
+            "Vui lòng chọn ít nhất 1 giáo viên để xem trước/gửi nhắc việc hàng loạt.",
+            code="EMPTY_TEACHER_SELECTION",
+            status_code=422,
+        )
+    if len(deduped) > MAX_BATCH_TEACHER_REMINDERS:
+        raise TeacherReminderEmailError(
+            f"Mỗi đợt chỉ hỗ trợ gửi tối đa {MAX_BATCH_TEACHER_REMINDERS} giáo viên.",
+            code="BATCH_LIMIT_EXCEEDED",
+            status_code=422,
+        )
+    return deduped
+
+
+def build_teacher_batch_reminder_preview(
+    report_payload: Mapping[str, Any],
+    *,
+    teacher_keys: Sequence[str] | None = None,
+    snapshot_job_id: int | None = None,
+) -> dict[str, Any]:
+    """Build deterministic batch preview & combined SHA-256 digest using verified LMS emails only."""
+    candidate_keys = _normalize_batch_teacher_keys(report_payload, teacher_keys)
+    teacher_name_by_key: dict[str, str] = {}
+    for row in report_payload.get("teachers") or ():
+        if isinstance(row, Mapping):
+            tk = str(row.get("teacher_key") or "").strip().lower()
+            if tk:
+                teacher_name_by_key[tk] = _clean_single_line(row.get("teacher_name"), tk)
+
+    eligible_packages: list[dict[str, Any]] = []
+    skipped_items: list[dict[str, Any]] = []
+    for tkey in candidate_keys:
+        try:
+            pkg = build_teacher_reminder_email_package(
+                report_payload,
+                teacher_key=tkey,
+                snapshot_job_id=snapshot_job_id,
+            )
+            eligible_packages.append(pkg)
+        except TeacherReminderEmailError as exc:
+            skipped_items.append(
+                {
+                    "teacher_key": tkey,
+                    "teacher_name": teacher_name_by_key.get(tkey, tkey),
+                    "code": exc.code,
+                    "reason": exc.args[0],
+                }
+            )
+
+    sorted_for_digest = sorted(eligible_packages, key=lambda item: str(item["teacher_key"]).lower())
+    snap_num = int(snapshot_job_id) if isinstance(snapshot_job_id, int) else 0
+    digest_input = (
+        f"{snap_num}|"
+        + "|".join(f"{p['teacher_key']}:{p['preview_digest']}" for p in sorted_for_digest)
+    )
+    batch_preview_digest = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()
+
+    eligible_items = [
+        {
+            "teacher_key": p["teacher_key"],
+            "teacher_name": p["teacher_name"],
+            "recipient_email": p["recipient_email"],
+            "issue_class_count": p["issue_class_count"],
+            "subject": p["subject"],
+            "preview_digest": p["preview_digest"],
+            "recipients_sha256": p["recipients_sha256"],
+            "preview_items": p["preview_items"],
+        }
+        for p in eligible_packages
+    ]
+    return {
+        "snapshot_job_id": int(snapshot_job_id) if isinstance(snapshot_job_id, int) else None,
+        "eligible_count": len(eligible_items),
+        "skipped_count": len(skipped_items),
+        "eligible_items": eligible_items,
+        "skipped_items": skipped_items,
+        "batch_preview_digest": batch_preview_digest,
+        "generated_at": str(report_payload.get("generated_at") or "").strip(),
+    }
+
+
+async def send_teacher_batch_reminder_emails(
+    report_payload: Mapping[str, Any],
+    *,
+    teacher_keys: Sequence[str],
+    snapshot_job_id: int | None = None,
+    expected_batch_preview_digest: str = "",
+    confirm_send: bool = False,
+    confirm_duplicate: bool = False,
+    smtp_host: str = "",
+    smtp_port: int = 587,
+    smtp_username: str = "",
+    smtp_password: str = "",
+    smtp_from: str = "",
+    smtp_use_tls: bool = True,
+    audit_repo: AuditRepository | None = None,
+) -> dict[str, Any]:
+    """Validate batch digest + confirmation and sequentially send audited SMTP reminders."""
+    if not confirm_send:
+        raise TeacherReminderEmailError(
+            "Cần xác nhận xem trước (confirm_send=true) trước khi gửi email nhắc hàng loạt.",
+            code="EMAIL_CONFIRMATION_REQUIRED",
+            status_code=400,
+        )
+
+    preview = build_teacher_batch_reminder_preview(
+        report_payload,
+        teacher_keys=teacher_keys,
+        snapshot_job_id=snapshot_job_id,
+    )
+    if preview["eligible_count"] <= 0:
+        raise TeacherReminderEmailError(
+            "Không có giáo viên hợp lệ nào (có tồn đọng và email LMS xác minh) trong danh sách đã chọn.",
+            code="NO_ELIGIBLE_TEACHERS",
+            status_code=422,
+        )
+
+    clean_expected = str(expected_batch_preview_digest or "").strip().lower()
+    if not clean_expected or clean_expected != str(preview["batch_preview_digest"]).lower():
+        raise TeacherReminderEmailError(
+            "Danh sách xem trước gửi hàng loạt đã thay đổi; vui lòng tải lại xem trước trước khi gửi.",
+            code="PREVIEW_DIGEST_MISMATCH",
+            status_code=409,
+            extra={"current_preview_digest": preview["batch_preview_digest"]},
+        )
+
+    results: list[dict[str, Any]] = []
+    sent_count = 0
+    dry_run_count = 0
+    skipped_count = 0
+    failed_count = 0
+
+    for item in preview["eligible_items"]:
+        tkey = str(item["teacher_key"])
+        tname = str(item["teacher_name"])
+        try:
+            res = await send_teacher_reminder_email(
+                report_payload,
+                teacher_key=tkey,
+                snapshot_job_id=snapshot_job_id,
+                expected_preview_digest=str(item["preview_digest"]),
+                confirm_send=True,
+                confirm_duplicate=bool(confirm_duplicate),
+                smtp_host=smtp_host,
+                smtp_port=smtp_port,
+                smtp_username=smtp_username,
+                smtp_password=smtp_password,
+                smtp_from=smtp_from,
+                smtp_use_tls=smtp_use_tls,
+                audit_repo=audit_repo,
+            )
+            status = str(res.get("delivery_status") or "SENT_SMTP")
+            if status == "SENT_SMTP":
+                sent_count += 1
+            else:
+                dry_run_count += 1
+            results.append(
+                {
+                    "teacher_key": tkey,
+                    "teacher_name": tname,
+                    "status": status,
+                    "audit_id": res.get("audit_id"),
+                    "message": str(res.get("message") or ""),
+                }
+            )
+        except TeacherReminderEmailError as exc:
+            if exc.code == "DUPLICATE_EMAIL_SEND":
+                skipped_count += 1
+                results.append(
+                    {
+                        "teacher_key": tkey,
+                        "teacher_name": tname,
+                        "status": "SKIPPED_DUPLICATE",
+                        "code": exc.code,
+                        "message": exc.args[0],
+                    }
+                )
+            else:
+                failed_count += 1
+                results.append(
+                    {
+                        "teacher_key": tkey,
+                        "teacher_name": tname,
+                        "status": "FAILED",
+                        "code": exc.code,
+                        "message": exc.args[0],
+                    }
+                )
+
+    total = len(preview["eligible_items"])
+    if dry_run_count == total and sent_count == 0 and failed_count == 0 and skipped_count == 0:
+        first_status = results[0]["status"] if results else "DRY_RUN_PREVIEW"
+        delivery_status = first_status
+    elif failed_count == 0 and skipped_count == 0:
+        delivery_status = "SENT_SMTP"
+    elif sent_count > 0 or dry_run_count > 0:
+        delivery_status = "PARTIAL"
+    elif skipped_count == total:
+        delivery_status = "ALL_SKIPPED_DUPLICATE"
+    else:
+        delivery_status = "FAILED"
+
+    log_message(
+        "Hoàn tất đợt gửi email nhắc việc giáo viên hàng loạt.",
+        event="teacher_reminder_email.batch_completed",
+        snapshot_job_id=preview["snapshot_job_id"],
+        batch_preview_digest=preview["batch_preview_digest"],
+        total=total,
+        sent_count=sent_count,
+        dry_run_count=dry_run_count,
+        skipped_count=skipped_count,
+        failed_count=failed_count,
+        delivery_status=delivery_status,
+    )
+
+    return {
+        "ok": failed_count == 0,
+        "delivery_status": delivery_status,
+        "total": total,
+        "sent_count": sent_count,
+        "dry_run_count": dry_run_count,
+        "skipped_count": skipped_count,
+        "failed_count": failed_count,
+        "batch_preview_digest": preview["batch_preview_digest"],
+        "results": results,
+        "message": (
+            f"Đã xử lý {total} GV: gửi {sent_count}"
+            + (f", mô phỏng/chưa SMTP {dry_run_count}" if dry_run_count else "")
+            + (f", bỏ qua trùng {skipped_count}" if skipped_count else "")
+            + (f", lỗi {failed_count}" if failed_count else "")
+            + "."
         ),
     }

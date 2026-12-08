@@ -69,6 +69,9 @@ class AppSettings:
     smtp_password: str = ""
     smtp_from: str = ""
     smtp_use_tls: bool = True
+    teacher_ops_auto_sync_enabled: bool = False
+    teacher_ops_auto_sync_times: tuple[str, ...] = ("08:00", "20:30")
+    teacher_ops_score_sync_min_session: int = 7
 
     def __post_init__(self):
         if not self.database_path or not self.upload_root or not self.log_dir:
@@ -146,6 +149,8 @@ class AppSettings:
             raise ValueError("BCNB_WRITE_CONCURRENCY chỉ được 2 hoặc fallback 1.")
         if not 1 <= self.batch_abnormal_percent_limit <= 100:
             raise ValueError("BATCH_ABNORMAL_PERCENT_LIMIT phải nằm trong 1..100.")
+        if not 1 <= self.teacher_ops_score_sync_min_session <= 14:
+            raise ValueError("TEACHER_OPS_SCORE_SYNC_MIN_SESSION phải nằm trong 1..14.")
 
     @property
     def profile_lock_path(self) -> str:
@@ -211,6 +216,9 @@ class AppSettings:
             smtp_password=Config.SMTP_PASSWORD,
             smtp_from=Config.SMTP_FROM,
             smtp_use_tls=Config.SMTP_USE_TLS,
+            teacher_ops_auto_sync_enabled=Config.TEACHER_OPS_AUTO_SYNC_ENABLED,
+            teacher_ops_auto_sync_times=Config.TEACHER_OPS_AUTO_SYNC_TIMES,
+            teacher_ops_score_sync_min_session=Config.TEACHER_OPS_SCORE_SYNC_MIN_SESSION,
         )
 
     def with_overrides(self, **values) -> "AppSettings":

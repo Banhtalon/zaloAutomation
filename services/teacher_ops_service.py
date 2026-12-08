@@ -237,6 +237,23 @@ def parse_teaching_bcnb_rows(
     return by_class
 
 
+def _sanitize_session_count_map(raw_map: Any) -> dict[str, int]:
+    """Sanitize a session_number -> missing_count mapping (strictly positive ints, 0 PII)."""
+    if not isinstance(raw_map, Mapping):
+        return {}
+    cleaned: list[tuple[int, int]] = []
+    for raw_k, raw_v in raw_map.items():
+        try:
+            sess = int(str(raw_k).strip())
+            cnt = int(raw_v)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= sess <= 20 and cnt > 0:
+            cleaned.append((sess, cnt))
+    cleaned.sort(key=lambda item: item[0])
+    return {str(sess): cnt for sess, cnt in cleaned}
+
+
 def evaluate_teaching_spck_project(
     session_number: int,
     *,
@@ -247,6 +264,7 @@ def evaluate_teaching_spck_project(
     progress_map: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate Teaching SPCK project readiness for classes past session 9 (> B9)."""
+    clean_student_count = max(0, int(active_student_count or 0))
     if spck_exempt or session_number < 10:
         return {
             "eligible": False,
@@ -255,6 +273,7 @@ def evaluate_teaching_spck_project(
             "task_count": 0,
             "total_weight_percent": 0,
             "assigned_student_count": 0,
+            "active_student_count": clean_student_count,
         }
     has_project = bool(project and isinstance(project, Mapping) and int(project.get("id") or 0) > 0)
     if not has_project:
@@ -265,6 +284,7 @@ def evaluate_teaching_spck_project(
             "task_count": 0,
             "total_weight_percent": 0,
             "assigned_student_count": 0,
+            "active_student_count": clean_student_count,
         }
     valid_tasks = [t for t in tasks if isinstance(t, Mapping) and int(t.get("id") or 0) > 0]
     total_weight = 0
@@ -302,7 +322,7 @@ def evaluate_teaching_spck_project(
 
     if len(valid_tasks) < 5 or total_weight < 100:
         status = "INCOMPLETE_TASKS"
-    elif active_student_count > 0 and len(assigned_ids) < active_student_count:
+    elif clean_student_count > 0 and len(assigned_ids) < clean_student_count:
         status = "NEEDS_STUDENT_ASSIGN"
     else:
         status = "READY"
@@ -314,6 +334,7 @@ def evaluate_teaching_spck_project(
         "task_count": len(valid_tasks),
         "total_weight_percent": total_weight,
         "assigned_student_count": len(assigned_ids),
+        "active_student_count": clean_student_count,
     }
 
 
@@ -323,13 +344,18 @@ def evaluate_teaching_score_sync(
     lms_graded_btvn_cells: int,
     teaching_scores: Sequence[Mapping[str, Any]],
     teaching_exercises: Sequence[Mapping[str, Any]],
+    current_session: int | None = None,
+    min_session: int = 7,
 ) -> dict[str, Any]:
     """Compare graded Coding LMS BTVN/CP cell counts against Teaching report-card scores."""
+    clean_lms_cells = max(0, int(lms_graded_btvn_cells or 0))
     if not is_coding:
         return {
             "applicable": False,
             "status": "NOT_APPLICABLE",
+            "sync_severity": "NONE",
             "teaching_scored_cells": 0,
+            "lms_graded_btvn_cells": 0,
             "teaching_exercise_count": 0,
         }
     scored_cells = 0
@@ -341,16 +367,28 @@ def evaluate_teaching_score_sync(
         if raw_score not in (None, "", "null") or norm_score not in (None, "", "null"):
             scored_cells += 1
     ex_count = len([e for e in teaching_exercises if isinstance(e, Mapping)])
-    if lms_graded_btvn_cells <= 0:
+    resolved_min_session = max(1, min(14, int(min_session or 7)))
+    if clean_lms_cells <= 0:
         status = "SYNCED"
-    elif scored_cells == 0 or scored_cells < max(1, int(lms_graded_btvn_cells * 0.7)):
-        status = "OUT_OF_SYNC"
+        sync_severity = "NONE"
+    elif scored_cells >= max(1, int(clean_lms_cells * 0.7)):
+        status = "SYNCED"
+        sync_severity = "NONE"
+    elif (
+        current_session is not None
+        and 0 < int(current_session) < resolved_min_session
+    ):
+        status = "EARLY_DRIFT"
+        sync_severity = "EARLY"
     else:
-        status = "SYNCED"
+        status = "OUT_OF_SYNC"
+        sync_severity = "ZERO" if scored_cells == 0 else "PARTIAL"
     return {
         "applicable": True,
         "status": status,
+        "sync_severity": sync_severity,
         "teaching_scored_cells": scored_cells,
+        "lms_graded_btvn_cells": clean_lms_cells,
         "teaching_exercise_count": ex_count,
     }
 
@@ -590,6 +628,188 @@ def build_teacher_zalo_reminder_text(
     )
 
 
+def build_group_zalo_reminder_text(
+    teachers_list: Sequence[Mapping[str, Any]],
+    classes_list: Sequence[Mapping[str, Any]],
+    *,
+    generated_at: str = "",
+    teaching_origin: str = DEFAULT_TEACHING_ORIGIN,
+) -> str:
+    """Build a concise, zero-student-PII campus group Zalo summary for 1-click Copy."""
+    clean_origin = str(teaching_origin or DEFAULT_TEACHING_ORIGIN).rstrip("/")
+    total_teachers = len(teachers_list)
+    classes_by_key: dict[str, list[Mapping[str, Any]]] = {}
+    for cls in classes_list:
+        if not isinstance(cls, Mapping):
+            continue
+        tkey = str(cls.get("main_teacher_key") or "").strip().lower()
+        if tkey:
+            classes_by_key.setdefault(tkey, []).append(cls)
+
+    issue_sections: list[str] = []
+    issue_teacher_count = 0
+    for teacher in teachers_list:
+        if not isinstance(teacher, Mapping):
+            continue
+        tkey = str(teacher.get("teacher_key") or "").strip().lower()
+        t_classes = [
+            cls
+            for cls in classes_by_key.get(tkey, [])
+            if cls.get("has_issues") and list(cls.get("issue_tags") or [])
+        ]
+        if not t_classes:
+            continue
+        issue_teacher_count += 1
+        name = _clean_text(teacher.get("teacher_name")) or "Thầy/Cô"
+        username = _clean_text(teacher.get("username"))
+        handle = f" (@{username})" if username else ""
+        section_lines = [f"👤 {name}{handle} — {len(t_classes)} lớp:"]
+        for cls in t_classes:
+            code = _clean_text(cls.get("class_code"))
+            sess = int(cls.get("current_session") or 0)
+            sess_label = f" (B{sess})" if sess > 0 else ""
+            tags = [str(tag).strip() for tag in (cls.get("issue_tags") or []) if str(tag).strip()]
+            section_lines.append(f"  • {code}{sess_label}: {', '.join(tags)}")
+        issue_sections.append("\n".join(section_lines))
+
+    time_label = ""
+    if generated_at:
+        try:
+            iso = str(generated_at).strip()
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
+            dt = datetime.fromisoformat(iso).astimezone(_VN_TZ)
+            time_label = f" ({dt.strftime('%H:%M %d/%m')})"
+        except ValueError:
+            time_label = ""
+
+    if not issue_sections:
+        return (
+            f"✅ TỔNG HỢP CÔNG VIỆC LMS / TEACHING{time_label}: "
+            f"Toàn bộ {total_teachers} GV đã hoàn thành đủ các đầu việc hiện tại!"
+        )
+    return "\n".join(
+        [
+            f"📢 TỔNG HỢP CÔNG VIỆC LMS / TEACHING{time_label} — {issue_teacher_count}/{total_teachers} GV cần xử lý:",
+            "",
+            *issue_sections,
+            "",
+            f"👉 MindX LMS: {LMS_CLASS_COMMENTS_BASE_URL}",
+            f"👉 Teaching: {clean_origin}/",
+        ]
+    )
+
+
+def compute_teacher_ops_delta(
+    current_payload: Mapping[str, Any],
+    previous_payload: Mapping[str, Any] | None,
+    *,
+    previous_job_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Compute signed KPI and per-teacher deltas between current and previous snapshots."""
+    if not isinstance(previous_payload, Mapping):
+        return None
+    prev_kpis_raw = previous_payload.get("kpis")
+    curr_kpis_raw = current_payload.get("kpis")
+    if not isinstance(prev_kpis_raw, Mapping) or not isinstance(curr_kpis_raw, Mapping):
+        return None
+
+    def _num(mapping: Mapping[str, Any], key: str) -> int:
+        try:
+            return int(mapping.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    curr_ops = (
+        _num(curr_kpis_raw, "att_summary_issues")
+        + _num(curr_kpis_raw, "lms_comment_issues")
+        + _num(curr_kpis_raw, "zalo_issues")
+    )
+    prev_ops = (
+        _num(prev_kpis_raw, "att_summary_issues")
+        + _num(prev_kpis_raw, "lms_comment_issues")
+        + _num(prev_kpis_raw, "zalo_issues")
+    )
+    curr_btvn = _num(curr_kpis_raw, "btvn_ungraded_total")
+    prev_btvn = _num(prev_kpis_raw, "btvn_ungraded_total")
+    curr_cp = _num(curr_kpis_raw, "checkpoint_ungraded_total")
+    prev_cp = _num(prev_kpis_raw, "checkpoint_ungraded_total")
+    curr_spck_teach = (
+        _num(curr_kpis_raw, "spck_issues_total")
+        + _num(curr_kpis_raw, "s14_letter_issues_total")
+        + _num(curr_kpis_raw, "teaching_spck_tasks_issues")
+        + _num(curr_kpis_raw, "teaching_scores_sync_issues")
+    )
+    prev_spck_teach = (
+        _num(prev_kpis_raw, "spck_issues_total")
+        + _num(prev_kpis_raw, "s14_letter_issues_total")
+        + _num(prev_kpis_raw, "teaching_spck_tasks_issues")
+        + _num(prev_kpis_raw, "teaching_scores_sync_issues")
+    )
+
+    prev_teachers_map: dict[str, Mapping[str, Any]] = {}
+    for row in previous_payload.get("teachers") or ():
+        if isinstance(row, Mapping):
+            tkey = str(row.get("teacher_key") or "").strip().lower()
+            if tkey:
+                prev_teachers_map[tkey] = row
+
+    by_teacher: dict[str, dict[str, Any]] = {}
+    for row in current_payload.get("teachers") or ():
+        if not isinstance(row, Mapping):
+            continue
+        tkey = str(row.get("teacher_key") or "").strip().lower()
+        if not tkey:
+            continue
+        prev_row = prev_teachers_map.get(tkey)
+        curr_t_ops = (
+            _num(row, "att_summary_issues_classes")
+            + _num(row, "missing_lms_comments_classes")
+            + _num(row, "missing_zalo_classes")
+        )
+        curr_t_spck = _num(row, "spck_issues_total") + _num(row, "s14_missing_letters_total")
+        if prev_row is None:
+            by_teacher[tkey] = {
+                "is_new_teacher": True,
+                "total_issue_score": _num(row, "total_issue_score"),
+                "ops_classes": curr_t_ops,
+                "btvn_ungraded_total": _num(row, "btvn_ungraded_total"),
+                "checkpoint_ungraded_total": _num(row, "checkpoint_ungraded_total"),
+                "spck_total": curr_t_spck,
+                "teaching_issues_classes": _num(row, "teaching_issues_classes"),
+            }
+        else:
+            prev_t_ops = (
+                _num(prev_row, "att_summary_issues_classes")
+                + _num(prev_row, "missing_lms_comments_classes")
+                + _num(prev_row, "missing_zalo_classes")
+            )
+            prev_t_spck = _num(prev_row, "spck_issues_total") + _num(prev_row, "s14_missing_letters_total")
+            by_teacher[tkey] = {
+                "is_new_teacher": False,
+                "total_issue_score": _num(row, "total_issue_score") - _num(prev_row, "total_issue_score"),
+                "ops_classes": curr_t_ops - prev_t_ops,
+                "btvn_ungraded_total": _num(row, "btvn_ungraded_total") - _num(prev_row, "btvn_ungraded_total"),
+                "checkpoint_ungraded_total": _num(row, "checkpoint_ungraded_total") - _num(prev_row, "checkpoint_ungraded_total"),
+                "spck_total": curr_t_spck - prev_t_spck,
+                "teaching_issues_classes": _num(row, "teaching_issues_classes") - _num(prev_row, "teaching_issues_classes"),
+            }
+
+    return {
+        "previous_job_id": previous_job_id,
+        "previous_generated_at": str(previous_payload.get("generated_at") or ""),
+        "kpis": {
+            "teachers_with_issues": _num(curr_kpis_raw, "teachers_with_issues") - _num(prev_kpis_raw, "teachers_with_issues"),
+            "ops_total": curr_ops - prev_ops,
+            "btvn_cp_total": (curr_btvn + curr_cp) - (prev_btvn + prev_cp),
+            "btvn_ungraded_total": curr_btvn - prev_btvn,
+            "checkpoint_ungraded_total": curr_cp - prev_cp,
+            "spck_teaching_total": curr_spck_teach - prev_spck_teach,
+        },
+        "by_teacher": by_teacher,
+    }
+
+
 def build_teacher_ops_report(
     *,
     classes_raw: Sequence[Mapping[str, Any]],
@@ -600,9 +820,15 @@ def build_teacher_ops_report(
     generated_at: str | None = None,
     warnings: Sequence[str] = (),
     teaching_origin: str = DEFAULT_TEACHING_ORIGIN,
+    score_sync_min_session: int | None = None,
 ) -> dict[str, Any]:
     """Pure aggregator producing the 0-PII teacher & class report snapshot."""
     clean_origin = str(teaching_origin or DEFAULT_TEACHING_ORIGIN).rstrip("/")
+    resolved_score_min_session = (
+        Config.TEACHER_OPS_SCORE_SYNC_MIN_SESSION
+        if score_sync_min_session is None
+        else max(1, min(14, int(score_sync_min_session)))
+    )
     lms_by_username, lms_by_name = _build_lms_teacher_index(lms_teachers)
 
     class_rows: list[dict[str, Any]] = []
@@ -709,12 +935,26 @@ def build_teacher_ops_report(
         checkpoint_ungraded = max(0, int(raw.get("checkpoint_ungraded_count") or 0))
 
         spck_eligible = cur_session >= 12 and not spck_exempt
+        is_lego = bool(raw.get("is_lego_robotics")) or is_lego_robotics_class(class_code, course_name)
         spck_missing_upload = max(0, int(raw.get("spck_missing_upload_count") or 0)) if spck_eligible else 0
         spck_missing_comment = max(0, int(raw.get("spck_missing_comment_count") or 0)) if spck_eligible else 0
+        spck_upload_by_session = (
+            _sanitize_session_count_map(raw.get("spck_missing_upload_by_session"))
+            if spck_eligible and not is_lego
+            else {}
+        )
+        spck_comment_by_session = (
+            _sanitize_session_count_map(raw.get("spck_missing_comment_by_session"))
+            if spck_eligible and not is_lego
+            else {}
+        )
         s14_missing_letters = max(0, int(raw.get("s14_missing_letter_count") or 0)) if cur_session >= 14 else 0
 
         # Teaching per-class checks (NO /hocbu.php)
         teaching_fetch_error = bool(t_det.get("fetch_error", False))
+        teaching_students_count = active_students
+        teaching_spck_eval: dict[str, Any]
+        teaching_scores_eval: dict[str, Any]
         if teaching_fetch_error:
             teaching_spck_eval = {
                 "eligible": cur_session >= 10 and not spck_exempt,
@@ -723,18 +963,21 @@ def build_teacher_ops_report(
                 "task_count": 0,
                 "total_weight_percent": 0,
                 "assigned_student_count": 0,
+                "active_student_count": active_students,
             }
             teaching_scores_eval = {
                 "applicable": is_coding,
                 "status": "FETCH_ERROR" if is_coding else "NOT_APPLICABLE",
+                "sync_severity": "NONE",
                 "teaching_scored_cells": 0,
+                "lms_graded_btvn_cells": lms_graded_btvn_cells if is_coding else 0,
                 "teaching_exercise_count": 0,
             }
         else:
             raw_t_students = t_det.get("active_teaching_students_count")
             teaching_students_count = (
-                int(raw_t_students)
-                if isinstance(raw_t_students, (int, float, str))
+                max(0, int(raw_t_students))
+                if isinstance(raw_t_students, (int, float, str)) and str(raw_t_students).strip()
                 else active_students
             )
             teaching_spck_eval = evaluate_teaching_spck_project(
@@ -750,12 +993,20 @@ def build_teacher_ops_report(
                 lms_graded_btvn_cells=lms_graded_btvn_cells,
                 teaching_scores=t_det.get("scores") or (),
                 teaching_exercises=t_det.get("exercises") or (),
+                current_session=cur_session,
+                min_session=resolved_score_min_session,
             )
 
         teaching_spck_status = str(teaching_spck_eval["status"])
         teaching_scores_status = str(teaching_scores_eval["status"])
+        teaching_scored_cells = int(teaching_scores_eval.get("teaching_scored_cells") or 0)
+        teaching_exercise_count = int(teaching_scores_eval.get("teaching_exercise_count") or 0)
+        teaching_spck_assigned_count = int(teaching_spck_eval.get("assigned_student_count") or 0)
+        teaching_spck_task_count = int(teaching_spck_eval.get("task_count") or 0)
+        teaching_spck_weight_percent = int(teaching_spck_eval.get("total_weight_percent") or 0)
 
         issue_tags: list[str] = []
+        info_tags: list[str] = []
         att_or_summary_issue = False
         if attendance_status == "MISSING":
             issue_tags.append("Chưa điểm danh")
@@ -777,20 +1028,53 @@ def build_teacher_ops_report(
         if checkpoint_ungraded > 0:
             issue_tags.append(f"{checkpoint_ungraded} CP chờ chấm")
         if spck_missing_upload > 0:
-            issue_tags.append(f"Thiếu {spck_missing_upload} nộp SPCK")
+            if spck_upload_by_session:
+                detail = ", ".join(f"B{k}: {v}" for k, v in spck_upload_by_session.items())
+                issue_tags.append(f"Thiếu {spck_missing_upload} nộp SPCK ({detail})")
+            elif is_lego:
+                issue_tags.append(f"Thiếu {spck_missing_upload} nộp SPCK (B13–14)")
+            else:
+                issue_tags.append(f"Thiếu {spck_missing_upload} nộp SPCK")
         if spck_missing_comment > 0:
-            issue_tags.append(f"Thiếu {spck_missing_comment} NX SPCK")
+            if spck_comment_by_session:
+                detail = ", ".join(f"B{k}: {v}" for k, v in spck_comment_by_session.items())
+                issue_tags.append(f"Thiếu {spck_missing_comment} NX SPCK ({detail})")
+            elif is_lego:
+                issue_tags.append(f"Thiếu {spck_missing_comment} NX SPCK (B13–14)")
+            else:
+                issue_tags.append(f"Thiếu {spck_missing_comment} NX SPCK")
         if s14_missing_letters > 0:
             issue_tags.append(f"Thiếu {s14_missing_letters} thư B14")
         if teaching_spck_status in {"MISSING_PROJECT", "INCOMPLETE_TASKS", "NEEDS_STUDENT_ASSIGN"}:
+            assign_detail = (
+                f"Chưa gán đủ HV Dự án SPCK ({teaching_spck_assigned_count}/{teaching_students_count} HV)"
+                if teaching_students_count > 0
+                else "Chưa gán đủ HV Dự án SPCK"
+            )
             spck_label_map = {
                 "MISSING_PROJECT": "Chưa tạo Dự án SPCK Teaching",
-                "INCOMPLETE_TASKS": f"Thiếu NV SPCK Teaching ({teaching_spck_eval['task_count']}/5)",
-                "NEEDS_STUDENT_ASSIGN": "Chưa gán đủ HV Dự án SPCK",
+                "INCOMPLETE_TASKS": (
+                    f"Thiếu NV SPCK Teaching ({teaching_spck_task_count}/5 · {teaching_spck_weight_percent}%)"
+                ),
+                "NEEDS_STUDENT_ASSIGN": assign_detail,
             }
             issue_tags.append(spck_label_map[teaching_spck_status])
         if teaching_scores_status == "OUT_OF_SYNC":
-            issue_tags.append("Chưa đồng bộ Điểm tổng kết Teaching")
+            if lms_graded_btvn_cells > 0:
+                if teaching_scored_cells == 0:
+                    issue_tags.append(
+                        f"Chưa đồng bộ Điểm tổng kết Teaching (0/{lms_graded_btvn_cells} ô LMS)"
+                    )
+                else:
+                    issue_tags.append(
+                        f"Lệch Điểm Teaching ({teaching_scored_cells}/{lms_graded_btvn_cells} ô LMS)"
+                    )
+            else:
+                issue_tags.append("Chưa đồng bộ Điểm tổng kết Teaching")
+        elif teaching_scores_status == "EARLY_DRIFT" and lms_graded_btvn_cells > 0:
+            info_tags.append(
+                f"Theo dõi Điểm Teaching ({teaching_scored_cells}/{lms_graded_btvn_cells} ô LMS · <B{resolved_score_min_session})"
+            )
 
         has_issues = len(issue_tags) > 0
         lms_url = (
@@ -805,6 +1089,7 @@ def build_teacher_ops_report(
             "lms_class_id": lms_class_id,
             "course_name": course_name,
             "block": block,
+            "is_lego_robotics": is_lego,
             "current_session": cur_session,
             "latest_slot_date_iso": _clean_text(raw.get("latest_slot_date_iso")),
             "active_student_count": active_students,
@@ -826,15 +1111,25 @@ def build_teacher_ops_report(
             "lms_bcnb_status": lms_bcnb_status,
             "btvn_ungraded_count": btvn_ungraded,
             "btvn_redo_count": btvn_redo,
+            "lms_graded_btvn_cells": lms_graded_btvn_cells,
             "checkpoint_ungraded_count": checkpoint_ungraded,
             "spck_eligible": spck_eligible,
             "spck_missing_upload_count": spck_missing_upload,
             "spck_missing_comment_count": spck_missing_comment,
+            "spck_missing_upload_by_session": spck_upload_by_session,
+            "spck_missing_comment_by_session": spck_comment_by_session,
             "s14_missing_letter_count": s14_missing_letters,
             "teaching_spck_status": teaching_spck_status,
+            "teaching_spck_assigned_count": teaching_spck_assigned_count,
+            "teaching_spck_student_total": teaching_students_count,
+            "teaching_spck_task_count": teaching_spck_task_count,
+            "teaching_spck_weight_percent": teaching_spck_weight_percent,
             "teaching_scores_status": teaching_scores_status,
+            "teaching_scored_cells": teaching_scored_cells,
+            "teaching_exercise_count": teaching_exercise_count,
             "teaching_fetch_error": teaching_fetch_error,
             "issue_tags": issue_tags,
+            "info_tags": info_tags,
             "has_issues": has_issues,
             "lms_url": lms_url,
             "teaching_url": teaching_url,
@@ -980,12 +1275,20 @@ def build_teacher_ops_report(
         ),
     }
 
+    final_generated_at = generated_at or utc_iso()
+    group_zalo_text = build_group_zalo_reminder_text(
+        teachers_list,
+        class_rows,
+        generated_at=final_generated_at,
+        teaching_origin=clean_origin,
+    )
     return {
         "kind": TEACHER_OPS_RESULT_KIND,
-        "generated_at": generated_at or utc_iso(),
+        "generated_at": final_generated_at,
         "kpis": kpis,
         "teachers": teachers_list,
         "classes": class_rows,
+        "group_zalo_reminder_text": group_zalo_text,
         "warnings": [str(w) for w in warnings if str(w).strip()][:30],
     }
 
@@ -1476,6 +1779,8 @@ _LMS_SCAN_CLASS_JS = """async ({ token, endpoint, classId, isCoding, spckExempt,
 
     // SPCK works (session >= 12, non-exempt): query per sessionId (DEC-043 avoids 20-row class-wide cap)
     let spckMissingUpload = 0, spckMissingComment = 0;
+    const spckMissingUploadBySession = {};
+    const spckMissingCommentBySession = {};
     if (curSession >= 12 && !spckExempt) {
         const workQ = `query findAllStudentWorks($sessionId:String,$studentId:String){findAllStudentWorks(payload:{classSessionId_equals:$sessionId,studentId_equals:$studentId}){data{studentId classSessionId isDeleted latestData{comment} publishedData{comment}}}}`;
         const WORK_CAP = 20;
@@ -1550,12 +1855,22 @@ _LMS_SCAN_CLASS_JS = """async ({ token, endpoint, classId, isCoding, spckExempt,
                     const workCmt = stripHtml((w.latestData && w.latestData.comment) || (w.publishedData && w.publishedData.comment));
                     if (workCmt) commentedIds.add(sid);
                 }
+                let sessMissingUpload = 0;
+                let sessMissingComment = 0;
                 for (const sid of presentIds) {
-                    if (!uploadedIds.has(sid)) spckMissingUpload += 1;
+                    if (!uploadedIds.has(sid)) {
+                        spckMissingUpload += 1;
+                        sessMissingUpload += 1;
+                    }
                 }
                 for (const sid of uploadedIds) {
-                    if (!commentedIds.has(sid)) spckMissingComment += 1;
+                    if (!commentedIds.has(sid)) {
+                        spckMissingComment += 1;
+                        sessMissingComment += 1;
+                    }
                 }
+                if (sessMissingUpload > 0) spckMissingUploadBySession[String(item.sn)] = sessMissingUpload;
+                if (sessMissingComment > 0) spckMissingCommentBySession[String(item.sn)] = sessMissingComment;
             }
         }
     }
@@ -1598,6 +1913,9 @@ _LMS_SCAN_CLASS_JS = """async ({ token, endpoint, classId, isCoding, spckExempt,
         lms_graded_btvn_cells: lmsGradedBtvnCells,
         spck_missing_upload_count: spckMissingUpload,
         spck_missing_comment_count: spckMissingComment,
+        spck_missing_upload_by_session: spckMissingUploadBySession,
+        spck_missing_comment_by_session: spckMissingCommentBySession,
+        is_lego_robotics: Boolean(isLego),
         s14_missing_letter_count: s14MissingLetters,
         lms_class_teachers: cls.teachers || [],
         lms_future_slot_teachers: futureSlotTeachers,

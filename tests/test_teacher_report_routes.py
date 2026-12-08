@@ -11,18 +11,23 @@ from fastapi.testclient import TestClient
 
 from api.teacher_report_routes import (
     get_teachers_overview,
+    preview_teacher_batch_reminder_email,
     preview_teacher_manager_email,
     preview_teacher_reminder_email,
+    send_teacher_batch_reminder_email_route,
     send_teacher_manager_email_route,
     send_teacher_reminder_email_route,
     sync_teachers_report,
+    update_teachers_schedule_route,
 )
 from core.auth import hash_password
 from core.settings import AppSettings
+from db import database as db_module
 from main import create_app
-from repositories.job_repository import JobQueueFullError, JobStateError
+from repositories.job_repository import JobQueueFullError, JobRepository, JobStateError
 from services.job_dispatcher import JobDispatcher
 from services.runtime import WorkerRuntime
+from services.teacher_ops_scheduler import TeacherOpsScheduler
 from services.teacher_ops_service import TEACHER_OPS_JOB_TYPE, TEACHER_OPS_RESULT_KIND
 
 
@@ -71,7 +76,12 @@ def _sample_snapshot_job(job_id: int = 301) -> dict:
     }
 
 
-def _make_fake_container(*, snapshot_job: dict | None = None, active_job: dict | None = None) -> MagicMock:
+def _make_fake_container(
+    *,
+    snapshot_job: dict | None = None,
+    previous_job: dict | None = None,
+    active_job: dict | None = None,
+) -> MagicMock:
     container = MagicMock()
     container.settings = MagicMock()
     container.settings.smtp_host = "smtp.gmail.com"
@@ -86,6 +96,7 @@ def _make_fake_container(*, snapshot_job: dict | None = None, active_job: dict |
 
     container.job_repo = MagicMock()
     container.job_repo.get_latest_completed_job_by_type = AsyncMock(return_value=snapshot_job)
+    container.job_repo.get_previous_completed_job_by_type = AsyncMock(return_value=previous_job)
     container.job_repo.get_active_job_by_type = AsyncMock(return_value=active_job)
     container.job_repo.get_job = AsyncMock(return_value=snapshot_job)
     container.job_repo.create_job = AsyncMock(return_value=401)
@@ -99,6 +110,17 @@ def _make_fake_container(*, snapshot_job: dict | None = None, active_job: dict |
 
     container.dispatcher = MagicMock()
     container.dispatcher.schedule_job = MagicMock()
+    container.teacher_ops_scheduler = MagicMock()
+    container.teacher_ops_scheduler.get_status.return_value = {
+        "enabled": False,
+        "times": ["08:00", "20:30"],
+        "timezone": "Asia/Ho_Chi_Minh",
+        "next_run_at": None,
+        "last_triggered_at": None,
+        "last_fired_slot": "",
+        "last_skip_reason": "",
+        "isolated_blocked": False,
+    }
     return container
 
 
@@ -264,6 +286,82 @@ class TeacherReportRoutesTests(unittest.IsolatedAsyncioTestCase):
             )
         runner_mock.assert_awaited_once()
 
+    async def test_overview_delta_batch_email_schedule_and_previous_job_repo(self) -> None:
+        # 1. Real SQLite test for JobRepository.get_previous_completed_job_by_type
+        with tempfile.TemporaryDirectory() as root:
+            db_path = os.path.join(root, "prev_job.db")
+            with db_module.database_context(db_path):
+                db_module.init_db(db_path)
+                repo = JobRepository()
+                j1 = await repo.create_job(TEACHER_OPS_JOB_TYPE, mutates_external=False)
+                await repo.update_job(j1, status="RUNNING", progress=50)
+                await repo.update_job(j1, status="SUCCESS", progress=100, results="{}")
+                j2 = await repo.create_job(TEACHER_OPS_JOB_TYPE, mutates_external=False)
+                await repo.update_job(j2, status="RUNNING", progress=50)
+                await repo.update_job(j2, status="FAILED", progress=100, results="{}")
+                j3 = await repo.create_job(TEACHER_OPS_JOB_TYPE, mutates_external=False)
+                await repo.update_job(j3, status="RUNNING", progress=50)
+                await repo.update_job(j3, status="PARTIAL_SUCCESS", progress=100, results="{}")
+
+                prev = await repo.get_previous_completed_job_by_type(TEACHER_OPS_JOB_TYPE, before_job_id=j3)
+                self.assertIsNotNone(prev)
+                assert prev is not None
+                self.assertEqual(prev["id"], j1)
+                self.assertIsNone(await repo.get_previous_completed_job_by_type("", before_job_id=j3))
+                self.assertIsNone(await repo.get_previous_completed_job_by_type(TEACHER_OPS_JOB_TYPE, before_job_id=0))
+                self.assertIsNone(await repo.get_previous_completed_job_by_type(TEACHER_OPS_JOB_TYPE, before_job_id=j1))
+
+        # 2. Overview delta + group_zalo_reminder_text + schedule
+        curr_job = _sample_snapshot_job(305)
+        prev_job = _sample_snapshot_job(300)
+        container = _make_fake_container(snapshot_job=curr_job, previous_job=prev_job)
+        with patch.dict(os.environ, {"ZALO_QUALITY_ISOLATED": "0"}):
+            overview = await get_teachers_overview(container=container)
+        self.assertIsNotNone(overview["delta"])
+        self.assertEqual(overview["delta"]["previous_job_id"], 300)
+        self.assertIn("VT-C-JSA01", overview["group_zalo_reminder_text"])
+        self.assertIn("schedule", overview)
+
+        # 3. Batch preview & batch send routes
+        with patch.dict(os.environ, {"ZALO_QUALITY_ISOLATED": "1"}):
+            batch_prev = await preview_teacher_batch_reminder_email(
+                teacher_keys=["alpha.gv@mindx.net.vn"],
+                snapshot_job_id=305,
+                container=container,
+            )
+            self.assertEqual(batch_prev["eligible_count"], 1)
+            batch_sent = await send_teacher_batch_reminder_email_route(
+                teacher_keys=["alpha.gv@mindx.net.vn"],
+                batch_preview_digest=batch_prev["batch_preview_digest"],
+                confirm_send=True,
+                confirm_duplicate=False,
+                snapshot_job_id=305,
+                container=container,
+            )
+            self.assertTrue(batch_sent["ok"])
+            self.assertEqual(batch_sent["delivery_status"], "DRY_RUN_PREVIEW")
+
+        # 4. Schedule update route (valid & 422 invalid)
+        with tempfile.TemporaryDirectory() as root:
+            container.teacher_ops_scheduler = TeacherOpsScheduler(runtime_root=root)
+            saved = await update_teachers_schedule_route(
+                enabled=True,
+                times="08:00, 20:30",
+                container=container,
+            )
+            self.assertTrue(saved["ok"])
+            self.assertTrue(saved["schedule"]["enabled"])
+            self.assertEqual(saved["schedule"]["times"], ["08:00", "20:30"])
+
+            with self.assertRaises(HTTPException) as bad_sched:
+                await update_teachers_schedule_route(
+                    enabled=True,
+                    times="99:99",
+                    container=container,
+                )
+            self.assertEqual(bad_sched.exception.status_code, 422)
+            self.assertEqual(bad_sched.exception.detail["code"], "INVALID_SCHEDULE_CONFIG")
+
 
 class TeacherRoutesRbacTests(unittest.TestCase):
     def test_rbac_viewer_allowed_overview_and_blocked_from_sync_and_email(self) -> None:
@@ -341,6 +439,34 @@ class TeacherRoutesRbacTests(unittest.TestCase):
                                 "preview_digest": "x",
                                 "confirm_send": True,
                             },
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/teachers/remind-email/batch-preview",
+                            headers={"X-CSRF-Token": csrf},
+                            json={"teacher_keys": ["alpha.gv@mindx.net.vn"]},
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/teachers/remind-email/batch-send",
+                            headers={"X-CSRF-Token": csrf},
+                            json={
+                                "teacher_keys": ["alpha.gv@mindx.net.vn"],
+                                "batch_preview_digest": "x",
+                                "confirm_send": True,
+                            },
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/teachers/schedule",
+                            headers={"X-CSRF-Token": csrf},
+                            json={"enabled": True, "times": ["08:00"]},
                         ).status_code,
                         403,
                     )

@@ -10,14 +10,17 @@ from db import database as db_module
 from repositories.audit_repository import AuditRepository
 from services.report_email_service import MANAGER_EMAIL_ALLOWLIST, OWNER_TRIAL_EMAIL
 from services.teacher_reminder_email_service import (
+    MAX_BATCH_TEACHER_REMINDERS,
     TEACHER_EMAIL_ACTION_TYPE,
     TEACHER_MANAGER_EMAIL_ACTION_TYPE,
     TeacherReminderEmailError,
+    build_teacher_batch_reminder_preview,
     build_teacher_manager_csv,
     build_teacher_manager_report_email_package,
     build_teacher_reminder_email_package,
     is_teacher_smtp_configured,
     resolve_teacher_manager_recipients,
+    send_teacher_batch_reminder_emails,
     send_teacher_manager_report_email,
     send_teacher_reminder_email,
 )
@@ -740,6 +743,144 @@ class TeacherReminderEmailTests(unittest.IsolatedAsyncioTestCase):
         for audit in mgr_audits:
             for mgr_email in MANAGER_EMAIL_ALLOWLIST:
                 self.assertNotIn(mgr_email, str(audit.get("after_state")))
+
+    async def test_batch_reminder_preview_and_send_with_isolation_and_partial_failures(self) -> None:
+        payload = _sample_report_payload()
+
+        # 1. Default preview (teacher_keys=None) picks eligible LMS-verified teachers and lists skipped
+        preview_all = build_teacher_batch_reminder_preview(payload, snapshot_job_id=701)
+        self.assertEqual(preview_all["eligible_count"], 2)
+        self.assertEqual(preview_all["skipped_count"], 1)
+        self.assertEqual(preview_all["skipped_items"][0]["code"], "TEACHER_EMAIL_UNAVAILABLE")
+
+        # Order-independent deterministic digest
+        preview_rev = build_teacher_batch_reminder_preview(
+            payload,
+            teacher_keys=["beta.gv@gmail.com", "alpha.gv@mindx.net.vn"],
+            snapshot_job_id=701,
+        )
+        preview_fwd = build_teacher_batch_reminder_preview(
+            payload,
+            teacher_keys=["alpha.gv@mindx.net.vn", "beta.gv@gmail.com"],
+            snapshot_job_id=701,
+        )
+        self.assertEqual(preview_rev["batch_preview_digest"], preview_fwd["batch_preview_digest"])
+
+        # Empty or >30 selection rejected with 422
+        with self.assertRaises(TeacherReminderEmailError) as empty_err:
+            build_teacher_batch_reminder_preview(payload, teacher_keys=[], snapshot_job_id=701)
+        self.assertEqual(empty_err.exception.code, "EMPTY_TEACHER_SELECTION")
+        with self.assertRaises(TeacherReminderEmailError) as over_err:
+            build_teacher_batch_reminder_preview(
+                payload,
+                teacher_keys=[f"t{i}" for i in range(MAX_BATCH_TEACHER_REMINDERS + 1)],
+                snapshot_job_id=701,
+            )
+        self.assertEqual(over_err.exception.code, "BATCH_LIMIT_EXCEEDED")
+
+        # confirm_send=False -> 400; digest mismatch -> 409
+        with self.assertRaises(TeacherReminderEmailError) as no_confirm:
+            await send_teacher_batch_reminder_emails(
+                payload,
+                teacher_keys=["alpha.gv@mindx.net.vn"],
+                snapshot_job_id=701,
+                expected_batch_preview_digest=preview_fwd["batch_preview_digest"],
+                confirm_send=False,
+                audit_repo=self.audit_repo,
+            )
+        self.assertEqual(no_confirm.exception.code, "EMAIL_CONFIRMATION_REQUIRED")
+
+        with self.assertRaises(TeacherReminderEmailError) as bad_digest:
+            await send_teacher_batch_reminder_emails(
+                payload,
+                teacher_keys=["alpha.gv@mindx.net.vn", "beta.gv@gmail.com"],
+                snapshot_job_id=701,
+                expected_batch_preview_digest="wrong-digest",
+                confirm_send=True,
+                audit_repo=self.audit_repo,
+            )
+        self.assertEqual(bad_digest.exception.code, "PREVIEW_DIGEST_MISMATCH")
+
+        # Isolated mode -> DRY_RUN_PREVIEW without network calls
+        with patch.dict(os.environ, {"ZALO_QUALITY_ISOLATED": "1"}):
+            dry_res = await send_teacher_batch_reminder_emails(
+                payload,
+                teacher_keys=["alpha.gv@mindx.net.vn", "beta.gv@gmail.com"],
+                snapshot_job_id=701,
+                expected_batch_preview_digest=preview_fwd["batch_preview_digest"],
+                confirm_send=True,
+                smtp_host="smtp.gmail.com",
+                smtp_username="sender@mindx.net.vn",
+                smtp_password="secret",
+                smtp_from="sender@mindx.net.vn",
+                audit_repo=self.audit_repo,
+            )
+        self.assertTrue(dry_res["ok"])
+        self.assertEqual(dry_res["delivery_status"], "DRY_RUN_PREVIEW")
+        self.assertEqual(dry_res["dry_run_count"], 2)
+
+        # Live SMTP mode: first teacher succeeds, second fails -> PARTIAL isolated cleanly, zero raw emails in logs
+        logged_calls: list[tuple] = []
+
+        def _capture_log(*args, **kwargs):
+            logged_calls.append((args, kwargs))
+
+        call_num = 0
+
+        def _fake_deliver(**kwargs):
+            nonlocal call_num
+            call_num += 1
+            if call_num == 2:
+                err = RuntimeError("temp smtp error")
+                setattr(err, "_smtp_before_write", True)
+                raise err
+            return {}
+
+        with patch.dict(os.environ, {"ZALO_QUALITY_ISOLATED": "0"}), patch(
+            "services.teacher_reminder_email_service._deliver_smtp_message",
+            side_effect=_fake_deliver,
+        ), patch("services.teacher_reminder_email_service.log_message", side_effect=_capture_log):
+            batch_res = await send_teacher_batch_reminder_emails(
+                payload,
+                teacher_keys=["alpha.gv@mindx.net.vn", "beta.gv@gmail.com"],
+                snapshot_job_id=701,
+                expected_batch_preview_digest=preview_fwd["batch_preview_digest"],
+                confirm_send=True,
+                smtp_host="smtp.gmail.com",
+                smtp_username="sender@mindx.net.vn",
+                smtp_password="secret",
+                smtp_from="sender@mindx.net.vn",
+                audit_repo=self.audit_repo,
+            )
+            self.assertFalse(batch_res["ok"])
+            self.assertEqual(batch_res["delivery_status"], "PARTIAL")
+            self.assertEqual(batch_res["sent_count"], 1)
+            self.assertEqual(batch_res["failed_count"], 1)
+
+            # Re-sending same batch without confirm_duplicate skips alpha (SKIPPED_DUPLICATE) and retries beta
+            call_num = 0
+            retry_res = await send_teacher_batch_reminder_emails(
+                payload,
+                teacher_keys=["alpha.gv@mindx.net.vn", "beta.gv@gmail.com"],
+                snapshot_job_id=701,
+                expected_batch_preview_digest=preview_fwd["batch_preview_digest"],
+                confirm_send=True,
+                confirm_duplicate=False,
+                smtp_host="smtp.gmail.com",
+                smtp_username="sender@mindx.net.vn",
+                smtp_password="secret",
+                smtp_from="sender@mindx.net.vn",
+                audit_repo=self.audit_repo,
+            )
+            self.assertTrue(retry_res["ok"])
+            self.assertEqual(retry_res["skipped_count"], 1)
+            self.assertEqual(retry_res["sent_count"], 1)
+
+        for args, kwargs in logged_calls:
+            self.assertNotIn("alpha.gv@mindx.net.vn", str(args))
+            self.assertNotIn("alpha.gv@mindx.net.vn", str(kwargs))
+            self.assertNotIn("beta.gv@gmail.com", str(args))
+            self.assertNotIn("beta.gv@gmail.com", str(kwargs))
 
 
 if __name__ == "__main__":

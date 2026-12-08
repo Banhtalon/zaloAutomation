@@ -22,6 +22,7 @@ from repositories.zalo_batch_repository import ZaloBatchRepository
 from services.job_dispatcher import JobDispatcher
 from services.external_gateways import ExternalGateways
 from services.runtime import WorkerRuntime
+from services.teacher_ops_scheduler import TeacherOpsScheduler
 from services.upload_store import UploadStore
 from services.weekly_workflow_service import WeeklyWorkflowCoordinator
 
@@ -91,6 +92,12 @@ class AppContainer:
         self.started_monotonic: float | None = None
         self._started = False
         self._class_lifecycle_task: asyncio.Task | None = None
+        self._teacher_ops_scheduler_task: asyncio.Task | None = None
+        self.teacher_ops_scheduler = TeacherOpsScheduler(
+            runtime_root=self.settings.runtime_root,
+            default_enabled=self.settings.teacher_ops_auto_sync_enabled,
+            default_times=self.settings.teacher_ops_auto_sync_times,
+        )
         self.workflow_coordinator = WeeklyWorkflowCoordinator()
 
     def _new_log_manager(self) -> LogManager:
@@ -162,6 +169,16 @@ class AppContainer:
             self._class_lifecycle_maintenance_loop(),
             name=f"class-lifecycle-{self.instance_id}",
         )
+        self._teacher_ops_scheduler_task = asyncio.create_task(
+            self.teacher_ops_scheduler.run_loop(
+                database_path=self.settings.database_path,
+                log_manager=self.log_manager,
+                job_repo=self.job_repo,
+                dispatcher=self.dispatcher,
+                workflow_coordinator=self.workflow_coordinator,
+            ),
+            name=f"teacher-ops-scheduler-{self.instance_id}",
+        )
 
     async def _class_lifecycle_maintenance_loop(self) -> None:
         while True:
@@ -183,6 +200,11 @@ class AppContainer:
                     )
 
     async def stop(self) -> None:
+        if self._teacher_ops_scheduler_task is not None:
+            self._teacher_ops_scheduler_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._teacher_ops_scheduler_task
+            self._teacher_ops_scheduler_task = None
         if self._class_lifecycle_task is not None:
             self._class_lifecycle_task.cancel()
             with suppress(asyncio.CancelledError):

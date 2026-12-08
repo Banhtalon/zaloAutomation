@@ -809,6 +809,78 @@ input::placeholder {
     background: #F8FAFC !important;
 }
 
+.metric-card--interactive {
+    transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+.metric-card--interactive:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 6px 14px rgba(15, 23, 42, 0.12);
+}
+
+.metric-card.is-active-filter {
+    outline: 2.5px solid #2563EB;
+    outline-offset: 1px;
+    background: #EFF6FF !important;
+}
+
+.teachers-th-sort {
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 0.15s ease;
+}
+
+.teachers-th-sort:hover {
+    background: rgba(148, 163, 184, 0.18);
+}
+
+.teacher-delta {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 1.2;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.teacher-delta--down {
+    background: #ECFDF5;
+    border: 1px solid #6EE7B7;
+    color: #047857;
+}
+
+.teacher-delta--up {
+    background: #FFF1F2;
+    border: 1px solid #FDA4AF;
+    color: #BE123C;
+}
+
+.teacher-tag--rose {
+    background: #FFF1F2;
+    border: 1px solid #FECDD3;
+    color: #BE123C;
+}
+
+.teacher-tag--amber {
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    color: #92400E;
+}
+
+.teacher-tag--indigo {
+    background: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    color: #3730A3;
+}
+
+.teacher-tag--slate {
+    background: #F1F5F9;
+    border: 1px solid #CBD5E1;
+    color: #475569;
+}
+
 .data-table {
     min-width: 900px;
     color: #0F172A !important;
