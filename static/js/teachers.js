@@ -4,6 +4,9 @@ let teachersExpandedKeys = new Set();
 let teachersEmailPreviewState = null;
 let teachersEmailSending = false;
 let teachersOverviewRequestSeq = 0;
+let teachersManagerEmailPreviewState = null;
+let teachersManagerEmailSending = false;
+let teachersManagerEmailSeq = 0;
 
 function getTeacherEl(id) {
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return null;
@@ -49,6 +52,14 @@ function syncTeacherActionButtons() {
         btn.title = busy
             ? 'Đang có tác vụ khác hoạt động.'
             : 'Quét mới toàn bộ công việc Giáo viên từ MindX LMS và Teaching';
+    }
+    const mgrBtn = getTeacherEl('teachers-manager-email-btn');
+    if (mgrBtn) {
+        const hasSnapshot = Boolean(teachersOverviewData && teachersOverviewData.has_snapshot);
+        mgrBtn.disabled = !hasSnapshot;
+        mgrBtn.title = hasSnapshot
+            ? 'Xem trước và gửi Mail báo cáo tổng hợp công việc GV về Quản lý'
+            : 'Hãy bấm Cập nhật để có dữ liệu trước khi gửi Mail Quản lý.';
     }
 }
 
@@ -666,6 +677,218 @@ async function confirmSendTeacherEmail() {
         }
     } finally {
         teachersEmailSending = false;
+        if (sendBtn) sendBtn.disabled = false;
+    }
+}
+
+function renderTeacherManagerEmailPreviewTable(rows) {
+    const wrap = getTeacherEl('teacher-mgr-email-preview-body');
+    if (!wrap) return;
+    wrap.replaceChildren();
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0) {
+        wrap.appendChild(
+            makeTeacherEl(
+                'div',
+                'px-4 py-4 text-center text-emerald-700 font-bold bg-emerald-50',
+                '✅ 100% giáo viên đã hoàn thành đầy đủ công việc LMS & Teaching.'
+            )
+        );
+        return;
+    }
+    const table = makeTeacherEl('table', 'w-full text-xs text-left border-collapse');
+    const thead = makeTeacherEl('thead', 'bg-slate-900 text-white');
+    const hr = makeTeacherEl('tr');
+    ['Giáo viên', 'Lớp', 'ĐD/TK', 'NX LMS', 'Zalo', 'BTVN', 'CP', 'SPCK/Teach'].forEach(lbl => {
+        hr.appendChild(makeTeacherEl('th', 'px-2.5 py-2 font-extrabold whitespace-nowrap', lbl));
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = makeTeacherEl('tbody', 'divide-y divide-slate-200');
+    list.forEach(item => {
+        const tr = makeTeacherEl('tr', item.urgent ? 'bg-rose-50/70' : '');
+        const tdName = makeTeacherEl('td', 'px-2.5 py-2 font-extrabold text-slate-900');
+        tdName.appendChild(makeTeacherEl('div', '', item.teacher_name || ''));
+        if (Array.isArray(item.issue_class_codes) && item.issue_class_codes.length > 0) {
+            tdName.appendChild(
+                makeTeacherEl('div', 'text-[10px] font-semibold text-rose-700', item.issue_class_codes.join(', '))
+            );
+        }
+        tr.appendChild(tdName);
+        tr.appendChild(makeTeacherEl('td', 'px-2 py-2 text-center font-mono font-bold', String(item.total_classes || 0)));
+
+        const tdAtt = makeTeacherEl('td', 'px-2 py-2 text-center');
+        tdAtt.appendChild(makeMetricPill(item.att_summary_issues_classes, 'rose'));
+        tr.appendChild(tdAtt);
+
+        const tdLms = makeTeacherEl('td', 'px-2 py-2 text-center');
+        tdLms.appendChild(makeMetricPill(item.missing_lms_comments_classes, 'rose'));
+        tr.appendChild(tdLms);
+
+        const tdZalo = makeTeacherEl('td', 'px-2 py-2 text-center');
+        tdZalo.appendChild(makeMetricPill(item.missing_zalo_classes, 'rose'));
+        tr.appendChild(tdZalo);
+
+        const tdBtvn = makeTeacherEl('td', 'px-2 py-2 text-center');
+        tdBtvn.appendChild(makeMetricPill(item.btvn_ungraded_total, 'amber'));
+        tr.appendChild(tdBtvn);
+
+        const tdCp = makeTeacherEl('td', 'px-2 py-2 text-center');
+        tdCp.appendChild(makeMetricPill(item.checkpoint_ungraded_total, 'rose'));
+        tr.appendChild(tdCp);
+
+        const tdSpck = makeTeacherEl('td', 'px-2 py-2 text-center');
+        tdSpck.appendChild(makeMetricPill(item.spck_teaching_total, 'indigo'));
+        tr.appendChild(tdSpck);
+
+        tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+}
+
+async function refreshTeacherManagerEmailPreview() {
+    const seq = ++teachersManagerEmailSeq;
+    teachersManagerEmailPreviewState = null;
+    const modeEl = getTeacherEl('teacher-mgr-email-mode');
+    const onlyIssuesEl = getTeacherEl('teacher-mgr-only-issues');
+    const note = getTeacherEl('teacher-mgr-email-status-note');
+    const dupWrap = getTeacherEl('teacher-mgr-email-duplicate-wrap');
+    const dupChk = getTeacherEl('teacher-mgr-email-confirm-duplicate');
+    const sendBtn = getTeacherEl('teacher-mgr-email-send-btn');
+    const gmailLink = getTeacherEl('teacher-mgr-email-gmail-link');
+    if (note) note.classList.add('hidden');
+    if (dupWrap) dupWrap.classList.add('hidden');
+    if (dupChk) dupChk.checked = false;
+    if (gmailLink) gmailLink.classList.add('hidden');
+
+    const recipientMode = modeEl && modeEl.value === 'official' ? 'official' : 'trial';
+    const onlyIssues = onlyIssuesEl ? Boolean(onlyIssuesEl.checked) : true;
+    const snapshotJobId = teachersOverviewData ? teachersOverviewData.snapshot_job_id : null;
+    if (sendBtn) sendBtn.disabled = true;
+
+    try {
+        const res = await fetch('/api/teachers/manager-email/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                recipient_mode: recipientMode,
+                only_issues: onlyIssues,
+                snapshot_job_id: snapshotJobId,
+            }),
+        });
+        const data = await res.json();
+        if (seq !== teachersManagerEmailSeq) return null;
+        if (!res.ok) {
+            const detail = data && data.detail;
+            const msg = detail && typeof detail === 'object'
+                ? (detail.message || detail.code)
+                : (detail || 'Không tạo được bản xem trước Mail Quản lý.');
+            if (note) {
+                note.textContent = msg;
+                note.className = 'rounded-lg border border-rose-300 bg-rose-50 text-rose-800 px-3 py-2 font-bold';
+            }
+            return null;
+        }
+        teachersManagerEmailPreviewState = data;
+        setTeacherText('teacher-mgr-email-recipients', (data.recipients || []).join(', ') || '—');
+        setTeacherText('teacher-mgr-email-subject', data.subject || '—');
+        setTeacherText('teacher-mgr-email-attachment', data.filename ? `📎 ${data.filename}` : '—');
+        const kpis = data.kpis || {};
+        setTeacherText(
+            'teacher-mgr-email-summary',
+            `Hiển thị ${Number(data.teacher_row_count || 0)} GV · ${Number(data.issue_class_count || 0)} lớp có tồn · `
+            + `${Number(kpis.btvn_ungraded_total || 0)} BTVN & ${Number(kpis.checkpoint_ungraded_total || 0)} CP chờ chấm`
+            + (data.last_sent_at ? ` · Gửi gần nhất: ${formatTeachersTimestamp(data.last_sent_at)}` : '')
+        );
+        renderTeacherManagerEmailPreviewTable(data.preview_rows || []);
+        if (dupWrap) dupWrap.classList.toggle('hidden', !data.duplicate_recent);
+        if (gmailLink && data.gmail_compose_url) {
+            gmailLink.href = data.gmail_compose_url;
+            gmailLink.classList.remove('hidden');
+        }
+        if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.textContent = data.smtp_ready ? 'Gửi Mail Quản lý' : 'Gửi (Chưa cấu hình SMTP)';
+        }
+        return data;
+    } catch (_) {
+        if (seq !== teachersManagerEmailSeq) return null;
+        if (note) {
+            note.textContent = 'Lỗi kết nối khi xem trước Mail Quản lý.';
+            note.className = 'rounded-lg border border-rose-300 bg-rose-50 text-rose-800 px-3 py-2 font-bold';
+        }
+        return null;
+    }
+}
+
+async function openTeacherManagerEmailModal() {
+    if (!teachersOverviewData || !teachersOverviewData.has_snapshot) {
+        alert('Chưa có dữ liệu Báo cáo GV; hãy bấm Cập nhật trước.');
+        return;
+    }
+    const modal = getTeacherEl('teacherManagerEmailModal');
+    const modeEl = getTeacherEl('teacher-mgr-email-mode');
+    if (modeEl) modeEl.value = 'trial';
+    if (modal) modal.classList.remove('hidden');
+    await refreshTeacherManagerEmailPreview();
+}
+
+function closeTeacherManagerEmailModal() {
+    ++teachersManagerEmailSeq;
+    const modal = getTeacherEl('teacherManagerEmailModal');
+    if (modal) modal.classList.add('hidden');
+    teachersManagerEmailPreviewState = null;
+}
+
+async function confirmSendTeacherManagerEmail() {
+    if (teachersManagerEmailSending || !teachersManagerEmailPreviewState) return;
+    const sendBtn = getTeacherEl('teacher-mgr-email-send-btn');
+    const note = getTeacherEl('teacher-mgr-email-status-note');
+    const dupChk = getTeacherEl('teacher-mgr-email-confirm-duplicate');
+    teachersManagerEmailSending = true;
+    if (sendBtn) sendBtn.disabled = true;
+    try {
+        const res = await fetch('/api/teachers/manager-email/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                recipient_mode: teachersManagerEmailPreviewState.recipient_mode,
+                only_issues: teachersManagerEmailPreviewState.only_issues,
+                snapshot_job_id: teachersManagerEmailPreviewState.snapshot_job_id,
+                preview_digest: teachersManagerEmailPreviewState.preview_digest,
+                confirm_send: true,
+                confirm_duplicate: Boolean(dupChk && dupChk.checked),
+            }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            const detail = data && data.detail;
+            const msg = detail && typeof detail === 'object'
+                ? (detail.message || detail.code)
+                : (detail || 'Gửi email Quản lý thất bại.');
+            if (note) {
+                note.textContent = msg;
+                note.className = 'rounded-lg border border-rose-300 bg-rose-50 text-rose-800 px-3 py-2 font-bold';
+            }
+            if (detail && detail.code === 'DUPLICATE_EMAIL_SEND') {
+                const dupWrap = getTeacherEl('teacher-mgr-email-duplicate-wrap');
+                if (dupWrap) dupWrap.classList.remove('hidden');
+            }
+            return;
+        }
+        if (note) {
+            note.textContent = data.message || 'Đã gửi báo cáo tổng hợp GV cho Quản lý thành công.';
+            note.className = 'rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 px-3 py-2 font-bold';
+        }
+    } catch (_) {
+        if (note) {
+            note.textContent = 'Lỗi kết nối khi gửi email Quản lý.';
+            note.className = 'rounded-lg border border-rose-300 bg-rose-50 text-rose-800 px-3 py-2 font-bold';
+        }
+    } finally {
+        teachersManagerEmailSending = false;
         if (sendBtn) sendBtn.disabled = false;
     }
 }

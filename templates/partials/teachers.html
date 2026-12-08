@@ -117,6 +117,10 @@
 
             <div class="flex flex-wrap items-center gap-2 shrink-0">
                 <span id="teachers-updated-at" class="rounded-lg bg-slate-100 text-slate-700 border border-slate-300 px-2.5 py-1 text-[11px] font-bold">Chưa cập nhật</span>
+                <button type="button" id="teachers-manager-email-btn" onclick="openTeacherManagerEmailModal()" class="action-button action-button--lms" title="Xem trước và gửi Mail báo cáo tổng hợp công việc GV về Quản lý" disabled>
+                    <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
+                    <span>Gửi Mail Quản lý</span>
+                </button>
                 <button type="button" id="teachers-sync-btn" onclick="triggerTeachersSync()" class="action-button action-button--discover" title="Quét mới toàn bộ công việc Giáo viên từ MindX LMS và Teaching">
                     <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i>
                     <span id="teachers-sync-btn-label">Cập nhật</span>

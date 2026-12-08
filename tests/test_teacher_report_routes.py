@@ -11,7 +11,9 @@ from fastapi.testclient import TestClient
 
 from api.teacher_report_routes import (
     get_teachers_overview,
+    preview_teacher_manager_email,
     preview_teacher_reminder_email,
+    send_teacher_manager_email_route,
     send_teacher_reminder_email_route,
     sync_teachers_report,
 )
@@ -195,6 +197,57 @@ class TeacherReportRoutesTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(sent["ok"])
             self.assertEqual(sent["delivery_status"], "DRY_RUN_PREVIEW")
 
+    async def test_manager_email_preview_and_send_routes(self) -> None:
+        no_snap = _make_fake_container(snapshot_job=None)
+        with self.assertRaises(HTTPException) as missing_snap:
+            await preview_teacher_manager_email(
+                recipient_mode="trial",
+                only_issues=True,
+                snapshot_job_id=None,
+                recipients=None,
+                container=no_snap,
+            )
+        self.assertEqual(missing_snap.exception.status_code, 409)
+        self.assertEqual(missing_snap.exception.detail["code"], "TEACHER_REPORT_NOT_READY")
+
+        container = _make_fake_container(snapshot_job=_sample_snapshot_job(301))
+        with patch.dict(os.environ, {"ZALO_QUALITY_ISOLATED": "1"}):
+            # Reject unauthorized recipient -> 422
+            with self.assertRaises(HTTPException) as unauth_err:
+                await preview_teacher_manager_email(
+                    recipient_mode="official",
+                    only_issues=True,
+                    snapshot_job_id=301,
+                    recipients=["external@example.com"],
+                    container=container,
+                )
+            self.assertEqual(unauth_err.exception.status_code, 422)
+            self.assertEqual(unauth_err.exception.detail["code"], "UNAUTHORIZED_EMAIL_RECIPIENT")
+
+            preview = await preview_teacher_manager_email(
+                recipient_mode="trial",
+                only_issues=True,
+                snapshot_job_id=301,
+                recipients=None,
+                container=container,
+            )
+            self.assertTrue(preview["ok"])
+            self.assertEqual(preview["recipient_mode"], "trial")
+            self.assertIn(".csv", preview["filename"])
+
+            sent = await send_teacher_manager_email_route(
+                recipient_mode="trial",
+                only_issues=True,
+                preview_digest=preview["preview_digest"],
+                confirm_send=True,
+                confirm_duplicate=False,
+                snapshot_job_id=301,
+                recipients=None,
+                container=container,
+            )
+            self.assertTrue(sent["ok"])
+            self.assertEqual(sent["delivery_status"], "DRY_RUN_PREVIEW")
+
     async def test_job_dispatcher_routes_teacher_ops_sync(self) -> None:
         job_repo = MagicMock()
         dispatcher = JobDispatcher(job_repo=job_repo, worker_runtime=WorkerRuntime())
@@ -264,6 +317,27 @@ class TeacherRoutesRbacTests(unittest.TestCase):
                             headers={"X-CSRF-Token": csrf},
                             json={
                                 "teacher_key": "alpha.gv@mindx.net.vn",
+                                "preview_digest": "x",
+                                "confirm_send": True,
+                            },
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/teachers/manager-email/preview",
+                            headers={"X-CSRF-Token": csrf},
+                            json={"recipient_mode": "trial", "only_issues": True},
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/teachers/manager-email/send",
+                            headers={"X-CSRF-Token": csrf},
+                            json={
+                                "recipient_mode": "trial",
+                                "only_issues": True,
                                 "preview_digest": "x",
                                 "confirm_send": True,
                             },

@@ -15,9 +15,12 @@ from services.teacher_ops_service import TEACHER_OPS_JOB_TYPE, TEACHER_OPS_RESUL
 from services.teacher_reminder_email_service import (
     TEACHER_EMAIL_ACTION_TYPE,
     TEACHER_EMAIL_DUPLICATE_WINDOW_SECONDS,
+    TEACHER_MANAGER_EMAIL_ACTION_TYPE,
     TeacherReminderEmailError,
+    build_teacher_manager_report_email_package,
     build_teacher_reminder_email_package,
     is_teacher_smtp_configured,
+    send_teacher_manager_report_email,
     send_teacher_reminder_email,
 )
 
@@ -300,6 +303,135 @@ async def send_teacher_reminder_email_route(
         return await send_teacher_reminder_email(
             payload,
             teacher_key=teacher_key,
+            snapshot_job_id=resolved_job_id,
+            expected_preview_digest=str(preview_digest or ""),
+            confirm_send=confirm_send_flag,
+            confirm_duplicate=confirm_dup_flag,
+            audit_repo=container.audit_repo,
+            **smtp_cfg,
+        )
+    except TeacherReminderEmailError as exc:
+        raise public_error(exc.status_code, exc.code, exc.args[0]) from exc
+
+
+@router.post("/api/teachers/manager-email/preview", dependencies=[Depends(require_operator)])
+async def preview_teacher_manager_email(
+    recipient_mode: str = Body(default="trial", embed=True),
+    only_issues: bool = Body(default=True, embed=True),
+    snapshot_job_id: int | None = Body(default=None, embed=True),
+    recipients: list[str] | None = Body(default=None, embed=True),
+    container: AppContainer = Depends(get_container),
+):
+    if hasattr(recipient_mode, "default"):
+        recipient_mode = "trial"
+    if hasattr(only_issues, "default"):
+        only_issues = True
+    if hasattr(snapshot_job_id, "default"):
+        snapshot_job_id = None
+    if hasattr(recipients, "default"):
+        recipients = None
+
+    resolved_job_id, payload = await _load_snapshot_for_email(container, snapshot_job_id)
+    try:
+        package = build_teacher_manager_report_email_package(
+            payload,
+            recipient_mode=str(recipient_mode or "trial"),
+            requested_recipients=recipients,
+            only_issues=bool(only_issues),
+            snapshot_job_id=resolved_job_id,
+        )
+    except TeacherReminderEmailError as exc:
+        raise public_error(exc.status_code, exc.code, exc.args[0]) from exc
+
+    smtp_cfg = _smtp_settings_kwargs(container)
+    smtp_ready = is_teacher_smtp_configured(
+        smtp_host=smtp_cfg["smtp_host"],
+        smtp_username=smtp_cfg["smtp_username"],
+        smtp_password=smtp_cfg["smtp_password"],
+        smtp_from=smtp_cfg["smtp_from"],
+    )
+
+    target_id = f"teacher_mgr:{package['recipient_mode']}"
+    recent_audits = await container.audit_repo.list_recent_smtp_send_audits(
+        target_id,
+        recipients_sha256=package["recipients_sha256"],
+        action_type=TEACHER_MANAGER_EMAIL_ACTION_TYPE,
+        limit=10,
+    )
+    last_sent_at = None
+    duplicate_recent = False
+    for audit in recent_audits:
+        if str(audit.get("outcome") or "").upper() == "VERIFIED":
+            last_sent_at = audit.get("completed_at") or audit.get("created_at")
+            break
+    if recent_audits:
+        from core.time_utils import now_utc, parse_timestamp
+
+        for audit in recent_audits:
+            outcome = str(audit.get("outcome") or "").upper()
+            if outcome in {"VERIFIED", "INTENT_RECORDED", "UNKNOWN"} or (
+                outcome == "FAILED_AFTER_WRITE"
+                and isinstance(audit.get("after_state"), dict)
+                and bool(audit["after_state"].get("accepted_recipients"))
+            ):
+                ts = parse_timestamp(audit.get("completed_at") or audit.get("created_at"))
+                if ts is not None and (now_utc() - ts).total_seconds() <= TEACHER_EMAIL_DUPLICATE_WINDOW_SECONDS:
+                    duplicate_recent = True
+                    break
+
+    return {
+        "ok": True,
+        "smtp_ready": smtp_ready,
+        "duplicate_recent": duplicate_recent,
+        "last_sent_at": last_sent_at,
+        "recipient_mode": package["recipient_mode"],
+        "recipients": package["recipients"],
+        "only_issues": package["only_issues"],
+        "snapshot_job_id": package["snapshot_job_id"],
+        "generated_at": package["generated_at"],
+        "filename": package["filename"],
+        "subject": package["subject"],
+        "kpis": package["kpis"],
+        "teacher_row_count": package["teacher_row_count"],
+        "issue_class_count": package["issue_class_count"],
+        "clean_teacher_count": package["clean_teacher_count"],
+        "preview_rows": package["preview_rows"],
+        "preview_digest": package["preview_digest"],
+        "gmail_compose_url": package["gmail_compose_url"],
+        "mailto_url": package["mailto_url"],
+    }
+
+
+@router.post("/api/teachers/manager-email/send", dependencies=[Depends(require_operator)])
+async def send_teacher_manager_email_route(
+    recipient_mode: str = Body(default="trial", embed=True),
+    only_issues: bool = Body(default=True, embed=True),
+    preview_digest: str = Body(..., embed=True),
+    confirm_send: bool = Body(default=False, embed=True),
+    confirm_duplicate: bool = Body(default=False, embed=True),
+    snapshot_job_id: int | None = Body(default=None, embed=True),
+    recipients: list[str] | None = Body(default=None, embed=True),
+    container: AppContainer = Depends(get_container),
+):
+    if hasattr(recipient_mode, "default"):
+        recipient_mode = "trial"
+    if hasattr(only_issues, "default"):
+        only_issues = True
+    if hasattr(snapshot_job_id, "default"):
+        snapshot_job_id = None
+    if hasattr(recipients, "default"):
+        recipients = None
+    confirm_send_flag = False if hasattr(confirm_send, "default") else bool(confirm_send)
+    confirm_dup_flag = False if hasattr(confirm_duplicate, "default") else bool(confirm_duplicate)
+    resolved_job_id, payload = await _load_snapshot_for_email(container, snapshot_job_id)
+
+    smtp_cfg = _smtp_settings_kwargs(container)
+    try:
+        return await send_teacher_manager_report_email(
+            payload,
+            recipient_mode=str(recipient_mode or "trial"),
+            requested_recipients=recipients,
+            only_issues=bool(only_issues),
             snapshot_job_id=resolved_job_id,
             expected_preview_digest=str(preview_digest or ""),
             confirm_send=confirm_send_flag,

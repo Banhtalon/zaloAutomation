@@ -124,7 +124,8 @@ invariants = {
     and 'aria-label="Làm mới danh sách lớp tạm ẩn"' in template_source
     and 'aria-label="Làm mới lịch sử nộp Form"' in template_source
     and 'aria-label="Làm mới dữ liệu Lớp Hôm Nay"' in template_source
-    and 'aria-label="Đóng hộp thoại gửi mail nhắc giáo viên"' in template_source,
+    and 'aria-label="Đóng hộp thoại gửi mail nhắc giáo viên"' in template_source
+    and 'aria-label="Đóng hộp thoại gửi báo cáo GV cho Quản lý"' in template_source,
     "fixed-safe-area": template_source.count("safe-area-modal") >= 2
     and "safe-area-inset-top" in app_css
     and "viewport-fit=cover" in index_template,

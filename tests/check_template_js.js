@@ -80,11 +80,16 @@ const requiredIds = [
   'teachers-view-gv-btn', 'teachers-view-class-btn',
   'teachers-filter-teacher', 'teachers-filter-block', 'teachers-filter-issue',
   'teachers-only-issues-checkbox', 'teachers-search-input',
-  'teachers-updated-at', 'teachers-sync-btn', 'teachers-sync-banner',
+  'teachers-updated-at', 'teachers-manager-email-btn', 'teachers-sync-btn', 'teachers-sync-banner',
   'teachers-table', 'teachers-thead', 'teachers-tbody',
   'teacherEmailModal', 'teacher-email-recipient', 'teacher-email-subject',
   'teacher-email-preview-body', 'teacher-email-duplicate-wrap',
   'teacher-email-confirm-duplicate', 'teacher-email-status-note', 'teacher-email-send-btn',
+  'teacherManagerEmailModal', 'teacher-mgr-email-mode', 'teacher-mgr-only-issues',
+  'teacher-mgr-email-recipients', 'teacher-mgr-email-subject', 'teacher-mgr-email-attachment',
+  'teacher-mgr-email-summary', 'teacher-mgr-email-preview-body',
+  'teacher-mgr-email-duplicate-wrap', 'teacher-mgr-email-confirm-duplicate',
+  'teacher-mgr-email-status-note', 'teacher-mgr-email-send-btn',
 ];
 for (const id of requiredIds) {
   if (!new RegExp(`id=["']${id}["']`).test(templates)) {
@@ -4420,6 +4425,7 @@ async function checkTwoButtonWeeklyWorkflow() {
 async function checkTeachersReportPageWorkflow() {
   const requests = [];
   let sendAttempt = 0;
+  let mgrSendAttempt = 0;
   const overviewPayload = {
     has_snapshot: true,
     snapshot_job_id: 301,
@@ -4577,6 +4583,59 @@ async function checkTeachersReportPageWorkflow() {
       }
       return { ok: true, status: 200, json: async () => ({ ok: true, delivery_status: 'SENT_SMTP', message: 'Đã gửi.' }) };
     }
+    if (url === '/api/teachers/manager-email/preview' && method === 'POST') {
+      const parsed = JSON.parse(opts.body || '{}');
+      const mode = parsed.recipient_mode === 'official' ? 'official' : 'trial';
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          smtp_ready: true,
+          duplicate_recent: false,
+          recipient_mode: mode,
+          recipients: mode === 'official'
+            ? ['quangda@mindx.net.vn', 'tuanpa@mindx.com.vn']
+            : ['quangda@mindx.net.vn'],
+          only_issues: Boolean(parsed.only_issues),
+          snapshot_job_id: 301,
+          filename: mode === 'official' ? 'Bao_Cao_Cong_Viec_GV_20261128.csv' : 'Bao_Cao_Cong_Viec_GV_20261128_THU_NGHIEM.csv',
+          subject: '[MindX Ops] Báo cáo công việc Giáo viên',
+          kpis: overviewPayload.kpis,
+          teacher_row_count: 1,
+          issue_class_count: 1,
+          clean_teacher_count: 1,
+          preview_rows: [
+            {
+              teacher_key: 'alpha_gv',
+              teacher_name: 'Nguyen Van Alpha',
+              total_classes: 1,
+              att_summary_issues_classes: 1,
+              missing_lms_comments_classes: 1,
+              missing_zalo_classes: 0,
+              btvn_ungraded_total: 3,
+              checkpoint_ungraded_total: 1,
+              spck_teaching_total: 0,
+              urgent: true,
+              issue_class_codes: ['VT-C-JSA01'],
+            },
+          ],
+          preview_digest: `mgr_digest_${mode}`,
+          gmail_compose_url: 'https://mail.google.com/mail/?view=cm',
+        }),
+      };
+    }
+    if (url === '/api/teachers/manager-email/send' && method === 'POST') {
+      mgrSendAttempt += 1;
+      if (mgrSendAttempt === 1) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ detail: { code: 'DUPLICATE_EMAIL_SEND', message: 'Báo cáo Quản lý vừa gửi.' } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, delivery_status: 'SENT_SMTP', message: 'Đã gửi Quản lý.' }) };
+    }
     if (url.startsWith('/api/jobs/')) {
       return { ok: true, status: 200, json: async () => ({ id: 801, job_type: 'TEACHER_OPS_SYNC', status: 'RUNNING', progress: 40 }) };
     }
@@ -4637,7 +4696,43 @@ async function checkTeachersReportPageWorkflow() {
     'closeTeacherEmailModal must hide modal',
   );
 
-  // 7. Manual sync button posts /api/teachers/sync and tracks job
+  // 7. Manager summary email modal: open (trial) -> switch official -> duplicate 409 -> confirm duplicate -> close
+  await vm.runInContext('openTeacherManagerEmailModal()', harness.context);
+  assertFrontend(
+    !harness.elements.get('teacherManagerEmailModal').classList.contains('hidden'),
+    'openTeacherManagerEmailModal must show manager modal',
+  );
+  assertFrontend(
+    harness.elements.get('teacher-mgr-email-recipients').textContent === 'quangda@mindx.net.vn',
+    'default manager email mode must be trial (Owner)',
+  );
+  harness.context.document.getElementById('teacher-mgr-email-mode').value = 'official';
+  await vm.runInContext('refreshTeacherManagerEmailPreview()', harness.context);
+  assertFrontend(
+    harness.elements.get('teacher-mgr-email-recipients').textContent.includes('tuanpa@mindx.com.vn'),
+    'switching to official mode must preview official manager allowlist',
+  );
+  await vm.runInContext('confirmSendTeacherManagerEmail()', harness.context);
+  assertFrontend(
+    !harness.elements.get('teacher-mgr-email-duplicate-wrap').classList.contains('hidden'),
+    'manager email DUPLICATE_EMAIL_SEND 409 must unhide duplicate confirmation checkbox',
+  );
+  harness.context.document.getElementById('teacher-mgr-email-confirm-duplicate').checked = true;
+  await vm.runInContext('confirmSendTeacherManagerEmail()', harness.context);
+  const mgrSendReqs = requests.filter(r => r.url === '/api/teachers/manager-email/send');
+  assertFrontend(
+    mgrSendReqs.length === 2
+      && JSON.parse(mgrSendReqs[1].body).recipient_mode === 'official'
+      && JSON.parse(mgrSendReqs[1].body).confirm_duplicate === true,
+    'second confirmSendTeacherManagerEmail must send official + confirm_duplicate=true',
+  );
+  vm.runInContext('closeTeacherManagerEmailModal()', harness.context);
+  assertFrontend(
+    harness.elements.get('teacherManagerEmailModal').classList.contains('hidden'),
+    'closeTeacherManagerEmailModal must hide manager modal',
+  );
+
+  // 8. Manual sync button posts /api/teachers/sync and tracks job
   vm.runInContext('currentJobActive = false; stopJobPolling();', harness.context);
   await vm.runInContext('triggerTeachersSync()', harness.context);
   assertFrontend(

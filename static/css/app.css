@@ -1065,12 +1065,14 @@ input::placeholder {
 }
 
 #lmsModal,
-#teacherEmailModal {
+#teacherEmailModal,
+#teacherManagerEmailModal {
     background: rgba(2, 6, 23, 0.62) !important;
 }
 
 #lmsModal > .modal-card,
-#teacherEmailModal > .modal-card {
+#teacherEmailModal > .modal-card,
+#teacherManagerEmailModal > .modal-card {
     background: #FFFFFF !important;
     border: 2px solid #64748B !important;
     border-bottom: 5px solid #334155 !important;

@@ -8,12 +8,17 @@ from unittest.mock import patch
 
 from db import database as db_module
 from repositories.audit_repository import AuditRepository
-from services.report_email_service import MANAGER_EMAIL_ALLOWLIST
+from services.report_email_service import MANAGER_EMAIL_ALLOWLIST, OWNER_TRIAL_EMAIL
 from services.teacher_reminder_email_service import (
     TEACHER_EMAIL_ACTION_TYPE,
+    TEACHER_MANAGER_EMAIL_ACTION_TYPE,
     TeacherReminderEmailError,
+    build_teacher_manager_csv,
+    build_teacher_manager_report_email_package,
     build_teacher_reminder_email_package,
     is_teacher_smtp_configured,
+    resolve_teacher_manager_recipients,
+    send_teacher_manager_report_email,
     send_teacher_reminder_email,
 )
 
@@ -27,37 +32,89 @@ def _sample_report_payload() -> dict:
             {
                 "teacher_key": "alpha.gv@mindx.net.vn",
                 "teacher_name": "Nguyen Van Alpha",
+                "username": "alpha.gv",
+                "blocks": ["CODING"],
                 "email": "alpha.gv@mindx.net.vn",
                 "email_verified_from_lms": True,
+                "total_classes": 1,
                 "class_count": 1,
                 "classes_with_issues": 1,
+                "att_summary_issues_classes": 1,
+                "missing_lms_comments_classes": 1,
+                "missing_zalo_classes": 0,
+                "btvn_ungraded_total": 3,
+                "checkpoint_ungraded_total": 1,
+                "spck_issues_total": 0,
+                "s14_missing_letters_total": 0,
+                "teaching_issues_classes": 0,
+                "total_issue_score": 28,
+                "has_issues": True,
                 "total_issues": 2,
             },
             {
                 "teacher_key": "beta.gv@gmail.com",
                 "teacher_name": "Tran Thi Beta",
+                "username": "beta.gv",
+                "blocks": ["ROBOTICS"],
                 "email": "beta.gv@gmail.com",
                 "email_verified_from_lms": True,
+                "total_classes": 1,
                 "class_count": 1,
                 "classes_with_issues": 1,
+                "att_summary_issues_classes": 0,
+                "missing_lms_comments_classes": 0,
+                "missing_zalo_classes": 0,
+                "btvn_ungraded_total": 0,
+                "checkpoint_ungraded_total": 0,
+                "spck_issues_total": 1,
+                "s14_missing_letters_total": 1,
+                "teaching_issues_classes": 0,
+                "total_issue_score": 6,
+                "has_issues": True,
                 "total_issues": 1,
             },
             {
                 "teacher_key": "noemail.gv",
                 "teacher_name": "Le Khong Email",
+                "username": "noemail.gv",
+                "blocks": ["CODING"],
                 "email": "",
                 "email_verified_from_lms": False,
+                "total_classes": 1,
                 "class_count": 1,
                 "classes_with_issues": 1,
+                "att_summary_issues_classes": 0,
+                "missing_lms_comments_classes": 0,
+                "missing_zalo_classes": 1,
+                "btvn_ungraded_total": 0,
+                "checkpoint_ungraded_total": 0,
+                "spck_issues_total": 0,
+                "s14_missing_letters_total": 0,
+                "teaching_issues_classes": 0,
+                "total_issue_score": 10,
+                "has_issues": True,
                 "total_issues": 1,
             },
             {
                 "teacher_key": "clean.gv@mindx.com.vn",
                 "teacher_name": "Pham Hoan Thanh",
+                "username": "clean.gv",
+                "blocks": ["CODING"],
                 "email": "clean.gv@mindx.com.vn",
                 "email_verified_from_lms": True,
+                "total_classes": 1,
                 "class_count": 1,
                 "classes_with_issues": 0,
+                "att_summary_issues_classes": 0,
+                "missing_lms_comments_classes": 0,
+                "missing_zalo_classes": 0,
+                "btvn_ungraded_total": 0,
+                "checkpoint_ungraded_total": 0,
+                "spck_issues_total": 0,
+                "s14_missing_letters_total": 0,
+                "teaching_issues_classes": 0,
+                "total_issue_score": 0,
+                "has_issues": False,
                 "total_issues": 0,
             },
         ],
@@ -376,6 +433,313 @@ class TeacherReminderEmailTests(unittest.IsolatedAsyncioTestCase):
             action_type=TEACHER_EMAIL_ACTION_TYPE,
         )
         self.assertEqual(len(audits), 3)
+
+    def test_manager_email_allowlist_modes_html_polish_and_csv_sanitization(self) -> None:
+        mode_trial, rec_trial = resolve_teacher_manager_recipients("trial")
+        self.assertEqual(mode_trial, "trial")
+        self.assertEqual(rec_trial, [OWNER_TRIAL_EMAIL])
+
+        mode_off, rec_off = resolve_teacher_manager_recipients("official")
+        self.assertEqual(mode_off, "official")
+        self.assertEqual(rec_off, list(MANAGER_EMAIL_ALLOWLIST))
+
+        with self.assertRaises(TeacherReminderEmailError) as bad_mode:
+            resolve_teacher_manager_recipients("unknown")
+        self.assertEqual(bad_mode.exception.status_code, 422)
+        self.assertEqual(bad_mode.exception.code, "INVALID_RECIPIENT_MODE")
+
+        with self.assertRaises(TeacherReminderEmailError) as unauth_rec:
+            resolve_teacher_manager_recipients("official", ["attacker@evil.example"])
+        self.assertEqual(unauth_rec.exception.status_code, 422)
+        self.assertEqual(unauth_rec.exception.code, "UNAUTHORIZED_EMAIL_RECIPIENT")
+
+        # Trial mode MUST block sending to non-owner official manager
+        with self.assertRaises(TeacherReminderEmailError) as trial_non_owner:
+            resolve_teacher_manager_recipients("trial", [MANAGER_EMAIL_ALLOWLIST[-1]])
+        self.assertEqual(trial_non_owner.exception.status_code, 422)
+        self.assertEqual(trial_non_owner.exception.code, "UNAUTHORIZED_EMAIL_RECIPIENT")
+
+        # Blank-only requested_recipients MUST raise 422 instead of silently downgrading official
+        with self.assertRaises(TeacherReminderEmailError) as blank_rec:
+            resolve_teacher_manager_recipients("official", ["", "   "])
+        self.assertEqual(blank_rec.exception.status_code, 422)
+        self.assertEqual(blank_rec.exception.code, "INVALID_EMAIL_RECIPIENTS")
+
+        payload = _sample_report_payload()
+        payload["kpis"]["s14_letter_issues_total"] = 2
+        payload["classes"][0]["lms_url"] = "javascript:alert(1)"
+        pkg = build_teacher_manager_report_email_package(
+            payload,
+            recipient_mode="official",
+            only_issues=True,
+            snapshot_job_id=505,
+        )
+        # Reversed official recipients MUST produce identical recipients_sha256 & preview_digest
+        pkg_reversed = build_teacher_manager_report_email_package(
+            payload,
+            recipient_mode="official",
+            requested_recipients=list(reversed(MANAGER_EMAIL_ALLOWLIST)),
+            only_issues=True,
+            snapshot_job_id=505,
+        )
+        self.assertEqual(pkg["recipients_sha256"], pkg_reversed["recipients_sha256"])
+        self.assertEqual(pkg["preview_digest"], pkg_reversed["preview_digest"])
+        self.assertEqual(pkg["recipients"], list(MANAGER_EMAIL_ALLOWLIST))
+        self.assertEqual(pkg["teacher_row_count"], 3)
+        self.assertEqual(pkg["clean_teacher_count"], 1)
+        self.assertEqual(pkg["filename"], "Bao_Cao_Cong_Viec_GV_20261128.csv")
+        # Visual Zalo-grade HTML polish assertions + s14_letter_issues_total + safe URL scheme
+        html_out = pkg["html_body"]
+        self.assertIn("<colgroup>", html_out)
+        self.assertIn("#0f172a", html_out)
+        self.assertIn("#fff5f5", html_out)
+        self.assertIn('id="group-ops-urgent"', html_out)
+        self.assertIn('id="group-grading-spck"', html_out)
+        self.assertIn('id="group-clean-teachers"', html_out)
+        self.assertIn('id="group-classes-detail"', html_out)
+        self.assertIn("SPCK &amp; Teaching: 2", html_out)
+        self.assertNotIn("javascript:alert", html_out)
+        self.assertIn("check_nhanxet.php?instructor=", html_out)
+        self.assertIn("Pham Hoan Thanh", html_out)
+
+        # CSV formula injection safety
+        csv_out = build_teacher_manager_csv(
+            [
+                {
+                    "teacher_key": "x",
+                    "teacher_name": "=CMD|' /C calc'!A0",
+                    "username": "+evil",
+                    "blocks": ["CODING"],
+                    "total_classes": 1,
+                    "has_issues": True,
+                }
+            ],
+            [],
+            only_issues=True,
+        )
+        self.assertTrue(csv_out.startswith("\ufeff"))
+        self.assertIn("'=CMD|", csv_out)
+        self.assertIn("'+evil", csv_out)
+
+        # Clean campus report shows green banner
+        clean_payload = {
+            "kind": "teacher_ops_report",
+            "generated_at": "2026-11-28T10:00:00+07:00",
+            "kpis": {"total_teachers": 1, "teachers_with_issues": 0, "total_classes": 1},
+            "teachers": [payload["teachers"][3]],
+            "classes": [payload["classes"][3]],
+        }
+        clean_pkg = build_teacher_manager_report_email_package(
+            clean_payload, recipient_mode="trial", only_issues=True, snapshot_job_id=506
+        )
+        self.assertIn("[THỬ NGHIỆM]", clean_pkg["subject"])
+        self.assertIn("100% giáo viên đã hoàn thành đầy đủ", clean_pkg["html_body"])
+
+    async def test_send_manager_email_confirm_digest_csv_duplicate_partial_refusal_and_redaction(self) -> None:
+        payload = _sample_report_payload()
+        pkg = build_teacher_manager_report_email_package(
+            payload, recipient_mode="official", only_issues=True, snapshot_job_id=601
+        )
+
+        # confirm_send=False -> 400
+        with self.assertRaises(TeacherReminderEmailError) as no_confirm:
+            await send_teacher_manager_report_email(
+                payload,
+                recipient_mode="official",
+                only_issues=True,
+                snapshot_job_id=601,
+                expected_preview_digest=pkg["preview_digest"],
+                confirm_send=False,
+                audit_repo=self.audit_repo,
+            )
+        self.assertEqual(no_confirm.exception.status_code, 400)
+
+        # Wrong digest -> 409
+        with self.assertRaises(TeacherReminderEmailError) as bad_digest:
+            await send_teacher_manager_report_email(
+                payload,
+                recipient_mode="official",
+                only_issues=True,
+                snapshot_job_id=601,
+                expected_preview_digest="f" * 64,
+                confirm_send=True,
+                audit_repo=self.audit_repo,
+            )
+        self.assertEqual(bad_digest.exception.status_code, 409)
+
+        # Isolated mode -> DRY_RUN_PREVIEW, 0 SMTP calls
+        with (
+            patch.dict(os.environ, {"ZALO_QUALITY_ISOLATED": "1"}),
+            patch("services.teacher_reminder_email_service._deliver_smtp_message") as deliver_mock,
+        ):
+            dry = await send_teacher_manager_report_email(
+                payload,
+                recipient_mode="official",
+                only_issues=True,
+                snapshot_job_id=601,
+                expected_preview_digest=pkg["preview_digest"],
+                confirm_send=True,
+                smtp_host="smtp.gmail.com",
+                smtp_username="sender@mindx.net.vn",
+                smtp_password="secret",
+                smtp_from="sender@mindx.net.vn",
+                audit_repo=self.audit_repo,
+            )
+        deliver_mock.assert_not_called()
+        self.assertEqual(dry["delivery_status"], "DRY_RUN_PREVIEW")
+
+        # Verified send attaches CSV + duplicate guard + zero raw manager email in logs
+        captured_messages = []
+        logged_calls: list[tuple] = []
+
+        def _fake_deliver(**kwargs):
+            captured_messages.append(kwargs["message"])
+            return {}
+
+        with (
+            patch.dict(os.environ, {"ZALO_QUALITY_ISOLATED": "0"}),
+            patch("services.teacher_reminder_email_service._deliver_smtp_message", side_effect=_fake_deliver),
+            patch("services.teacher_reminder_email_service.log_message", side_effect=lambda *a, **kw: logged_calls.append((a, kw))),
+        ):
+            sent = await send_teacher_manager_report_email(
+                payload,
+                recipient_mode="official",
+                only_issues=True,
+                snapshot_job_id=601,
+                expected_preview_digest=pkg["preview_digest"],
+                confirm_send=True,
+                smtp_host="smtp.gmail.com",
+                smtp_username="sender@mindx.net.vn",
+                smtp_password="secret",
+                smtp_from="sender@mindx.net.vn",
+                audit_repo=self.audit_repo,
+            )
+            self.assertEqual(sent["delivery_status"], "SENT_SMTP")
+            self.assertEqual(await self.audit_repo.count_unresolved(), 0)
+            self.assertEqual(len(captured_messages), 1)
+            attachments = list(captured_messages[0].iter_attachments())
+            self.assertEqual(len(attachments), 1)
+            self.assertEqual(attachments[0].get_filename(), pkg["filename"])
+
+            # Duplicate within 300s -> 409
+            with self.assertRaises(TeacherReminderEmailError) as dup:
+                await send_teacher_manager_report_email(
+                    payload,
+                    recipient_mode="official",
+                    only_issues=True,
+                    snapshot_job_id=601,
+                    expected_preview_digest=pkg["preview_digest"],
+                    confirm_send=True,
+                    confirm_duplicate=False,
+                    smtp_host="smtp.gmail.com",
+                    smtp_username="sender@mindx.net.vn",
+                    smtp_password="secret",
+                    smtp_from="sender@mindx.net.vn",
+                    audit_repo=self.audit_repo,
+                )
+            self.assertEqual(dup.exception.code, "DUPLICATE_EMAIL_SEND")
+
+            # Partial refusal records hashed accepted_recipients (0 raw emails in after_state)
+            with patch(
+                "services.teacher_reminder_email_service._deliver_smtp_message",
+                return_value={MANAGER_EMAIL_ALLOWLIST[-1]: (550, b"Refused")},
+            ):
+                with self.assertRaises(TeacherReminderEmailError) as partial_err:
+                    await send_teacher_manager_report_email(
+                        payload,
+                        recipient_mode="official",
+                        only_issues=True,
+                        snapshot_job_id=601,
+                        expected_preview_digest=pkg["preview_digest"],
+                        confirm_send=True,
+                        confirm_duplicate=True,
+                        smtp_host="smtp.gmail.com",
+                        smtp_username="sender@mindx.net.vn",
+                        smtp_password="secret",
+                        smtp_from="sender@mindx.net.vn",
+                        audit_repo=self.audit_repo,
+                    )
+            self.assertEqual(partial_err.exception.code, "SMTP_RECIPIENT_REFUSED")
+            self.assertEqual(partial_err.exception.extra["outcome"], "FAILED_AFTER_WRITE")
+            self.assertEqual(await self.audit_repo.count_unresolved(), 0)
+
+            # All recipients refused -> FAILED_BEFORE_WRITE
+            with patch(
+                "services.teacher_reminder_email_service._deliver_smtp_message",
+                return_value={r: (550, b"Refused") for r in MANAGER_EMAIL_ALLOWLIST},
+            ):
+                with self.assertRaises(TeacherReminderEmailError) as all_refused:
+                    await send_teacher_manager_report_email(
+                        payload,
+                        recipient_mode="official",
+                        only_issues=True,
+                        snapshot_job_id=601,
+                        expected_preview_digest=pkg["preview_digest"],
+                        confirm_send=True,
+                        confirm_duplicate=True,
+                        smtp_host="smtp.gmail.com",
+                        smtp_username="sender@mindx.net.vn",
+                        smtp_password="secret",
+                        smtp_from="sender@mindx.net.vn",
+                        audit_repo=self.audit_repo,
+                    )
+            self.assertEqual(all_refused.exception.extra["outcome"], "FAILED_BEFORE_WRITE")
+            self.assertEqual(await self.audit_repo.count_unresolved(), 0)
+
+            # Before-write SMTP exception -> FAILED_BEFORE_WRITE
+            before_err = RuntimeError("auth fail")
+            setattr(before_err, "_smtp_before_write", True)
+            with patch("services.teacher_reminder_email_service._deliver_smtp_message", side_effect=before_err):
+                with self.assertRaises(TeacherReminderEmailError) as bw_err:
+                    await send_teacher_manager_report_email(
+                        payload,
+                        recipient_mode="official",
+                        only_issues=True,
+                        snapshot_job_id=601,
+                        expected_preview_digest=pkg["preview_digest"],
+                        confirm_send=True,
+                        confirm_duplicate=True,
+                        smtp_host="smtp.gmail.com",
+                        smtp_username="sender@mindx.net.vn",
+                        smtp_password="secret",
+                        smtp_from="sender@mindx.net.vn",
+                        audit_repo=self.audit_repo,
+                    )
+            self.assertEqual(bw_err.exception.extra["outcome"], "FAILED_BEFORE_WRITE")
+            self.assertEqual(await self.audit_repo.count_unresolved(), 0)
+
+            # Mid-transfer unknown exception -> UNKNOWN
+            with patch("services.teacher_reminder_email_service._deliver_smtp_message", side_effect=TimeoutError("reset")):
+                with self.assertRaises(TeacherReminderEmailError) as unk_err:
+                    await send_teacher_manager_report_email(
+                        payload,
+                        recipient_mode="official",
+                        only_issues=True,
+                        snapshot_job_id=601,
+                        expected_preview_digest=pkg["preview_digest"],
+                        confirm_send=True,
+                        confirm_duplicate=True,
+                        smtp_host="smtp.gmail.com",
+                        smtp_username="sender@mindx.net.vn",
+                        smtp_password="secret",
+                        smtp_from="sender@mindx.net.vn",
+                        audit_repo=self.audit_repo,
+                    )
+            self.assertEqual(unk_err.exception.extra["outcome"], "UNKNOWN")
+
+        # Verify zero raw manager emails in logs or audit after_state
+        for args, kwargs in logged_calls:
+            for mgr_email in MANAGER_EMAIL_ALLOWLIST:
+                self.assertNotIn(mgr_email, str(args))
+                self.assertNotIn(mgr_email, str(kwargs))
+        mgr_audits = await self.audit_repo.list_recent_smtp_send_audits(
+            "teacher_mgr:official",
+            action_type=TEACHER_MANAGER_EMAIL_ACTION_TYPE,
+        )
+        self.assertEqual(len(mgr_audits), 5)
+        for audit in mgr_audits:
+            for mgr_email in MANAGER_EMAIL_ALLOWLIST:
+                self.assertNotIn(mgr_email, str(audit.get("after_state")))
 
 
 if __name__ == "__main__":

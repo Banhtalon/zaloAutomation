@@ -4,6 +4,22 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-08] — Bổ sung `Gửi Mail Quản lý` trên trang `Báo cáo GV` (Email HTML chuẩn Zalo + đính kèm CSV) (`DEC-062`)
+
+- **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only **`Neon XHigh`** (`gemini-4-neon-xhigh`, `@verifier-mgr`, `#8`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]` sau khi xử lý triệt để 3 P1 và 2 P2 từ vòng `#6`).
+- **Trình dựng Email Quản lý chuẩn Zalo & Gửi SMTP có kiểm toán (`services/teacher_reminder_email_service.py`, `api/teacher_report_routes.py`)**:
+  - **Thiết kế HTML đồng bộ trang Zalo (`_build_teacher_manager_email_html` & nâng cấp `_build_teacher_email_html`)**: Khung tóm tắt đầu thư `border-left:4px solid #0f172a` kèm thẻ pill màu bấm nhảy nhanh (`#group-ops-urgent`, `#group-grading-spck`, `#group-classes-detail`, `#group-clean-teachers`, đọc đúng `s14_letter_issues_total`), nút CTA mở thẳng MindX LMS & Teaching BCNB, Bảng 1 **10 cột `<colgroup>`** phân nhóm ưu tiên (dòng nền đỏ nhạt `#fff5f5` + viền trái đỏ cho GV tồn ĐD/TK/NX, pill số màu theo mức, link `?instructor=` trên tên GV), khung xanh liệt kê GV hoàn thành đủ, Bảng 2 chi tiết từng lớp kèm nút mở nhanh LMS/Teaching (kiểm tra scheme `http(s)://` qua `_safe_http_url`), và tệp CSV đính kèm `Bao_Cao_Cong_Viec_GV_YYYYMMDD*.csv` (UTF-8-BOM, `params={"charset": "utf-8"}`, chống formula injection qua `sanitize_csv_cell`, sắp xếp đồng bộ Bảng 1, `0` PII học viên).
+  - **Bảo mật Allowlist & Kiểm toán nguyên tử**: Tái sử dụng chỉ-đọc `MANAGER_EMAIL_ALLOWLIST` / `OWNER_TRIAL_EMAIL` từ `services/report_email_service.py` (không sửa file gốc); hỗ trợ 2 chế độ `trial` (khóa chặt chỉ `OWNER_TRIAL_EMAIL`) và `official` (nhóm Quản lý allowlist), từ chối danh sách rỗng/ngoài allowlist (`422`), chuẩn hóa `sorted(...)` cho `recipients_sha256` & `preview_digest` chống vượt rào chống trùng `300s`, dựng `EmailMessage` & kiểm tra cổng SMTP trước `begin_smtp_send_intent` (`TEACHER_MANAGER_REPORT_EMAIL_SMTP_SEND`), phân tách `FAILED_BEFORE_WRITE` (từ chối toàn bộ/lỗi trước ghi) với `FAILED_AFTER_WRITE` (từ chối một phần, băm `accepted_recipients` không lộ email thô trong `after_state`/log) và cô lập `DRY_RUN_PREVIEW` khi `ZALO_QUALITY_ISOLATED=1`.
+  - **API RBAC**: Thêm `POST /api/teachers/manager-email/preview` và `POST /api/teachers/manager-email/send` (`require_operator`, `0` rò rỉ `str(exc)`).
+- **Giao diện trang `Báo cáo GV` (`templates/partials/teachers.html`, `templates/partials/teacher_email_modal.html`, `static/js/teachers.js`, `static/css/app.css`)**:
+  - Thêm nút **`Gửi Mail Quản lý`** (`#teachers-manager-email-btn`) cạnh nút `Cập nhật` và hộp thoại xem trước `#teacherManagerEmailModal` (`safe-area-modal`, chọn chế độ `Thử nghiệm (Owner)` / `Chính thức (Quản lý)`, tùy chọn `Chỉ liệt kê GV có tồn`, bảng xem trước DOM-only `0 innerHTML`, khóa race-condition theo `teachersManagerEmailSeq` khi đổi chế độ hoặc đóng hộp thoại, tích xác nhận gửi lại khi gặp cảnh báo trùng `300s`).
+- **Bằng chứng kiểm chứng (`[FULL GATE]`)**:
+  - Bộ test mở rộng: `tests/test_teacher_reminder_email.py`, `tests/test_teacher_report_routes.py`, `tests/check_phase3_quality.py`, `tests/check_template_js.js` (bổ sung kịch bản modal Quản lý trong `checkTeachersReportPageWorkflow`).
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`839/839`** regression tests `OK`, branch coverage **`80.6%`**, Ruff `0`, Mypy `0` trên `85` source files, `PHASE 9A QUALITY PASS` `secrets=0`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=9 handlers=61 behavior=16`, `compileall` `exit 0`).
+  - Offline Graphify AST sync (`GRAPHIFY_BACKEND=none`): `4879 nodes, 14876 edges, 193 communities` (`exit 0`).
+
+---
+
 ## [2026-12-08] — Trang `Báo cáo GV` (Tổng hợp công việc Giáo viên LMS & Teaching + Mail nhắc việc SMTP có audit) (`DEC-061`)
 
 - **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`) · Review độc lập Read-Only **`Gemini 4 Carbon (High)`** (`gemini-4-carbon-high`, theo chỉ định của Owner; `@verifier`, `#4`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]` sau khi xử lý triệt để 3 P1 và 1 P2 từ vòng `#2`).
