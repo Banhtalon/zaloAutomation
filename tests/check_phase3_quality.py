@@ -27,11 +27,13 @@ required_files = {
     "templates/partials/sidebar.html",
     "templates/partials/header.html",
     "templates/partials/dashboard.html",
+    "templates/partials/teachers.html",
     "templates/partials/googleform.html",
     "templates/partials/groups.html",
     "templates/partials/specs.html",
     "templates/partials/logs.html",
     "templates/partials/lms_modal.html",
+    "templates/partials/teacher_email_modal.html",
     "templates/partials/image_modal.html",
     "static/css/app.css",
     "static/js/tailwind-config.js",
@@ -42,6 +44,7 @@ required_files = {
     "static/js/lms.js",
     "static/js/modals.js",
     "static/js/today.js",
+    "static/js/teachers.js",
     "tests/check_template_js.js",
     "requirements-dev.txt",
     "pyproject.toml",
@@ -70,11 +73,13 @@ partial_names = [
     "header.html",
     "dashboard.html",
     "today.html",
+    "teachers.html",
     "googleform.html",
     "groups.html",
     "specs.html",
     "logs.html",
     "lms_modal.html",
+    "teacher_email_modal.html",
     "image_modal.html",
 ]
 template_source = index_template + "\n" + "\n".join(
@@ -118,7 +123,8 @@ invariants = {
     and 'aria-label="Đóng ảnh báo cáo"' in template_source
     and 'aria-label="Làm mới danh sách lớp tạm ẩn"' in template_source
     and 'aria-label="Làm mới lịch sử nộp Form"' in template_source
-    and 'aria-label="Làm mới dữ liệu Lớp Hôm Nay"' in template_source,
+    and 'aria-label="Làm mới dữ liệu Lớp Hôm Nay"' in template_source
+    and 'aria-label="Đóng hộp thoại gửi mail nhắc giáo viên"' in template_source,
     "fixed-safe-area": template_source.count("safe-area-modal") >= 2
     and "safe-area-inset-top" in app_css
     and "viewport-fit=cover" in index_template,

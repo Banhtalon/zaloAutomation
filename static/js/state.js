@@ -170,6 +170,11 @@
                 if (typeof loadTodayOverview === 'function') {
                     loadTodayOverview();
                 }
+            } else if (tabId === 'teachers') {
+                headerTitle.innerText = "Báo cáo Công việc Giáo viên";
+                if (typeof loadTeachersOverview === 'function') {
+                    loadTeachersOverview();
+                }
             } else if (tabId === 'groups') {
                 headerTitle.innerText = "Quản lý Cấu hình Nhóm Zalo";
                 fetchGroups();
@@ -438,6 +443,9 @@
             renderZaloWorkflow();
             if (typeof syncTodayActionButtons === 'function') {
                 syncTodayActionButtons();
+            }
+            if (typeof syncTeacherActionButtons === 'function') {
+                syncTeacherActionButtons();
             }
         }
 

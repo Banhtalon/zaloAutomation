@@ -646,6 +646,44 @@ class JobRepository:
                 row = await cursor.fetchone()
         return self._row_to_job(row, include_payload=False) if row else None
 
+    async def get_latest_completed_job_by_type(self, job_type: str) -> dict | None:
+        clean_type = str(job_type or "").strip().upper()
+        if not clean_type:
+            return None
+        async with get_db_connection() as db:
+            async with db.execute(
+                f"""
+                SELECT {self._columns}
+                FROM scan_jobs
+                WHERE job_type = ?
+                  AND status IN ('SUCCESS', 'PARTIAL_SUCCESS')
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (clean_type,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return self._row_to_job(row, include_payload=False) if row else None
+
+    async def get_active_job_by_type(self, job_type: str) -> dict | None:
+        clean_type = str(job_type or "").strip().upper()
+        if not clean_type:
+            return None
+        async with get_db_connection() as db:
+            async with db.execute(
+                f"""
+                SELECT {self._columns}
+                FROM scan_jobs
+                WHERE job_type = ?
+                  AND status IN ('PENDING', 'RUNNING')
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (clean_type,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return self._row_to_job(row, include_payload=False) if row else None
+
     def _row_to_job(self, row, *, include_payload: bool) -> dict:
         heartbeat_age = None
         if row[6]:

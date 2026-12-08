@@ -4,6 +4,29 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-08] — Trang `Báo cáo GV` (Tổng hợp công việc Giáo viên LMS & Teaching + Mail nhắc việc SMTP có audit) (`DEC-061`)
+
+- **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`) · Review độc lập Read-Only **`Gemini 4 Carbon (High)`** (`gemini-4-carbon-high`, theo chỉ định của Owner; `@verifier`, `#4`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]` sau khi xử lý triệt để 3 P1 và 1 P2 từ vòng `#2`).
+- **Backend tổng hợp công việc chỉ-đọc (`services/teacher_ops_service.py`, `repositories/job_repository.py`, `services/job_dispatcher.py`)**:
+  - Bổ sung job `TEACHER_OPS_SYNC` (chỉ-đọc, dùng `exclusive_browser_job` + `persistent_session()`, đóng sạch page trong `finally:`, lưu snapshot 0 PII vào `scan_jobs.results`, giữ nguyên `migrations=[1, 2, 3, 4]`, fail-closed khi `ZALO_QUALITY_ISOLATED=1`).
+  - Quét **8 hạng mục MindX LMS + Teaching** (Hướng 2, **bỏ hoàn toàn học bù tồn — 0 lời gọi `/hocbu.php`**): Điểm danh, Nội dung bài học (B1–13 & xếp hạng Top 1–3 B14 0 PII), Nhận xét LMS từng học viên (phát hiện ô trống `commentByAreas` bên trong), BTVN Coding chưa chấm (`SUBMITTED`/`RE_SUBMITTED`/`RESUBMITTED`, tách riêng `REDO`), Checkpoint chưa chấm, SPCK B12–14 (truy vấn theo từng `classSessionId` chống cắt 20 dòng `DEC-043`, đọc cả `latestData` & `publishedData`, lọc `activeIds`, miễn `PTB`/`CSB`, gom cụm B13–14 LEGO), Thư cuối khóa B14, Dự án SPCK Teaching `> B9` (`/hocsinh.php?get_duan_*`) & Đồng bộ Điểm tổng kết Coding (`/hocsinh.php?get_class_exercises=1`, `get_scores=1`), cùng NX Zalo/LMS 48h (`/check_nhanxet.php` 2 tuần, khử nhiễu PHP `Deprecated: htmlspecialchars()`).
+  - Khắc phục thực tế LMS live trả `class.teachers=[]` / `slot.teachers=[]` bằng cơ chế ghép **Giáo viên dạy chính ưu tiên Teaching**: `/index.php` (`instructor_username`, không bị ghi đè bởi GV dạy thay) → `/check_nhanxet.php` → LMS → fallback `teacherAttendance` (loại trừ Trợ giảng), kèm gắn cờ phát hiện GV dạy thay ở buổi gần nhất và xét `endTime` + sắp xếp `past` theo thời gian (`DEC-045`).
+  - Chuẩn hóa header GraphQL (`authorization: Bearer ...` + `token`), timeout `15s` + kiểm tra `!resp.ok`, bỏ `centres=[]` thành `undefined`, phân trang danh bạ `teachers` tới 500 bản ghi và trích xuất `summary_issue_label` qua `issue_text(...)` (không lộ dict repr).
+- **Mail nhắc việc Giáo viên SMTP có kiểm toán (`services/teacher_reminder_email_service.py`, `repositories/audit_repository.py`, `api/teacher_report_routes.py`, `main.py`)**:
+  - Giữ nguyên tuyệt đối `MANAGER_EMAIL_ALLOWLIST` trong `services/report_email_service.py`.
+  - Địa chỉ người nhận chỉ lấy từ hồ sơ GV đã xác minh trên MindX LMS (`email_verified_from_lms=True`, hỗ trợ `@mindx.net.vn`, `@mindx.com.vn` và GV LMS xác minh dùng `@gmail.com`, tuyệt đối không nhận email tự do từ client).
+  - Bắt buộc quy trình 2 bước **Xem trước (`preview_digest` SHA-256) → Xác nhận gửi (`confirm_send=true`)**, chặn gửi trùng trong `300s` nguyên tử qua `external_action_audit` (`TEACHER_REMINDER_EMAIL_SMTP_SEND`), đóng đủ trạng thái audit (`VERIFIED`/`FAILED_BEFORE_WRITE`/`FAILED_AFTER_WRITE`/`UNKNOWN`), băm mọi `teacher_key` chứa `@` trước khi ghi log cấu trúc và cô lập `DRY_RUN_PREVIEW` khi `ZALO_QUALITY_ISOLATED=1`.
+  - 4 API endpoints chuẩn RBAC (`GET /api/teachers/overview` `require_viewer`; `POST /api/teachers/sync`, `/api/teachers/remind-email/preview`, `/api/teachers/remind-email/send` `require_operator`), 0 rò rỉ `str(exc)`.
+- **Giao diện trang `Báo cáo GV` (`templates/partials/teachers.html`, `templates/partials/teacher_email_modal.html`, `templates/partials/sidebar.html`, `templates/index.html`, `static/js/teachers.js`, `static/js/state.js`, `static/js/jobs.js`, `static/css/app.css`)**:
+  - Bảng gọn, ít chữ với 5 KPI cards, chuyển đổi xem **Theo GV / Theo Lớp**, lọc nhanh theo GV / Khối / Hạng mục / Chỉ có tồn / Tìm kiếm, mở rộng chi tiết từng lớp + link mở nhanh LMS & Teaching.
+  - **Cập nhật thủ công qua nút `Cập nhật`** (tải ngay từ snapshot SQLite mới nhất, 0 `setInterval` tự động), modal xem trước & gửi Mail SMTP 2 bước (`safe-area-modal`), và nút `Zalo` tạm hỗ trợ copy nhanh nội dung nhắc (0 tự động hóa Zalo Web).
+- **Bằng chứng kiểm chứng (`[FULL GATE]`)**:
+  - Bộ test mới & cập nhật: `tests/test_teacher_ops_service.py`, `tests/test_teacher_reminder_email.py`, `tests/test_teacher_report_routes.py`, `tests/check_phase3_quality.py`, `tests/check_template_js.js` (bổ sung test hành vi #16 `checkTeachersReportPageWorkflow`).
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`836`** regression tests `OK`, branch coverage **`80.5%`**, Ruff `0`, Mypy `0` trên `85` source files, `PHASE 9A QUALITY PASS` `secrets=0`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=9 handlers=57 behavior=16`, `compileall` `exit 0`).
+  - Offline Graphify AST sync (`GRAPHIFY_BACKEND=none`): `4852 nodes, 14748 edges, 182 communities` (`exit 0`).
+
+---
+
 ## [2026-12-03] — Tinh gọn luồng Quét hoàn thành tuần còn 2 nút chính (`1. Kế hoạch & Tick LMS` + `2. Quét hoàn thành` thông minh Lần 1 / Lần 2+) (`DEC-060`)
 
 - **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only `Neon XHigh` (`gemini-4-neon-xhigh`, `@verifier`, `#4`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]` sau khi xử lý triệt để 1 P1 week-rollover baseline, 3 P2 và 2 Note từ vòng `#2`).

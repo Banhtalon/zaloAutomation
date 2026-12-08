@@ -1,0 +1,169 @@
+<!-- TAB: BÁO CÁO CÔNG VIỆC GIÁO VIÊN (LMS & TEACHING) -->
+<div id="tab-teachers" class="tab-content hidden shrink-0 flex-col space-y-3" role="tabpanel" aria-labelledby="btn-teachers">
+    <!-- 5 COMPACT KPI CARDS -->
+    <div class="metrics-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 shrink-0">
+        <div class="metric-card glass-panel glow-card-blue flex items-center justify-between">
+            <div class="flex items-center min-w-0">
+                <div class="metric-card__icon rounded-xl bg-blue-600 text-white border-2 border-blue-800 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
+                    <i class="fa-solid fa-chalkboard-user" aria-hidden="true"></i>
+                </div>
+                <div class="min-w-0">
+                    <p class="metric-card__label uppercase">Giáo viên</p>
+                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-gv">0</h3>
+                    <p id="teachers-kpi-gv-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">0 GV có tồn</p>
+                </div>
+            </div>
+            <span class="text-[10px] font-extrabold text-blue-700 bg-blue-50 px-2 py-1 rounded-md border border-blue-300 uppercase shrink-0">GV</span>
+        </div>
+
+        <div class="metric-card glass-panel glow-card-green flex items-center justify-between">
+            <div class="flex items-center min-w-0">
+                <div class="metric-card__icon rounded-xl bg-emerald-600 text-white border-2 border-emerald-800 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
+                    <i class="fa-solid fa-layer-group" aria-hidden="true"></i>
+                </div>
+                <div class="min-w-0">
+                    <p class="metric-card__label uppercase">Lớp đang chạy</p>
+                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-classes">0</h3>
+                    <p id="teachers-kpi-classes-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">Coding 0 · Robotics 0</p>
+                </div>
+            </div>
+            <span class="text-[10px] font-extrabold text-emerald-800 bg-emerald-50 px-2 py-1 rounded-md border border-emerald-300 uppercase shrink-0">Lớp</span>
+        </div>
+
+        <div class="metric-card glass-panel glow-card-rose flex items-center justify-between">
+            <div class="flex items-center min-w-0">
+                <div class="metric-card__icon rounded-xl bg-rose-600 text-white border-2 border-rose-800 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
+                    <i class="fa-solid fa-clipboard-check" aria-hidden="true"></i>
+                </div>
+                <div class="min-w-0">
+                    <p class="metric-card__label uppercase">ĐD / TK / NX</p>
+                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-ops">0</h3>
+                    <p id="teachers-kpi-ops-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">LMS 0 · Zalo 0</p>
+                </div>
+            </div>
+            <span class="text-[10px] font-extrabold text-rose-700 bg-rose-50 px-2 py-1 rounded-md border border-rose-300 uppercase shrink-0">Tuần</span>
+        </div>
+
+        <div class="metric-card glass-panel glow-card-amber flex items-center justify-between">
+            <div class="flex items-center min-w-0">
+                <div class="metric-card__icon rounded-xl bg-amber-500 text-white border-2 border-amber-700 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
+                    <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>
+                </div>
+                <div class="min-w-0">
+                    <p class="metric-card__label uppercase">BTVN &amp; CP</p>
+                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-btvn">0</h3>
+                    <p id="teachers-kpi-btvn-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">BTVN 0 · CP 0</p>
+                </div>
+            </div>
+            <span class="text-[10px] font-extrabold text-amber-800 bg-amber-50 px-2 py-1 rounded-md border border-amber-300 uppercase shrink-0">Chấm</span>
+        </div>
+
+        <div class="metric-card glass-panel glow-card-blue flex items-center justify-between">
+            <div class="flex items-center min-w-0">
+                <div class="metric-card__icon rounded-xl bg-indigo-600 text-white border-2 border-indigo-800 border-b-4 flex items-center justify-center text-lg shadow-sm mr-3 shrink-0">
+                    <i class="fa-solid fa-trophy" aria-hidden="true"></i>
+                </div>
+                <div class="min-w-0">
+                    <p class="metric-card__label uppercase">SPCK &amp; Teaching</p>
+                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="teachers-kpi-spck">0</h3>
+                    <p id="teachers-kpi-spck-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">SPCK 0 · &gt;B9 0 · Điểm 0</p>
+                </div>
+            </div>
+            <span class="text-[10px] font-extrabold text-indigo-800 bg-indigo-50 px-2 py-1 rounded-md border border-indigo-300 uppercase shrink-0">SPCK</span>
+        </div>
+    </div>
+
+    <!-- COMPACT FILTER & MANUAL REFRESH BAR -->
+    <div class="glass-panel p-3 space-y-2 shrink-0">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+                <div class="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-300" role="group" aria-label="Chế độ xem Báo cáo GV">
+                    <button type="button" id="teachers-view-gv-btn" onclick="setTeachersViewMode('teacher')" class="px-2.5 py-1 rounded-md border font-bold text-xs bg-blue-600 text-white border-blue-700 transition-colors duration-150" aria-pressed="true">Theo GV</button>
+                    <button type="button" id="teachers-view-class-btn" onclick="setTeachersViewMode('class')" class="px-2.5 py-1 rounded-md border font-bold text-xs bg-white text-slate-700 border-slate-300 transition-colors duration-150" aria-pressed="false">Theo Lớp</button>
+                </div>
+
+                <select id="teachers-filter-teacher" onchange="onTeachersFilterChange()" aria-label="Lọc theo giáo viên" class="input-3d rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 cursor-pointer">
+                    <option value="">Tất cả GV</option>
+                </select>
+
+                <select id="teachers-filter-block" onchange="onTeachersFilterChange()" aria-label="Lọc theo khối" class="input-3d rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 cursor-pointer">
+                    <option value="ALL">Tất cả khối</option>
+                    <option value="CODING">Coding</option>
+                    <option value="ROBOTICS">Robotics</option>
+                </select>
+
+                <select id="teachers-filter-issue" onchange="onTeachersFilterChange()" aria-label="Lọc theo hạng mục tồn" class="input-3d rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 cursor-pointer">
+                    <option value="ALL">Mọi hạng mục</option>
+                    <option value="ATT_SUM">ĐD / Nội dung</option>
+                    <option value="NX_LMS">NX LMS</option>
+                    <option value="ZALO">NX Zalo</option>
+                    <option value="BTVN">BTVN chờ chấm</option>
+                    <option value="CP">Checkpoint</option>
+                    <option value="SPCK">SPCK / B14</option>
+                    <option value="TEACHING">Teaching (&gt;B9 / Điểm)</option>
+                </select>
+
+                <label for="teachers-only-issues-checkbox" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-800 cursor-pointer select-none">
+                    <input type="checkbox" id="teachers-only-issues-checkbox" onchange="onTeachersFilterChange()" class="w-3.5 h-3.5 rounded border-slate-400 cursor-pointer">
+                    <span>Chỉ có tồn</span>
+                </label>
+
+                <label class="search-box search-box--compact input-3d rounded-lg flex items-center overflow-hidden" for="teachers-search-input">
+                    <span class="pl-2.5 text-slate-500" aria-hidden="true"><i class="fa-solid fa-magnifying-glass text-xs"></i></span>
+                    <span class="sr-only">Tìm giáo viên hoặc mã lớp</span>
+                    <input type="search" id="teachers-search-input" onkeyup="onTeachersFilterChange()" onchange="onTeachersFilterChange()" class="bg-transparent border-none text-xs font-semibold text-slate-900 focus:ring-0 block w-40 py-1 px-2 outline-none" placeholder="Tìm GV, mã lớp...">
+                </label>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <span id="teachers-updated-at" class="rounded-lg bg-slate-100 text-slate-700 border border-slate-300 px-2.5 py-1 text-[11px] font-bold">Chưa cập nhật</span>
+                <button type="button" id="teachers-sync-btn" onclick="triggerTeachersSync()" class="action-button action-button--discover" title="Quét mới toàn bộ công việc Giáo viên từ MindX LMS và Teaching">
+                    <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i>
+                    <span id="teachers-sync-btn-label">Cập nhật</span>
+                </button>
+            </div>
+        </div>
+
+        <div id="teachers-sync-banner" class="hidden rounded-xl border-2 border-indigo-300 bg-indigo-50/90 px-3 py-2 text-xs font-bold text-indigo-950 flex items-center justify-between gap-2" role="status" aria-live="polite">
+            <span id="teachers-sync-banner-text">Đang cập nhật dữ liệu...</span>
+            <span id="teachers-sync-banner-pct" class="font-mono text-[11px] bg-white border border-indigo-300 rounded px-2 py-0.5">0%</span>
+        </div>
+    </div>
+
+    <!-- COMPACT MAIN TABLE -->
+    <div class="data-panel glass-panel shrink-0 flex flex-col overflow-hidden">
+        <div class="bg-slate-900 text-white px-4 py-2 border-b-2 border-slate-950 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div class="flex items-center gap-2">
+                <i class="fa-solid fa-table-cells text-blue-400" aria-hidden="true"></i>
+                <span id="teachers-table-title" class="text-xs font-extrabold uppercase tracking-wider">Tổng hợp công việc theo Giáo viên</span>
+            </div>
+            <span id="teachers-table-count" class="text-[11px] font-mono font-bold text-slate-300">0 dòng</span>
+        </div>
+
+        <div class="table-scroll shrink-0 flex-1">
+            <table id="teachers-table" class="data-table teachers-report-table w-full text-xs text-left tabular-nums">
+                <thead id="teachers-thead" class="text-[11px] font-extrabold uppercase tracking-wider sticky top-0 z-10 border-b-2 border-slate-400">
+                    <tr>
+                        <th class="px-3 py-2.5">Giáo viên</th>
+                        <th class="px-2.5 py-2.5 text-center">Lớp</th>
+                        <th class="px-2.5 py-2.5 text-center">ĐD / TK</th>
+                        <th class="px-2.5 py-2.5 text-center">NX LMS</th>
+                        <th class="px-2.5 py-2.5 text-center">Zalo</th>
+                        <th class="px-2.5 py-2.5 text-center">BTVN</th>
+                        <th class="px-2.5 py-2.5 text-center">CP</th>
+                        <th class="px-2.5 py-2.5 text-center">SPCK</th>
+                        <th class="px-2.5 py-2.5 text-center">Teaching</th>
+                        <th class="px-3 py-2.5 text-center">Nhắc việc</th>
+                    </tr>
+                </thead>
+                <tbody id="teachers-tbody" class="divide-y bg-transparent">
+                    <tr>
+                        <td colspan="10" class="px-4 py-8 text-center text-slate-600 font-semibold">
+                            Chưa có dữ liệu. Bấm <strong>Cập nhật</strong> để tải báo cáo từ LMS &amp; Teaching.
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>

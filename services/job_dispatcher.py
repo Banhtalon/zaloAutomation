@@ -208,6 +208,15 @@ class JobDispatcher:
                 mode_from_job(job),
                 runtime=self.worker_runtime,
             )
+        elif job_type == "TEACHER_OPS_SYNC":
+            from services.teacher_ops_service import run_teacher_ops_sync
+
+            await run_teacher_ops_sync(
+                job_id,
+                payload,
+                runtime=self.worker_runtime,
+                job_repo=self.job_repo,
+            )
         else:
             raise ValueError(f"Không có worker cho loại job {job_type}.")
 

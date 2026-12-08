@@ -757,9 +757,56 @@ input::placeholder {
     overflow-y: visible !important;
 }
 
-#tab-today .table-scroll {
+#tab-today .table-scroll,
+#tab-teachers .table-scroll {
     flex: 1 0 auto !important;
     overflow-y: visible !important;
+}
+
+.teachers-report-table {
+    min-width: 820px;
+}
+
+.teacher-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 28px;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.3;
+    border: 1.5px solid transparent;
+    font-family: 'JetBrains Mono', monospace;
+}
+
+.teacher-pill--ok {
+    background: #ECFDF5;
+    border-color: #6EE7B7;
+    color: #065F46;
+}
+
+.teacher-pill--rose {
+    background: #FFF1F2;
+    border-color: #FDA4AF;
+    color: #9F1239;
+}
+
+.teacher-pill--amber {
+    background: #FFFBEB;
+    border-color: #FCD34D;
+    color: #92400E;
+}
+
+.teacher-pill--indigo {
+    background: #EEF2FF;
+    border-color: #A5B4FC;
+    color: #3730A3;
+}
+
+.teachers-detail-row td {
+    background: #F8FAFC !important;
 }
 
 .data-table {
@@ -1017,11 +1064,13 @@ input::placeholder {
     color: #1D4ED8 !important;
 }
 
-#lmsModal {
+#lmsModal,
+#teacherEmailModal {
     background: rgba(2, 6, 23, 0.62) !important;
 }
 
-#lmsModal > .modal-card {
+#lmsModal > .modal-card,
+#teacherEmailModal > .modal-card {
     background: #FFFFFF !important;
     border: 2px solid #64748B !important;
     border-bottom: 5px solid #334155 !important;

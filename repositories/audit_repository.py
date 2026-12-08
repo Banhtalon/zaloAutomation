@@ -288,11 +288,13 @@ class AuditRepository:
         target_id: str,
         *,
         recipients_sha256: str | None = None,
+        action_type: str = "REPORT_EMAIL_SMTP_SEND",
         limit: int = 50,
     ) -> list[dict]:
         clean_target = str(target_id or "").strip()
         if not clean_target:
             return []
+        clean_action_type = str(action_type or "REPORT_EMAIL_SMTP_SEND").strip()
         bounded_limit = max(1, min(200, int(limit)))
         clean_rec_sha = str(recipients_sha256 or "").strip()
         async with get_db_connection() as db:
@@ -306,7 +308,7 @@ class AuditRepository:
                            evidence_size_bytes, evidence_mime_type, evidence_created_at,
                            evidence_capture_type, error_message, created_at, completed_at
                     FROM external_action_audit
-                    WHERE action_type = 'REPORT_EMAIL_SMTP_SEND'
+                    WHERE action_type = ?
                       AND target_id = ?
                       AND (
                           (json_valid(reason_json) AND json_extract(reason_json, '$.recipients_sha256') = ?)
@@ -315,7 +317,14 @@ class AuditRepository:
                       )
                     ORDER BY COALESCE(completed_at, created_at) DESC, id DESC LIMIT ?
                     """,
-                    (clean_target, clean_rec_sha, clean_rec_sha, clean_rec_sha, bounded_limit + 1),
+                    (
+                        clean_action_type,
+                        clean_target,
+                        clean_rec_sha,
+                        clean_rec_sha,
+                        clean_rec_sha,
+                        bounded_limit + 1,
+                    ),
                 ) as cursor:
                     rows = await cursor.fetchall()
             else:
@@ -328,11 +337,11 @@ class AuditRepository:
                            evidence_size_bytes, evidence_mime_type, evidence_created_at,
                            evidence_capture_type, error_message, created_at, completed_at
                     FROM external_action_audit
-                    WHERE action_type = 'REPORT_EMAIL_SMTP_SEND'
+                    WHERE action_type = ?
                       AND target_id = ?
                     ORDER BY COALESCE(completed_at, created_at) DESC, id DESC LIMIT ?
                     """,
-                    (clean_target, bounded_limit + 1),
+                    (clean_action_type, clean_target, bounded_limit + 1),
                 ) as cursor:
                     rows = await cursor.fetchall()
         overflow = len(rows) > bounded_limit
@@ -353,10 +362,16 @@ class AuditRepository:
         reason: Any = None,
         duplicate_window_seconds: int = 300,
         confirm_duplicate: bool = False,
+        action_type: str = "REPORT_EMAIL_SMTP_SEND",
+        target_type: str = "weekly_report_email",
+        anchor_job_type: str = "REPORT_EMAIL",
     ) -> tuple[dict | None, dict | None]:
         """Atomically check recent SMTP sends under BEGIN IMMEDIATE and record INTENT_RECORDED."""
         clean_target = str(target_id or "").strip()
         clean_rec_sha = str(recipients_sha256 or "").strip()
+        clean_action_type = str(action_type or "REPORT_EMAIL_SMTP_SEND").strip()
+        clean_target_type = str(target_type or "weekly_report_email").strip()
+        clean_anchor_job_type = str(anchor_job_type or "REPORT_EMAIL").strip()
         max_scan_rows = 200
         async with get_db_connection() as db:
             await db.execute("BEGIN IMMEDIATE")
@@ -370,7 +385,7 @@ class AuditRepository:
                            evidence_size_bytes, evidence_mime_type, evidence_created_at,
                            evidence_capture_type, error_message, created_at, completed_at
                     FROM external_action_audit
-                    WHERE action_type = 'REPORT_EMAIL_SMTP_SEND'
+                    WHERE action_type = ?
                       AND target_id = ?
                       AND outcome IN ('VERIFIED', 'INTENT_RECORDED', 'FAILED_AFTER_WRITE', 'UNKNOWN')
                       AND (
@@ -380,7 +395,14 @@ class AuditRepository:
                       )
                     ORDER BY COALESCE(completed_at, created_at) DESC, id DESC LIMIT ?
                     """,
-                    (clean_target, clean_rec_sha, clean_rec_sha, clean_rec_sha, max_scan_rows + 1),
+                    (
+                        clean_action_type,
+                        clean_target,
+                        clean_rec_sha,
+                        clean_rec_sha,
+                        clean_rec_sha,
+                        max_scan_rows + 1,
+                    ),
                 ) as cursor:
                     recent_rows = await cursor.fetchall()
                 if len(recent_rows) > max_scan_rows:
@@ -446,12 +468,13 @@ class AuditRepository:
                     INSERT INTO scan_jobs (
                         job_type, status, started_at, finished_at, progress,
                         message, results, created_at, mutates_external
-                    ) VALUES ('REPORT_EMAIL', 'SUCCESS', ?, ?, 100, ?, '{}', ?, 1)
+                    ) VALUES (?, 'SUCCESS', ?, ?, 100, ?, '{}', ?, 1)
                     """,
                     (
+                        clean_anchor_job_type,
                         now_anchor,
                         now_anchor,
-                        f"Audit anchor for weekly email {clean_target}",
+                        f"Audit anchor for SMTP email {clean_target}",
                         now_anchor,
                     ),
                 )
@@ -463,11 +486,13 @@ class AuditRepository:
                     action_key, job_id, action_type, target_type, target_id,
                     mode, reason_json, before_json, intended_json,
                     outcome, evidence_path, evidence_sha256, created_at
-                ) VALUES (?, ?, 'REPORT_EMAIL_SMTP_SEND', 'weekly_report_email', ?, 'production', ?, NULL, ?, 'INTENT_RECORDED', NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'production', ?, NULL, ?, 'INTENT_RECORDED', NULL, ?, ?)
                 """,
                 (
                     action_key,
                     effective_job_id,
+                    clean_action_type,
+                    clean_target_type,
                     clean_target,
                     _dump(reason),
                     _dump(intended_state),
@@ -481,6 +506,37 @@ class AuditRepository:
         if row is None:
             raise RuntimeError("Không đọc lại được audit SMTP vừa tạo.")
         return row, None
+
+    async def list_recent_verified_teacher_reminders(
+        self,
+        *,
+        limit: int = 200,
+    ) -> dict[str, dict[str, Any]]:
+        """Return newest verified teacher reminder SMTP audit timestamp per target_id."""
+        bounded_limit = max(1, min(500, int(limit)))
+        async with get_db_connection() as db:
+            async with db.execute(
+                """
+                SELECT id, target_id, COALESCE(completed_at, created_at) AS sent_at
+                FROM external_action_audit
+                WHERE action_type = 'TEACHER_REMINDER_EMAIL_SMTP_SEND'
+                  AND outcome = 'VERIFIED'
+                ORDER BY COALESCE(completed_at, created_at) DESC, id DESC
+                LIMIT ?
+                """,
+                (bounded_limit,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        latest_by_target: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            target_id = str(row[1] or "").strip()
+            if not target_id or target_id in latest_by_target:
+                continue
+            latest_by_target[target_id] = {
+                "audit_id": int(row[0]),
+                "sent_at": row[2],
+            }
+        return latest_by_target
 
     async def count_unresolved(self) -> int:
         """Count external actions that still need read-back or review."""

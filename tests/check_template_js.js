@@ -18,6 +18,7 @@ const expectedOrder = [
   '/static/js/lms.js',
   '/static/js/modals.js',
   '/static/js/today.js',
+  '/static/js/teachers.js',
 ];
 if (JSON.stringify(scriptSources) !== JSON.stringify(expectedOrder)) {
   throw new Error(`Unexpected local script order: ${JSON.stringify(scriptSources)}`);
@@ -74,6 +75,16 @@ const requiredIds = [
   'today-check-live-btn', 'today-sync-bcnb-btn', 'today-sync-selected-btn', 'today-copy-reminders-btn',
   'today-search-input', 'today-spck-panel', 'today-spck-cards',
   'today-table-title', 'today-results-table', 'today-results-tbody', 'today-select-all',
+  'btn-teachers', 'tab-teachers',
+  'teachers-kpi-gv', 'teachers-kpi-classes', 'teachers-kpi-ops', 'teachers-kpi-btvn', 'teachers-kpi-spck',
+  'teachers-view-gv-btn', 'teachers-view-class-btn',
+  'teachers-filter-teacher', 'teachers-filter-block', 'teachers-filter-issue',
+  'teachers-only-issues-checkbox', 'teachers-search-input',
+  'teachers-updated-at', 'teachers-sync-btn', 'teachers-sync-banner',
+  'teachers-table', 'teachers-thead', 'teachers-tbody',
+  'teacherEmailModal', 'teacher-email-recipient', 'teacher-email-subject',
+  'teacher-email-preview-body', 'teacher-email-duplicate-wrap',
+  'teacher-email-confirm-duplicate', 'teacher-email-status-note', 'teacher-email-send-btn',
 ];
 for (const id of requiredIds) {
   if (!new RegExp(`id=["']${id}["']`).test(templates)) {
@@ -113,8 +124,12 @@ if (indexHtml.split(/\r?\n/).length > 120) {
 
 const jobsSource = scriptSourceByPath.get('/static/js/jobs.js') || '';
 const googleformSource = scriptSourceByPath.get('/static/js/googleform.js') || '';
+const teachersSource = scriptSourceByPath.get('/static/js/teachers.js') || '';
 if (/setInterval\s*\(\s*updateDashboardData/.test(jobsSource)) {
   throw new Error('Job polling must not use an always-on setInterval');
+}
+if (/setInterval\s*\(/.test(teachersSource)) {
+  throw new Error('teachers.js must use manual refresh only (zero setInterval)');
 }
 for (const contract of [
   ['stopJobPolling', jobsSource],
@@ -4402,6 +4417,240 @@ async function checkTwoButtonWeeklyWorkflow() {
   );
 }
 
+async function checkTeachersReportPageWorkflow() {
+  const requests = [];
+  let sendAttempt = 0;
+  const overviewPayload = {
+    has_snapshot: true,
+    snapshot_job_id: 301,
+    generated_at: '2026-11-28T10:00:00Z',
+    smtp_ready: true,
+    active_job: null,
+    kpis: {
+      total_teachers: 2,
+      teachers_with_issues: 1,
+      total_classes: 2,
+      coding_classes: 1,
+      robotics_classes: 1,
+      att_summary_issues: 1,
+      lms_comment_issues: 1,
+      zalo_issues: 0,
+      btvn_ungraded_total: 3,
+      checkpoint_ungraded_total: 1,
+      spck_issues_total: 0,
+      s14_letter_issues_total: 0,
+      teaching_spck_tasks_issues: 0,
+      teaching_scores_sync_issues: 0,
+    },
+    teachers: [
+      {
+        teacher_key: 'alpha_gv',
+        teacher_name: 'Nguyen Van Alpha',
+        username: 'alpha.gv',
+        email: 'alpha.gv@mindx.net.vn',
+        email_verified_from_lms: true,
+        total_classes: 1,
+        blocks: ['CODING'],
+        att_summary_issues_classes: 1,
+        missing_lms_comments_classes: 1,
+        missing_lms_comments_students: 2,
+        missing_zalo_classes: 0,
+        btvn_ungraded_total: 3,
+        checkpoint_ungraded_total: 1,
+        spck_issues_total: 0,
+        s14_missing_letters_total: 0,
+        teaching_issues_classes: 0,
+        has_issues: true,
+        class_codes: ['VT-C-JSA01'],
+        zalo_reminder_text: 'Nhắc việc VT-C-JSA01: 3 BTVN chờ chấm',
+      },
+      {
+        teacher_key: 'beta_gv',
+        teacher_name: 'Tran Thi Beta',
+        username: 'beta.gv',
+        email: 'beta.gv@gmail.com',
+        email_verified_from_lms: true,
+        total_classes: 1,
+        blocks: ['ROBOTICS'],
+        att_summary_issues_classes: 0,
+        missing_lms_comments_classes: 0,
+        missing_lms_comments_students: 0,
+        missing_zalo_classes: 0,
+        btvn_ungraded_total: 0,
+        checkpoint_ungraded_total: 0,
+        spck_issues_total: 0,
+        s14_missing_letters_total: 0,
+        teaching_issues_classes: 0,
+        has_issues: false,
+        class_codes: ['VT-ROB-ARMB02'],
+        zalo_reminder_text: 'Đã hoàn thành đủ',
+      },
+    ],
+    classes: [
+      {
+        class_code: 'VT-C-JSA01',
+        block: 'CODING',
+        current_session: 6,
+        main_teacher_key: 'alpha_gv',
+        main_teacher_name: 'Nguyen Van Alpha',
+        main_teacher_username: 'alpha.gv',
+        att_or_summary_issue: true,
+        missing_lms_comments_count: 2,
+        outer_only_comments_count: 0,
+        zalo_status: 'OK',
+        btvn_ungraded_count: 3,
+        checkpoint_ungraded_count: 1,
+        spck_missing_upload_count: 0,
+        spck_missing_comment_count: 0,
+        s14_missing_letter_count: 0,
+        teaching_spck_status: 'NOT_ELIGIBLE',
+        teaching_scores_status: 'SYNCED',
+        issue_tags: ['Thiếu nội dung bài', '3 BTVN chờ chấm'],
+        has_issues: true,
+        lms_url: 'https://lms.mindx.edu.vn/admin/classes/c1/comments',
+        teaching_url: 'https://teachingmindx.top/diem-tong-ket.php?class_code=VT-C-JSA01',
+      },
+      {
+        class_code: 'VT-ROB-ARMB02',
+        block: 'ROBOTICS',
+        current_session: 4,
+        main_teacher_key: 'beta_gv',
+        main_teacher_name: 'Tran Thi Beta',
+        main_teacher_username: 'beta.gv',
+        att_or_summary_issue: false,
+        missing_lms_comments_count: 0,
+        outer_only_comments_count: 0,
+        zalo_status: 'OK',
+        btvn_ungraded_count: 0,
+        checkpoint_ungraded_count: 0,
+        spck_missing_upload_count: 0,
+        spck_missing_comment_count: 0,
+        s14_missing_letter_count: 0,
+        teaching_spck_status: 'NOT_ELIGIBLE',
+        teaching_scores_status: 'NOT_APPLICABLE',
+        issue_tags: [],
+        has_issues: false,
+        lms_url: 'https://lms.mindx.edu.vn/admin/classes/c2/comments',
+        teaching_url: 'https://teachingmindx.top/diem-tong-ket.php?class_code=VT-ROB-ARMB02',
+      },
+    ],
+    warnings: [],
+  };
+
+  const harness = createFrontendHarness(async (url, opts = {}) => {
+    const method = (opts && opts.method) || 'GET';
+    requests.push({ url, method, body: opts && opts.body });
+    if (url === '/api/teachers/overview') {
+      return { ok: true, status: 200, json: async () => overviewPayload };
+    }
+    if (url === '/api/teachers/sync' && method === 'POST') {
+      return { ok: true, status: 200, json: async () => ({ status: 'started', job_id: 801, message: 'Đang cập nhật...' }) };
+    }
+    if (url === '/api/teachers/remind-email/preview' && method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          smtp_ready: true,
+          duplicate_recent: false,
+          teacher_key: 'alpha_gv',
+          teacher_name: 'Nguyen Van Alpha',
+          recipient_email: 'alpha.gv@mindx.net.vn',
+          snapshot_job_id: 301,
+          issue_class_count: 1,
+          preview_items: [{ class_code: 'VT-C-JSA01', current_session: 6, issue_tags: ['3 BTVN chờ chấm'] }],
+          subject: '[MindX] Nhắc việc (1 lớp)',
+          preview_digest: 'abc123digest',
+          gmail_compose_url: 'https://mail.google.com/mail/?view=cm',
+        }),
+      };
+    }
+    if (url === '/api/teachers/remind-email/send' && method === 'POST') {
+      sendAttempt += 1;
+      if (sendAttempt === 1) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ detail: { code: 'DUPLICATE_EMAIL_SEND', message: 'Vừa gửi gần đây.' } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, delivery_status: 'SENT_SMTP', message: 'Đã gửi.' }) };
+    }
+    if (url.startsWith('/api/jobs/')) {
+      return { ok: true, status: 200, json: async () => ({ id: 801, job_type: 'TEACHER_OPS_SYNC', status: 'RUNNING', progress: 40 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), harness.context);
+  vm.runInContext(jobsSource, harness.context);
+  vm.runInContext(teachersSource, harness.context);
+
+  // 1. Load overview -> KPIs + 2 GV rows
+  await vm.runInContext('loadTeachersOverview()', harness.context);
+  assertFrontend(harness.elements.get('teachers-kpi-gv').textContent === '2', 'teachers KPI GV must render 2');
+  assertFrontend(harness.elements.get('teachers-kpi-btvn').textContent === '4', 'teachers KPI BTVN+CP must render 4');
+  assertFrontend(harness.elements.get('teachers-tbody').children.length === 2, 'teacher view must render 2 rows');
+
+  // 2. Filter only issues -> 1 GV row
+  harness.context.document.getElementById('teachers-only-issues-checkbox').checked = true;
+  vm.runInContext('onTeachersFilterChange()', harness.context);
+  assertFrontend(harness.elements.get('teachers-tbody').children.length === 1, 'only-issues filter must reduce to 1 GV');
+
+  // 3. Expand row -> 2 TRs (teacher + detail row)
+  vm.runInContext("toggleTeacherExpand('alpha_gv')", harness.context);
+  assertFrontend(harness.elements.get('teachers-tbody').children.length === 2, 'expanding teacher must insert detail row');
+
+  // 4. Switch to Class view -> 1 issue class
+  vm.runInContext("setTeachersViewMode('class')", harness.context);
+  assertFrontend(harness.elements.get('teachers-table-count').textContent === '1 lớp', 'class view must show 1 lớp');
+
+  // 5. Copy Zalo reminder text
+  await vm.runInContext("copyTeacherZaloNote('alpha_gv')", harness.context);
+  assertFrontend(
+    harness.clipboardWrites.some(txt => txt.includes('VT-C-JSA01')),
+    'copyTeacherZaloNote must copy teacher reminder text',
+  );
+
+  // 6. Preview -> Duplicate 409 shows checkbox -> Confirm duplicate send succeeds
+  await vm.runInContext("openTeacherEmailModal('alpha_gv')", harness.context);
+  assertFrontend(
+    harness.elements.get('teacher-email-recipient').textContent === 'alpha.gv@mindx.net.vn',
+    'email preview modal must display LMS recipient email',
+  );
+  await vm.runInContext('confirmSendTeacherEmail()', harness.context);
+  assertFrontend(
+    !harness.elements.get('teacher-email-duplicate-wrap').classList.contains('hidden'),
+    'DUPLICATE_EMAIL_SEND 409 must unhide duplicate confirmation checkbox',
+  );
+  harness.context.document.getElementById('teacher-email-confirm-duplicate').checked = true;
+  await vm.runInContext('confirmSendTeacherEmail()', harness.context);
+  const sendReqs = requests.filter(r => r.url === '/api/teachers/remind-email/send');
+  assertFrontend(
+    sendReqs.length === 2 && JSON.parse(sendReqs[1].body).confirm_duplicate === true,
+    'second confirmSendTeacherEmail must send confirm_duplicate=true',
+  );
+  vm.runInContext('closeTeacherEmailModal()', harness.context);
+  assertFrontend(
+    harness.elements.get('teacherEmailModal').classList.contains('hidden'),
+    'closeTeacherEmailModal must hide modal',
+  );
+
+  // 7. Manual sync button posts /api/teachers/sync and tracks job
+  vm.runInContext('currentJobActive = false; stopJobPolling();', harness.context);
+  await vm.runInContext('triggerTeachersSync()', harness.context);
+  assertFrontend(
+    requests.some(r => r.url === '/api/teachers/sync' && r.method === 'POST'),
+    'triggerTeachersSync must POST /api/teachers/sync',
+  );
+  await vm.runInContext("handleTeacherOpsJobTerminal({ id: 801, job_type: 'TEACHER_OPS_SYNC', status: 'SUCCESS' }, null)", harness.context);
+  assertFrontend(
+    harness.elements.get('teachers-sync-banner').classList.contains('hidden'),
+    'handleTeacherOpsJobTerminal must hide sync banner',
+  );
+}
+
 async function runFrontendBehaviorChecks() {
   await checkJobPollingAndTerminalDetails();
   await checkGoogleFormHistoryAndHttpError();
@@ -4418,7 +4667,8 @@ async function runFrontendBehaviorChecks() {
   await checkPhase57FrontendHardening();
   await checkTodayLivePageWorkflow();
   await checkTwoButtonWeeklyWorkflow();
-  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=15`);
+  await checkTeachersReportPageWorkflow();
+  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=16`);
 }
 
 runFrontendBehaviorChecks().catch(error => {

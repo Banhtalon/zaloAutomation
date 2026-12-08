@@ -732,6 +732,12 @@
                 } else if (typeof loadTodayOverview === 'function') {
                     await loadTodayOverview({ silent: true });
                 }
+            } else if (job.job_type === 'TEACHER_OPS_SYNC') {
+                if (typeof handleTeacherOpsJobTerminal === 'function') {
+                    await handleTeacherOpsJobTerminal(job, payload);
+                } else if (typeof loadTeachersOverview === 'function') {
+                    await loadTeachersOverview({ silent: true });
+                }
             } else if (job.job_type === 'GOOGLEFORM_SUBMIT') {
                 if (typeof clearGoogleFormIdempotencyState === 'function') {
                     clearGoogleFormIdempotencyState();
@@ -861,6 +867,12 @@
                         && payload.kind === 'zalo_manual_approve'
                     ) {
                         applyManualApprovePayload(payload);
+                    } else if (
+                        job.job_type === 'TEACHER_OPS_SYNC'
+                        && !isTerminal
+                        && typeof renderTeachersSyncBanner === 'function'
+                    ) {
+                        renderTeachersSyncBanner(job);
                     }
                     if (isTerminal && !finishedBeforeLoad) {
                         await handleTerminalJob(job, payload);
