@@ -21,6 +21,7 @@ from services.zalo_evidence import (
 INSUFFICIENT_EVIDENCE_STATUS = INSUFFICIENT_STATUS
 LESSON_14_EXEMPT_STATUS = LESSON_14_STATUS
 MANUAL_APPROVED_STATUS = "✅ Đã duyệt tay & Tích BCNB"
+LMS_CHECK_DISABLED_STATUS = "⏸ Tạm tắt (Teaching theo dõi)"
 
 # Evidence state constants
 SUBMITTED_VERIFIED = "SUBMITTED_VERIFIED"
@@ -201,6 +202,149 @@ _DRY_RUN_BADGE_PREFIX_RE = re.compile(
     r"^\s*\[(?:DRY-RUN|DRY_RUN)\]\s*",
     flags=re.IGNORECASE,
 )
+_KNOWN_BOT_TAG_RE = re.compile(
+    r"\[(?:Zalo|LMS|SPCK|NOTE\s*:|FAIL\s*:|Auto\s+QC\s*:)",
+    flags=re.IGNORECASE,
+)
+_TEACHING_AI_START_RE = re.compile(
+    r"(?:"
+    r"\[\s*Nh[ậa]n\s+x[eé]t\s+[ĐD][áa]nh\s+gi[áa]\s+chung\s*\]\s*:?"
+    r"|(?:^|(?<=[\s.;|]))(?:[•●▪◦\-*–—]\s*)?"
+    r"(?:Ch[íi]nh\s+t[ảa]\s+Summary|L[ỗo]i\s+ch[íi]nh\s+t[ảa])\s*:"
+    r"|(?:^|(?<=[\s.;|]))[•●▪◦\-*–—]\s*"
+    r"(?:Ch[ưu]a\s+c[oó]\s+nh[ậa]n\s+x[eé]t"
+    r"|Thi[ếe]u\s+[ĐD]i[ểe]m"
+    r"|Thi[ếe]u\s+L[ờo]i\s+khuy[êe]n"
+    r"|[ĐD][áa]nh\s+gi[áa]\s+chung)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_TEACHING_AI_BLOCK_CONTINUATION_RE = re.compile(
+    r"^\s*(?:[•●▪◦\-*–—]"
+    r"|Ch[ưu]a\s+c[oó]\s+nh[ậa]n\s+x[eé]t\b"
+    r"|Thi[ếe]u\s+[ĐD]i[ểe]m\b"
+    r"|Thi[ếe]u\s+L[ờo]i\s+khuy[êe]n\b"
+    r"|[ĐD][áa]nh\s+gi[áa]\s+chung\b"
+    r"|(?:Ch[íi]nh\s+t[ảa]\s+Summary|L[ỗo]i\s+ch[íi]nh\s+t[ảa])\s*:)",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_teaching_ai_qc_line(
+    line: str,
+    *,
+    in_ai_block: bool,
+) -> tuple[str, bool, bool, bool]:
+    """Strip Teaching AI QC segments from a single line in linear O(N) time."""
+    pos = 0
+    n = len(line)
+    kept_parts: list[str] = []
+    stripped_any = False
+    next_in_block = False
+    trailing_pipe_before_strip = False
+    leading_pipe_before_tag = False
+
+    if in_ai_block:
+        if _KNOWN_BOT_TAG_RE.match(line):
+            in_ai_block = False
+        elif _TEACHING_AI_BLOCK_CONTINUATION_RE.match(line):
+            m_tag = _KNOWN_BOT_TAG_RE.search(line)
+            if not m_tag:
+                return "", True, False, False
+            prefix_before_tag = line[: m_tag.start()].rstrip()
+            if prefix_before_tag.endswith("|"):
+                leading_pipe_before_tag = True
+            pos = m_tag.start()
+            stripped_any = True
+            in_ai_block = False
+        else:
+            in_ai_block = False
+
+    while pos < n:
+        m_ai = _TEACHING_AI_START_RE.search(line, pos)
+        if not m_ai:
+            tail = line[pos:].strip()
+            if tail:
+                kept_parts.append(tail)
+            break
+
+        stripped_any = True
+        before_raw = line[pos : m_ai.start()]
+        before_stripped = before_raw.rstrip()
+        had_pipe_before = before_stripped.endswith("|")
+        before_clean = before_stripped.rstrip(" ;|").strip()
+        if before_clean:
+            kept_parts.append(before_clean)
+
+        m_tag = _KNOWN_BOT_TAG_RE.search(line, m_ai.end())
+        if not m_tag:
+            next_in_block = True
+            if before_clean and had_pipe_before:
+                trailing_pipe_before_strip = True
+            break
+
+        between_stripped = line[m_ai.end() : m_tag.start()].rstrip()
+        had_pipe_after = between_stripped.endswith("|")
+        if kept_parts and (had_pipe_before or had_pipe_after):
+            kept_parts.append("|")
+        elif not kept_parts and had_pipe_after:
+            leading_pipe_before_tag = True
+        pos = m_tag.start()
+
+    if not kept_parts:
+        return "", next_in_block, trailing_pipe_before_strip, leading_pipe_before_tag
+    if not stripped_any:
+        return line, False, False, False
+
+    out = kept_parts[0]
+    for part in kept_parts[1:]:
+        if part == "|":
+            if not out.endswith(" |"):
+                out = f"{out} |"
+        elif out.endswith(" |"):
+            out = f"{out} {part}"
+        else:
+            out = f"{out} {part}"
+    out = re.sub(r"\s{2,}", " ", out).strip(" ;|")
+    return out, next_in_block, trailing_pipe_before_strip, leading_pipe_before_tag
+
+
+def strip_teaching_ai_qc_notes(raw_note: Any) -> str:
+    """Strip Teaching server-side AI QC blocks (containing student PII) for read-only display/classification.
+
+    NEVER use this helper when writing back to Teaching BCNB; ``merge_checker_issue_note`` must
+    preserve existing Teaching notes byte-for-byte.
+    """
+    if raw_note is None:
+        return ""
+    text = unicodedata.normalize("NFC", str(raw_note))
+    if not text.strip():
+        return ""
+
+    kept_lines: list[tuple[str, bool]] = []
+    in_ai_block = False
+    pending_pipe = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            in_ai_block = False
+            continue
+        cleaned_line, in_ai_block, trailing_pipe, leading_pipe = (
+            _strip_teaching_ai_qc_line(line, in_ai_block=in_ai_block)
+        )
+        if cleaned_line:
+            use_pipe = bool(kept_lines) and (pending_pipe or leading_pipe)
+            kept_lines.append((cleaned_line, use_pipe))
+            pending_pipe = trailing_pipe
+        elif trailing_pipe:
+            pending_pipe = True
+
+    if not kept_lines:
+        return ""
+    result = kept_lines[0][0]
+    for line_text, use_pipe in kept_lines[1:]:
+        result = f"{result} | {line_text}" if use_pipe else f"{result}\n{line_text}"
+    return result
 
 
 def identity_tokens(value: str | None) -> tuple[str, ...]:
@@ -742,11 +886,13 @@ def _row_issue_severities(row: Mapping[str, Any]) -> tuple[bool, bool]:
                 note_keys.discard(key)
                 fail_keys.add(key)
 
-    qc_note = str(row.get("qc_issue_note") or st.get("qc_issue_note") or "").strip()
+    qc_note = strip_teaching_ai_qc_notes(
+        row.get("qc_issue_note") or st.get("qc_issue_note") or ""
+    )
     if qc_note:
         _inspect_text_field(qc_note, split_semi=False)
 
-    issue_desc = str(row.get("issue_description") or "").strip()
+    issue_desc = strip_teaching_ai_qc_notes(row.get("issue_description") or "")
     if issue_desc:
         _inspect_text_field(issue_desc, split_semi=True)
 
@@ -1114,13 +1260,16 @@ def is_lms_ready_for_bcnb_tick(row: Mapping[str, Any]) -> tuple[bool, str]:
     return False, "LMS_COMMENTS_INCOMPLETE"
 
 
-def is_failed(row: Any) -> bool:
-    """Return True only when Zalo report is missing/unverified, LMS comment is not completed, or SPCK is 0/N unsubmitted.
+def is_failed(row: Any, *, include_lms: bool = True) -> bool:
+    """Return True when a row has an unresolved Zalo error (or LMS/SPCK error when ``include_lms=True``).
 
-    Per Owner rule update (DEC-041 & DEC-042):
-    - Missing/unverified Zalo report (``MISSING``, ``REVIEW``), uncompleted LMS comment
-      (``lms_status`` starting with ``❌``/``⚠️`` or ``nx_lms_checked is False``), or 0/N SPCK
-      submission in sessions 12, 13, 14 (``LMS_SPCK_MISSING``) counts as a teacher error.
+    Per Owner rule updates (DEC-041, DEC-042 & DEC-065):
+    - When ``include_lms=False`` (Zalo-only mode / Option A): only missing/unverified Zalo
+      report (``MISSING``, ``REVIEW``) counts as a failure; LMS and SPCK states are ignored.
+    - When ``include_lms=True`` (full mode): missing/unverified Zalo report (``MISSING``,
+      ``REVIEW``), uncompleted LMS comment (``lms_status`` starting with ``❌``/``⚠️`` or
+      ``nx_lms_checked is False``), or 0/N SPCK submission in sessions 12, 13, 14
+      (``LMS_SPCK_MISSING`` / ``LMS_SPCK_COMMENT_MISSING``) counts as a teacher error.
     - ``LATE`` (🟡 nộp trễ), ``DONE``, ``EXEMPT``, and ``NOT_SCANNED`` are not Zalo errors.
     - Content quality violations and partial SPCK sub-component issues (``LMS_SPCK_NOTE``) are
       reminders (``NOTE``) written to Teaching's ``Mô tả vấn đề (TE/TF/QC)`` column and do NOT mark
@@ -1136,6 +1285,8 @@ def is_failed(row: Any) -> bool:
         CATEGORY_MISSING,
         CATEGORY_REVIEW,
     }
+    if not include_lms:
+        return zalo_failed
 
     raw_st = row.get("scan_target")
     st: Mapping[str, Any] = raw_st if isinstance(raw_st, Mapping) else {}
@@ -1152,8 +1303,10 @@ def is_failed(row: Any) -> bool:
     return zalo_failed or lms_failed or spck_failed
 
 
-def is_spck_only_warning_row(row: Any) -> bool:
+def is_spck_only_warning_row(row: Any, *, include_lms: bool = True) -> bool:
     """Return True when Zalo and LMS comments are complete and the row only has SPCK missing/uncommented warning."""
+    if not include_lms:
+        return False
     if not isinstance(row, Mapping) or is_session_deferred(row):
         return False
 
@@ -1561,6 +1714,7 @@ __all__ = [
     "ISSUE_CODE_ZALO_REPORT_WRONG_DATE",
     "LESSON_14_EXEMPTION",
     "LESSON_14_EXEMPT_STATUS",
+    "LMS_CHECK_DISABLED_STATUS",
     "MANUAL_APPROVED_STATUS",
     "MANUAL_APPROVED_VERIFIED",
     "NOTE_ISSUE_CODES",
@@ -1598,5 +1752,7 @@ __all__ = [
     "normalize_lesson_number",
     "resolve_lms_status",
     "resolve_spck_status",
+    "sanitize_teacher_display",
+    "strip_teaching_ai_qc_notes",
     "validate_two_week_plan",
 ]

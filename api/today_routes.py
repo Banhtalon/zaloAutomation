@@ -192,7 +192,10 @@ async def sync_today_sessions(
             )
 
     dry_run = bool(container.settings.bcnb_dry_run)
-    effective_tick_lms = False if check_only else tick_lms
+    lms_enabled = bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
+    effective_tick_lms = False if (check_only or not lms_enabled) else tick_lms
     execution_mode = "dry-run" if (check_only or dry_run) else "production"
 
     if not check_only:
@@ -211,24 +214,39 @@ async def sync_today_sessions(
         "skip_completed_bcnb": skip_completed_bcnb,
         "check_only": check_only,
         "tick_lms": effective_tick_lms,
+        "lms_check_enabled": lms_enabled,
         "refresh_discovery_if_stale": refresh_discovery_if_stale,
         "selected_target_keys": normalized_selected_keys,
         "dry_run": (check_only or dry_run),
         "execution_mode": execution_mode,
     }
     mutates_external = execution_mode == "production" and not check_only
-    if resolved_scope == "current_week":
-        start_msg = (
-            "Đang kiểm tra Live LMS & Zalo tuần thực tế..."
-            if check_only
-            else "Đang quét Live & tick BCNB tuần thực tế..."
-        )
+    if lms_enabled:
+        if resolved_scope == "current_week":
+            start_msg = (
+                "Đang kiểm tra Live LMS & Zalo tuần thực tế..."
+                if check_only
+                else "Đang quét Live & tick BCNB tuần thực tế..."
+            )
+        else:
+            start_msg = (
+                f"Đang kiểm tra Live LMS & Zalo ngày {resolved_date}..."
+                if check_only
+                else f"Đang quét Live & tick BCNB đúng tuần ngày {resolved_date}..."
+            )
     else:
-        start_msg = (
-            f"Đang kiểm tra Live LMS & Zalo ngày {resolved_date}..."
-            if check_only
-            else f"Đang quét Live & tick BCNB đúng tuần ngày {resolved_date}..."
-        )
+        if resolved_scope == "current_week":
+            start_msg = (
+                "Đang kiểm tra Live Zalo tuần thực tế..."
+                if check_only
+                else "Đang quét Live Zalo & tick NX Zalo BCNB tuần thực tế..."
+            )
+        else:
+            start_msg = (
+                f"Đang kiểm tra Live Zalo ngày {resolved_date}..."
+                if check_only
+                else f"Đang quét Live Zalo & tick NX Zalo BCNB đúng tuần ngày {resolved_date}..."
+            )
     try:
         job_id = await container.job_repo.create_job(
             "TODAY_REALTIME_SYNC",
@@ -255,6 +273,7 @@ async def sync_today_sessions(
         "skip_completed_bcnb": skip_completed_bcnb,
         "check_only": check_only,
         "tick_lms": effective_tick_lms,
+        "lms_check_enabled": lms_enabled,
         "dry_run": (check_only or dry_run),
         "execution_mode": execution_mode,
     }

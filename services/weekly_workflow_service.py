@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from copy import deepcopy
+import inspect
 import json
 import re
 from typing import Any
@@ -195,6 +196,21 @@ def _sanitize_lms_summary(
     return summary
 
 
+WORKFLOW_LMS_DISABLED_SKIP_DETAIL = (
+    "Tạm tắt kiểm tra & tích LMS (Phương án A — chỉ kiểm tra Zalo)."
+)
+
+
+def _supports_kwarg(func: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 async def resolve_smart_scan_plan(
     container: Any,
     *,
@@ -203,6 +219,7 @@ async def resolve_smart_scan_plan(
     """Classify the active required_week into PLAN_REQUIRED, FULL_FIRST_SCAN, RESCAN_FAILED, or ALL_CLEAR."""
     settings = getattr(container, "settings", None)
     dry_run = bool(getattr(settings, "bcnb_dry_run", True))
+    lms_enabled = bool(getattr(settings, "zalo_lms_check_enabled", False))
     execution_mode = "dry-run" if dry_run else "production"
     max_age_minutes = int(getattr(settings, "zalo_plan_max_age_minutes", 30))
 
@@ -234,7 +251,11 @@ async def resolve_smart_scan_plan(
             "reason_code": str(validation.get("error_code") or "SCAN_PLAN_REQUIRED"),
             "message": str(
                 validation.get("message")
-                or "Chưa có kế hoạch tuần BCNB hợp lệ; hãy bấm Kế hoạch & Tick LMS."
+                or (
+                    "Chưa có kế hoạch tuần BCNB hợp lệ; hãy bấm Kế hoạch & Tick LMS."
+                    if lms_enabled
+                    else "Chưa có kế hoạch tuần BCNB hợp lệ; hãy bấm Dò kế hoạch tuần."
+                )
             ),
             "snapshot_id": validation.get("snapshot_id"),
             "required_week": validation.get("required_week"),
@@ -262,11 +283,14 @@ async def resolve_smart_scan_plan(
     ]
 
     try:
-        weekly_summary = await container.report_repo.get_weekly_summary(
-            week=req_w,
-            year=req_y,
-            execution_mode=execution_mode,
-        )
+        summary_kwargs: dict[str, Any] = {
+            "week": req_w,
+            "year": req_y,
+            "execution_mode": execution_mode,
+        }
+        if _supports_kwarg(container.report_repo.get_weekly_summary, "include_lms"):
+            summary_kwargs["include_lms"] = lms_enabled
+        weekly_summary = await container.report_repo.get_weekly_summary(**summary_kwargs)
     except WeeklySummaryError as exc:
         return {
             "available": False,
@@ -462,7 +486,11 @@ async def resolve_smart_scan_plan(
                 "reason_code": "NO_REQUIRED_WEEK_TARGETS",
                 "message": (
                     f"Kế hoạch tuần W{req_w}/{req_y} chưa có lớp đủ điều kiện quét; "
-                    "hãy kiểm tra lại hoặc bấm Kế hoạch & Tick LMS."
+                    + (
+                        "hãy kiểm tra lại hoặc bấm Kế hoạch & Tick LMS."
+                        if lms_enabled
+                        else "hãy kiểm tra lại hoặc bấm Dò kế hoạch tuần."
+                    )
                 ),
                 "snapshot_id": eff_snapshot_id,
                 "required_week": req_week_obj,
@@ -620,8 +648,11 @@ class WeeklyWorkflowCoordinator:
                 )
 
             dry_run = bool(container.settings.bcnb_dry_run)
+            lms_enabled = bool(
+                getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+            )
             execution_mode = "dry-run" if dry_run else "production"
-            if not dry_run:
+            if lms_enabled and not dry_run:
                 readiness = getattr(container, "production_readiness", None)
                 if readiness is not None and not bool(getattr(readiness, "ready", False)):
                     raise WorkflowConflictError(
@@ -636,6 +667,11 @@ class WeeklyWorkflowCoordinator:
                             "Còn thao tác bên ngoài chưa được đối soát; hãy kiểm tra audit trước khi chạy.",
                         )
 
+            step1_message = (
+                "Bước 1/3: Đang dò kế hoạch 2 tuần BCNB & nhóm Zalo..."
+                if lms_enabled
+                else "Bước 1/1: Đang dò kế hoạch 2 tuần BCNB & nhóm Zalo..."
+            )
             try:
                 discovery_job_id = await container.job_repo.create_job(
                     "ZALO_DISCOVERY",
@@ -643,7 +679,7 @@ class WeeklyWorkflowCoordinator:
                     retryable=True,
                     recoverable=True,
                     mutates_external=False,
-                    message="Bước 1/3: Đang dò kế hoạch 2 tuần BCNB & nhóm Zalo...",
+                    message=step1_message,
                     reject_if_active=True,
                 )
             except JobStateError as exc:
@@ -665,13 +701,14 @@ class WeeklyWorkflowCoordinator:
                 "status": "RUNNING",
                 "execution_mode": execution_mode,
                 "dry_run": dry_run,
+                "lms_check_enabled": lms_enabled,
                 "actor": str(actor or "admin").strip() or "admin",
                 "started_at": utc_iso(now_utc()),
                 "finished_at": None,
                 "cancel_requested": False,
                 "current_step": "discovery",
                 "active_job_id": discovery_job_id,
-                "message": "Bước 1/3: Đang dò kế hoạch 2 tuần BCNB & nhóm Zalo...",
+                "message": step1_message,
                 "steps": [
                     {
                         "key": "discovery",
@@ -685,17 +722,25 @@ class WeeklyWorkflowCoordinator:
                         "key": "lms_analysis",
                         "label": "Quét LMS & đối chiếu",
                         "job_type": "LMS_ANALYSIS",
-                        "status": "PENDING",
+                        "status": "PENDING" if lms_enabled else "SKIPPED",
                         "job_id": None,
-                        "detail": "Chờ bước Dò kế hoạch hoàn tất.",
+                        "detail": (
+                            "Chờ bước Dò kế hoạch hoàn tất."
+                            if lms_enabled
+                            else WORKFLOW_LMS_DISABLED_SKIP_DETAIL
+                        ),
                     },
                     {
                         "key": "lms_tick",
                         "label": "Tự động tích NX LMS",
                         "job_type": "LMS_AUTOMATION",
-                        "status": "PENDING",
+                        "status": "PENDING" if lms_enabled else "SKIPPED",
                         "job_id": None,
-                        "detail": "Chờ kết quả đối chiếu LMS.",
+                        "detail": (
+                            "Chờ kết quả đối chiếu LMS."
+                            if lms_enabled
+                            else WORKFLOW_LMS_DISABLED_SKIP_DETAIL
+                        ),
                     },
                 ],
                 "discovery_summary": None,
@@ -709,6 +754,7 @@ class WeeklyWorkflowCoordinator:
                     discovery_job_id=discovery_job_id,
                     dry_run=dry_run,
                     execution_mode=execution_mode,
+                    lms_enabled=lms_enabled,
                 ),
                 name=f"workflow-{workflow_id}",
             )
@@ -725,6 +771,7 @@ class WeeklyWorkflowCoordinator:
                 "initial_job_id": discovery_job_id,
                 "dry_run": dry_run,
                 "execution_mode": execution_mode,
+                "lms_check_enabled": lms_enabled,
                 "message": self._current["message"],
                 "workflow": self.snapshot(),
             }
@@ -764,6 +811,7 @@ class WeeklyWorkflowCoordinator:
         discovery_job_id: int,
         dry_run: bool,
         execution_mode: str,
+        lms_enabled: bool = True,
     ) -> None:
         db_path = getattr(getattr(container, "settings", None), "database_path", None)
         manager = getattr(container, "log_manager", None)
@@ -776,6 +824,7 @@ class WeeklyWorkflowCoordinator:
                 discovery_job_id=discovery_job_id,
                 dry_run=dry_run,
                 execution_mode=execution_mode,
+                lms_enabled=lms_enabled,
             )
 
     async def _run_plan_and_lms(
@@ -786,6 +835,7 @@ class WeeklyWorkflowCoordinator:
         discovery_job_id: int,
         dry_run: bool,
         execution_mode: str,
+        lms_enabled: bool = True,
     ) -> None:
         try:
             # --- STEP 1: ZALO_DISCOVERY ---
@@ -832,6 +882,27 @@ class WeeklyWorkflowCoordinator:
                 status="SUCCESS",
                 detail=f"Đã đồng bộ kế hoạch {req_label}.",
             )
+
+            if not lms_enabled:
+                self._update_step(
+                    "lms_analysis",
+                    status="SKIPPED",
+                    detail=WORKFLOW_LMS_DISABLED_SKIP_DETAIL,
+                )
+                self._update_step(
+                    "lms_tick",
+                    status="SKIPPED",
+                    detail=WORKFLOW_LMS_DISABLED_SKIP_DETAIL,
+                )
+                self._finish_workflow(
+                    status="SUCCESS",
+                    message=(
+                        f"✅ Hoàn tất Dò kế hoạch {req_label} "
+                        "(tạm tắt kiểm tra & tích LMS — chỉ kiểm tra Zalo). "
+                        "Sẵn sàng bấm Quét hoàn thành."
+                    ),
+                )
+                return
 
             # --- STEP 2: LMS_ANALYSIS ---
             self._current["current_step"] = "lms_analysis"

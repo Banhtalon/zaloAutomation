@@ -41,9 +41,13 @@ async def get_workflow_status(
         container,
         snapshot_id=clean_snap_id,
     )
+    lms_enabled = bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
     return {
         "workflow": container.workflow_coordinator.snapshot(),
         "smart_scan": smart_scan,
+        "lms_check_enabled": lms_enabled,
     }
 
 
@@ -82,11 +86,18 @@ async def start_smart_scan_workflow(
     if not isinstance(force_full, bool):
         force_full = False
 
+    lms_enabled = bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
     if container.workflow_coordinator.is_running():
         raise public_error(
             409,
             "WORKFLOW_ALREADY_ACTIVE",
-            "Đang có chuỗi Kế hoạch & Tick LMS chạy; hãy chờ hoàn tất rồi bấm Quét hoàn thành.",
+            (
+                "Đang có chuỗi Kế hoạch & Tick LMS chạy; hãy chờ hoàn tất rồi bấm Quét hoàn thành."
+                if lms_enabled
+                else "Đang có chuỗi Dò kế hoạch tuần chạy; hãy chờ hoàn tất rồi bấm Quét hoàn thành."
+            ),
         )
 
     smart = await resolve_smart_scan_plan(container, snapshot_id=snapshot_id)
@@ -94,7 +105,14 @@ async def start_smart_scan_workflow(
         raise public_error(
             409,
             str(smart.get("reason_code") or "SCAN_PLAN_REQUIRED"),
-            str(smart.get("message") or "Hãy bấm Kế hoạch & Tick LMS trước khi quét."),
+            str(
+                smart.get("message")
+                or (
+                    "Hãy bấm Kế hoạch & Tick LMS trước khi quét."
+                    if lms_enabled
+                    else "Hãy bấm Dò kế hoạch tuần trước khi quét."
+                )
+            ),
         )
 
     recommended_mode = str(smart.get("mode") or SMART_SCAN_MODE_FULL_FIRST)

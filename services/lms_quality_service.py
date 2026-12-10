@@ -1764,13 +1764,22 @@ def _resolve_active_lms_ai_reviewer(ai_reviewer: Any = None) -> Any:
         return ai_reviewer
     if os.getenv("ZALO_QUALITY_ISOLATED") == "1":
         return None
+    env_lms_check = os.getenv("ZALO_LMS_CHECK_ENABLED", "").strip().lower()
+    if env_lms_check in {"0", "false", "no", "off"}:
+        return None
     env_flag = os.getenv("LMS_AI_COMMENT_CHECK", "").strip().lower()
     if env_flag in {"0", "false", "no", "off"}:
         return None
     with contextlib.suppress(Exception):
         from googleform_autosubmit.config import Config
 
-        if not getattr(Config, "LMS_AI_COMMENT_CHECK", True):
+        if env_lms_check not in {"1", "true", "yes", "on"} and not getattr(
+            Config, "ZALO_LMS_CHECK_ENABLED", False
+        ):
+            return None
+        if env_flag not in {"1", "true", "yes", "on"} and not getattr(
+            Config, "LMS_AI_COMMENT_CHECK", False
+        ):
             return None
     if not os.getenv("GEMINI_API_KEY", "").strip():
         return None
@@ -6740,6 +6749,82 @@ def inspect_and_attach_quality_issues(
             result.pop("lms_fetch_unavailable", None)
             if st_dict is not None:
                 st_dict.pop("lms_fetch_unavailable", None)
+
+
+def attach_zalo_only_content_issues(scan_results: list[dict[str, Any]]) -> None:
+    """Evaluate and attach ONLY Zalo content issues (no LMS fetch/eval, no [LMS]/[SPCK])."""
+    for result in scan_results:
+        if not isinstance(result, dict):
+            continue
+        st = result.get("scan_target")
+        st_dict: dict[str, Any] | None = st if isinstance(st, dict) else None
+        prior_zalo_issues: list[Any] = []
+        seen_prior_zalo: set[str] = set()
+        for src in (result, st_dict):
+            if not isinstance(src, Mapping):
+                continue
+            for item_q in src.get("zalo_content_issues") or []:
+                qt = issue_text(item_q)
+                if qt and qt not in seen_prior_zalo:
+                    seen_prior_zalo.add(qt)
+                    prior_zalo_issues.append(item_q)
+
+        zalo_issues = list(
+            evaluate_zalo_content_issues(
+                result,
+                lms_summary_text="",
+            )
+        )
+        ev_state = str(result.get("evidence_state") or "").strip().upper()
+        ev = result.get("evidence")
+        clf = ev.get("classifier_result") if isinstance(ev, Mapping) else None
+        decision = (
+            str((clf.get("decision") if isinstance(clf, Mapping) else "") or "")
+            .strip()
+            .upper()
+        )
+        zalo_eval_indeterminate = (
+            bool(str(result.get("error_code") or "").strip())
+            or str(result.get("scan_status") or "").strip().upper() == "FAILED"
+            or (not ev_state or ev_state not in VERIFIED_EVIDENCE_STATES)
+            or decision
+            in {
+                "SCAN_FAILED",
+                "NOT_EVALUATED",
+                "ZALO_SYNC_INCOMPLETE",
+                "GROUP_IDENTITY_MISMATCH",
+                "MESSAGE_CAP_REACHED",
+                "AI_SUGGESTED_REPORT_NEEDS_REVIEW",
+                "TARGET_SESSION_AMBIGUOUS",
+                "UI_SENT_AT_UNREADABLE",
+            }
+            or any("cần kiểm tra thủ công" in issue_text(x) for x in zalo_issues)
+        )
+        if zalo_eval_indeterminate and prior_zalo_issues:
+            seen_zalo = {issue_text(x) for x in zalo_issues if issue_text(x)}
+            for prior_z in prior_zalo_issues:
+                pt = issue_text(prior_z)
+                if pt and pt not in seen_zalo:
+                    seen_zalo.add(pt)
+                    zalo_issues.append(prior_z)
+
+        if (
+            zalo_issues
+            or "zalo_content_issues" in result
+            or (st_dict is not None and "zalo_content_issues" in st_dict)
+        ):
+            result["zalo_content_issues"] = list(zalo_issues)
+            if st_dict is not None:
+                st_dict["zalo_content_issues"] = list(zalo_issues)
+
+        if (
+            zalo_issues
+            or "quality_issues" in result
+            or (st_dict is not None and "quality_issues" in st_dict)
+        ):
+            result["quality_issues"] = list(zalo_issues)
+            if st_dict is not None:
+                st_dict["quality_issues"] = list(zalo_issues)
 
 
 def is_lms_fetch_unavailable(

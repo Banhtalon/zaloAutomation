@@ -23,6 +23,7 @@ from services.report_status import (
     ISSUE_CODE_LMS_SPCK_NOTE,
     LESSON_14_EXEMPTION,
     LESSON_14_STATUS,
+    LMS_CHECK_DISABLED_STATUS,
     categorize_row,
     has_spck_comment_missing_fail,
     has_spck_missing_fail,
@@ -35,6 +36,7 @@ from services.report_status import (
     resolve_lms_status,
     resolve_spck_status,
     sanitize_teacher_display,
+    strip_teaching_ai_qc_notes,
 )
 
 
@@ -47,6 +49,21 @@ CSV_HEADERS: tuple[str, ...] = (
     "Trạng thái LMS",
     "Mô tả vấn đề (TE/TF/QC)",
     "Thời gian kiểm chứng",
+)
+
+CSV_HEADERS_ZALO_ONLY: tuple[str, ...] = (
+    "Mã lớp",
+    "Giáo viên",
+    "Buổi học",
+    "Ngày học",
+    "Trạng thái Zalo",
+    "Mô tả vấn đề (TE/TF/QC)",
+    "Thời gian kiểm chứng",
+)
+
+_LMS_OR_SPCK_TAG_PREFIX_RE = re.compile(
+    r"^(?:\[(?:NOTE|FAIL)\s*:\s*[A-Z0-9_]+\]\s*)?\[(?:LMS|SPCK)\]\s*",
+    flags=re.IGNORECASE,
 )
 
 MAX_WEEKLY_SUMMARY_SCAN_JOBS = 250
@@ -183,11 +200,12 @@ def build_weekly_summary_csv(
     *,
     is_dry_run: bool = False,
     execution_mode_badge: str | None = None,
+    include_lms: bool = True,
 ) -> str:
     """Build a UTF-8 with BOM CSV string containing only class management columns."""
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
-    writer.writerow(CSV_HEADERS)
+    writer.writerow(CSV_HEADERS if include_lms else CSV_HEADERS_ZALO_ONLY)
     dry_badge = (
         str(execution_mode_badge or "DRY-RUN").strip()
         if is_dry_run or str(execution_mode_badge or "").strip().upper() == "DRY-RUN"
@@ -205,46 +223,60 @@ def build_weekly_summary_csv(
         )
         if dry_badge and f"[{dry_badge}]" not in zalo_status:
             zalo_status = f"[{dry_badge}] {zalo_status}" if zalo_status else f"[{dry_badge}]"
-        lms_status = resolve_lms_status(row, str(row.get("lms_status") or "").strip())
         issue_desc = str(row.get("issue_description") or "").strip()
         if issue_desc:
             issue_desc = _resolve_row_issue_description(
                 {"qc_issue_note": issue_desc},
                 st={},
+                include_lms=include_lms,
             )
-        else:
-            issue_desc = _resolve_row_issue_description(row, st=st)
+        if not issue_desc:
+            issue_desc = _resolve_row_issue_description(row, st=st, include_lms=include_lms)
         raw_teacher = row.get("teacher")
         teacher_val = (
             sanitize_teacher_display(raw_teacher, "Chưa phân công")
             if raw_teacher is not None and str(raw_teacher).strip()
             else raw_teacher
         )
-        writer.writerow(
-            [
-                sanitize_csv_cell(row.get("class_code")),
-                sanitize_csv_cell(teacher_val),
-                sanitize_csv_cell(row.get("lesson")),
-                sanitize_csv_cell(row.get("class_date")),
-                sanitize_csv_cell(zalo_status),
-                sanitize_csv_cell(lms_status),
-                sanitize_csv_cell(issue_desc),
-                sanitize_csv_cell(row.get("verified_at")),
-            ]
-        )
+        if include_lms:
+            lms_status = resolve_lms_status(row, str(row.get("lms_status") or "").strip())
+            writer.writerow(
+                [
+                    sanitize_csv_cell(row.get("class_code")),
+                    sanitize_csv_cell(teacher_val),
+                    sanitize_csv_cell(row.get("lesson")),
+                    sanitize_csv_cell(row.get("class_date")),
+                    sanitize_csv_cell(zalo_status),
+                    sanitize_csv_cell(lms_status),
+                    sanitize_csv_cell(issue_desc),
+                    sanitize_csv_cell(row.get("verified_at")),
+                ]
+            )
+        else:
+            writer.writerow(
+                [
+                    sanitize_csv_cell(row.get("class_code")),
+                    sanitize_csv_cell(teacher_val),
+                    sanitize_csv_cell(row.get("lesson")),
+                    sanitize_csv_cell(row.get("class_date")),
+                    sanitize_csv_cell(zalo_status),
+                    sanitize_csv_cell(issue_desc),
+                    sanitize_csv_cell(row.get("verified_at")),
+                ]
+            )
     return "\ufeff" + buffer.getvalue()
 
 
-def is_failed_weekly_summary_row(row: Any) -> bool:
-    """Return True when a weekly summary row has an unresolved Zalo, LMS, or FAIL quality issue."""
-    return is_failed(row)
+def is_failed_weekly_summary_row(row: Any, *, include_lms: bool = True) -> bool:
+    """Return True when a weekly summary row has an unresolved Zalo (or LMS/SPCK when include_lms=True) error."""
+    return is_failed(row, include_lms=include_lms)
 
 
-def failed_row_sort_priority(row: Any) -> int:
+def failed_row_sort_priority(row: Any, *, include_lms: bool = True) -> int:
     """Sort key placing dual-fail (Zalo + LMS) rows first, then single-fail, review, and SPCK-only."""
     if not isinstance(row, Mapping):
         return 5
-    if is_spck_only_warning_row(row):
+    if include_lms and is_spck_only_warning_row(row, include_lms=True):
         return 4
     row_dict: dict[str, Any] = dict(row)
     raw_st = row_dict.get("scan_target")
@@ -256,6 +288,8 @@ def failed_row_sort_priority(row: Any) -> int:
     )
     zalo_status = normalize_zalo_status_text(raw_zalo_val or "", item=row_dict, st=st_dict)
     zalo_missing = categorize_row({**row_dict, "zalo_status": zalo_status}) == CATEGORY_MISSING
+    if not include_lms:
+        return 0 if zalo_missing else 1
     raw_lms = str(row_dict.get("lms_status") or st_dict.get("lms_status") or "").strip()
     nx_lms = row_dict.get("nx_lms_checked")
     if not isinstance(nx_lms, bool):
@@ -275,10 +309,16 @@ def failed_row_sort_priority(row: Any) -> int:
 
 def filter_failed_weekly_summary_rows(
     rows: list[dict[str, Any]],
+    *,
+    include_lms: bool = True,
 ) -> list[dict[str, Any]]:
-    """Filter weekly summary rows to only classes with Zalo or LMS errors, prioritized by severity."""
-    failed = [row for row in (rows or []) if is_failed_weekly_summary_row(row)]
-    return sorted(failed, key=failed_row_sort_priority)
+    """Filter weekly summary rows to only classes with unresolved errors, prioritized by severity."""
+    failed = [
+        row
+        for row in (rows or [])
+        if is_failed_weekly_summary_row(row, include_lms=include_lms)
+    ]
+    return sorted(failed, key=lambda r: failed_row_sort_priority(r, include_lms=include_lms))
 
 
 def _parse_json(raw: Any, fallback: Any = None) -> Any:
@@ -525,10 +565,28 @@ def _resolve_row_evaluation_status(
     raw_evaluation_status: str = "",
     row: Mapping[str, Any] | None = None,
     category: str | None = None,
+    include_lms: bool = True,
 ) -> str:
     """Resolve the unified Teaching evaluation status for a weekly summary row."""
     if row is not None and is_session_deferred(row):
         return "⏳ Chưa tới giờ kiểm tra"
+    if not include_lms:
+        row_cat_zalo = category or categorize_row(
+            {
+                **(dict(row) if isinstance(row, Mapping) else {}),
+                "zalo_status": zalo_status,
+                "nx_zalo_checked": nx_zalo_checked,
+            }
+        )
+        if row_cat_zalo == CATEGORY_EXEMPT:
+            return "✅ Miễn báo cáo (Buổi 14)"
+        if row_cat_zalo in {CATEGORY_DONE, CATEGORY_LATE}:
+            return "✅ Đã hoàn thành nhận xét Zalo"
+        if row_cat_zalo == CATEGORY_MISSING:
+            return "❌ Chưa nhận xét Zalo"
+        if row_cat_zalo == CATEGORY_NOT_SCANNED:
+            return "⏳ Chưa quét Zalo"
+        return "⚠️ Zalo cần kiểm tra"
     if row is not None:
         lms_status = resolve_lms_status(row, lms_status)
     clean_raw = str(raw_evaluation_status or "").strip()
@@ -659,6 +717,7 @@ def _resolve_row_issue_description(
     *,
     st: dict[str, Any],
     fb: dict[str, Any] | None = None,
+    include_lms: bool = True,
 ) -> str:
     """Combine QC issue notes, LMS quality issues, and Zalo content warnings."""
     parts: list[str] = []
@@ -753,8 +812,11 @@ def _resolve_row_issue_description(
 
     def _add_one(raw_segment: str, *, is_auto: bool = False) -> None:
         nonlocal has_compound_summary
-        cleaned = " ".join(str(raw_segment or "").split()).strip(" ;")
+        sanitized_seg = strip_teaching_ai_qc_notes(raw_segment)
+        cleaned = " ".join(sanitized_seg.split()).strip(" ;")
         if not cleaned:
+            return
+        if not include_lms and _LMS_OR_SPCK_TAG_PREFIX_RE.match(cleaned):
             return
         if is_auto and (
             legacy_dup_re.match(cleaned)
@@ -810,16 +872,37 @@ def _resolve_row_issue_description(
         if isinstance(val, Mapping):
             structured_text = issue_text(val)
             if structured_text:
+                if not include_lms and (
+                    issue_code(val).startswith("LMS_")
+                    or _LMS_OR_SPCK_TAG_PREFIX_RE.match(structured_text)
+                ):
+                    return
                 _add_one(structured_text, is_auto=True)
             return
         text = str(val).strip()
         if not text:
             return
+        if not include_lms and "|" in text:
+            pipe_parts = [p.strip() for p in re.split(r"\s*\|\s*", text) if p.strip()]
+            if len(pipe_parts) > 1:
+                for pipe_part in pipe_parts:
+                    _add(pipe_part, split_semicolon=split_semicolon, is_auto=is_auto)
+                return
         segments = _split_display_issues(text)
         if len(segments) > 1:
             for segment in segments:
                 _add(segment, is_auto=is_auto)
             return
+        if not include_lms:
+            m_auto_wrap = re.fullmatch(
+                r"\[Auto\s+QC:\s*(.*)\]",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if m_auto_wrap:
+                for inner_seg in m_auto_wrap.group(1).split(";"):
+                    _add(inner_seg, is_auto=True)
+                return
         # Unwrap legacy [Auto QC: ...] blocks or [LMS]/[Zalo] auto segments so embedded issues deduplicate cleanly
         manual_note, auto_segments = split_checker_issue_note(text)
         if auto_segments or re.search(r"\[Auto\s+QC:\s*", text, flags=re.IGNORECASE):
@@ -835,9 +918,16 @@ def _resolve_row_issue_description(
             _add_one(text, is_auto=is_auto)
 
     fb_dict = fb or {}
-    qc_note = _first_defined_str(item, st, fb_dict, key="qc_issue_note")
+    qc_note = strip_teaching_ai_qc_notes(
+        _first_defined_str(item, st, fb_dict, key="qc_issue_note")
+    )
     _add(qc_note, split_semicolon=False)
-    for key in ("quality_issues", "lms_quality_issues", "zalo_content_issues"):
+    issue_list_keys = (
+        ("quality_issues", "lms_quality_issues", "zalo_content_issues")
+        if include_lms
+        else ("quality_issues", "zalo_content_issues")
+    )
+    for key in issue_list_keys:
         _add(
             next(
                 (src[key] for src in (item, st) if key in src and src[key] is not None),
@@ -845,7 +935,11 @@ def _resolve_row_issue_description(
             ),
             is_auto=True,
         )
-    lms_summary = _first_defined_str(item, st, fb_dict, key="lms_lesson_summary")
+    lms_summary = (
+        _first_defined_str(item, st, fb_dict, key="lms_lesson_summary")
+        if include_lms
+        else ""
+    )
     for zalo_issue in evaluate_zalo_content_issues(
         item,
         lms_summary_text=lms_summary,
@@ -878,6 +972,7 @@ def _sanitize_dashboard_item(
     job_timestamp: str,
     snapshot_id: Any = None,
     fallback_bcnb_meta: dict[str, Any] | None = None,
+    include_lms: bool = True,
 ) -> dict[str, Any]:
     scan_target = item.get("scan_target")
     st = dict(scan_target) if isinstance(scan_target, dict) else {}
@@ -917,6 +1012,8 @@ def _sanitize_dashboard_item(
 
     for note_key in ("qc_issue_note", "instructor_note"):
         defined_note = _first_defined_str(item, st, fb, key=note_key)
+        if note_key == "qc_issue_note":
+            defined_note = strip_teaching_ai_qc_notes(defined_note)
         if any(note_key in src and src.get(note_key) is not None for src in (item, st, fb)):
             st[note_key] = defined_note
 
@@ -984,14 +1081,19 @@ def _sanitize_dashboard_item(
         if isinstance(value, Mapping):
             lms_inspection[key] = dict(value)
             st[key] = dict(value)
-    resolved_lms_status = (
-        "⏳ Chưa tới giờ kiểm tra" if session_deferred else resolve_lms_status(item, lms_status)
-    )
-    if resolved_lms_status == "Chưa quét LMS":
-        if nx_lms_checked is True:
-            resolved_lms_status = "✅ Đã nộp LMS"
-        elif nx_lms_checked is False:
-            resolved_lms_status = "❌ Chưa nộp LMS"
+    if not include_lms:
+        resolved_lms_status = LMS_CHECK_DISABLED_STATUS
+    else:
+        resolved_lms_status = (
+            "⏳ Chưa tới giờ kiểm tra"
+            if session_deferred
+            else resolve_lms_status(item, lms_status)
+        )
+        if resolved_lms_status == "Chưa quét LMS":
+            if nx_lms_checked is True:
+                resolved_lms_status = "✅ Đã nộp LMS"
+            elif nx_lms_checked is False:
+                resolved_lms_status = "❌ Chưa nộp LMS"
 
     is_lesson_14_exempt = _is_lesson_14_exempt_item(item, st)
     zalo_status_str = normalize_zalo_status_text(
@@ -1018,11 +1120,13 @@ def _sanitize_dashboard_item(
         nx_lms_checked=nx_lms_checked,
         raw_evaluation_status=str(st.get("evaluation_status") or ""),
         row=eval_row_ctx,
+        include_lms=include_lms,
     )
     issue_description = _resolve_row_issue_description(
         item,
         st=st,
         fb=fb,
+        include_lms=include_lms,
     )
     instructor_note = _first_defined_str(item, st, fb, key="instructor_note")
 
@@ -1106,9 +1210,10 @@ def _sanitize_dashboard_item(
         "status": zalo_status_str,
         "status_detail": raw_status_detail,
         "lms_status": resolved_lms_status,
+        **({"lms_check_disabled": True} if not include_lms else {}),
         "evaluation_status": evaluation_status,
         "issue_description": issue_description,
-        "qc_issue_note": str(st.get("qc_issue_note") or ""),
+        "qc_issue_note": strip_teaching_ai_qc_notes(st.get("qc_issue_note") or ""),
         "instructor_note": instructor_note,
         "khoi": str(st.get("khoi") or ""),
         "bcnb_session_id": str(st.get("bcnb_session_id") or ""),
@@ -1145,7 +1250,7 @@ def _sanitize_dashboard_item(
         "evidence": sanitized_evidence,
     }
     sanitized_item["category"] = categorize_row(sanitized_item)
-    sanitized_item["is_failed"] = is_failed(sanitized_item)
+    sanitized_item["is_failed"] = is_failed(sanitized_item, include_lms=include_lms)
     return sanitized_item
 
 
@@ -1517,6 +1622,7 @@ class ReportRepository:
         job_id: int | None = None,
         execution_mode: str | None = "production",
         include_dry_run: bool = False,
+        include_lms: bool = True,
     ) -> dict[str, Any]:
         """Aggregate Zalo scan results and LMS status for a selected week from SQLite."""
         requested_mode = (
@@ -2039,10 +2145,12 @@ class ReportRepository:
                     "execution_mode": requested_mode,
                     "is_dry_run": requested_mode == "dry-run",
                     "execution_mode_badge": execution_mode_badge,
+                    "lms_check_enabled": bool(include_lms),
                     "available_weeks": available_weeks,
                     "jobs": [],
                     "summary": {
                         "total": 0,
+                        "failed_count": 0,
                         "zalo_completed": 0,
                         "zalo_reported": 0,
                         "zalo_exempt": 0,
@@ -2054,6 +2162,7 @@ class ReportRepository:
                         "lms_pending_tick": 0,
                         "lms_overdue": 0,
                         "lms_unscanned": 0,
+                        "lms_check_enabled": bool(include_lms),
                     },
                     "lms_summary": {
                         "has_lms_data": False,
@@ -4247,6 +4356,7 @@ class ReportRepository:
                 lms_status=lms_status,
                 job_timestamp=job_ts,
                 fallback_bcnb_meta=fallback_meta,
+                include_lms=include_lms,
             )
             resolved_lms_status = str(sanitized.get("lms_status") or lms_status)
             sanitized_items.append(sanitized)
@@ -4268,6 +4378,7 @@ class ReportRepository:
                 or "—",
                 "zalo_status": str(sanitized.get("status") or "Chưa xác định").strip(),
                 "lms_status": resolved_lms_status,
+                **({"lms_check_disabled": True} if not include_lms else {}),
                 **{
                     key: sanitized[key]
                     for key in ("lms_attendance", "lms_comments", "lms_spck")
@@ -4357,7 +4468,9 @@ class ReportRepository:
                     fb_def_reason = str(
                         fb_meta.get("deferred_reason") or fb_meta.get("eligibility_reason") or ""
                     ).strip()
-                    if fb_deferred:
+                    if not include_lms:
+                        raw_lms_status = LMS_CHECK_DISABLED_STATUS
+                    elif fb_deferred:
                         raw_lms_status = "⏳ Chưa tới giờ kiểm tra"
                     else:
                         raw_lms_status = _resolve_lms_status_for_session(
@@ -4386,6 +4499,7 @@ class ReportRepository:
                         nx_lms_checked=m_nx_lms,
                         raw_evaluation_status=str(fb_meta.get("evaluation_status") or ""),
                         row=({**fb_meta, "session_deferred": True} if fb_deferred else fb_meta),
+                        include_lms=include_lms,
                     )
                     unscanned_row: dict[str, Any] = {
                         "class_code": code,
@@ -4394,11 +4508,14 @@ class ReportRepository:
                         "class_date": display_date,
                         "zalo_status": "Chưa quét Zalo",
                         "lms_status": raw_lms_status,
+                        **({"lms_check_disabled": True} if not include_lms else {}),
                         "evaluation_status": eval_status,
                         "issue_description": _resolve_row_issue_description(
-                            fb_meta, st=fb_meta, fb=fb_meta
+                            fb_meta, st=fb_meta, fb=fb_meta, include_lms=include_lms
                         ),
-                        "qc_issue_note": str(fb_meta.get("qc_issue_note") or ""),
+                        "qc_issue_note": strip_teaching_ai_qc_notes(
+                            fb_meta.get("qc_issue_note") or ""
+                        ),
                         "instructor_note": str(fb_meta.get("instructor_note") or ""),
                         "khoi": str(fb_meta.get("khoi") or ""),
                         "bcnb_session_id": str(fb_meta.get("bcnb_session_id") or ""),
@@ -4436,7 +4553,9 @@ class ReportRepository:
                         ),
                     }
                     unscanned_row["category"] = categorize_row(unscanned_row)
-                    unscanned_row["is_failed"] = is_failed(unscanned_row)
+                    unscanned_row["is_failed"] = is_failed(
+                        unscanned_row, include_lms=include_lms
+                    )
                     rows.append(unscanned_row)
 
             for code in bcnb_lms_classes_in_week:
@@ -4452,7 +4571,9 @@ class ReportRepository:
                 fb_def_reason = str(
                     fb_meta.get("deferred_reason") or fb_meta.get("eligibility_reason") or ""
                 ).strip()
-                if fb_deferred:
+                if not include_lms:
+                    lms_status = LMS_CHECK_DISABLED_STATUS
+                elif fb_deferred:
                     lms_status = "⏳ Chưa tới giờ kiểm tra"
                 eval_status = _resolve_row_evaluation_status(
                     zalo_status="Chưa quét Zalo",
@@ -4461,6 +4582,7 @@ class ReportRepository:
                     nx_lms_checked=fb_meta.get("nx_lms_checked"),
                     raw_evaluation_status=str(fb_meta.get("evaluation_status") or ""),
                     row=({**fb_meta, "session_deferred": True} if fb_deferred else fb_meta),
+                    include_lms=include_lms,
                 )
                 lms_only_row: dict[str, Any] = {
                     "class_code": code,
@@ -4472,11 +4594,14 @@ class ReportRepository:
                     or "—",
                     "zalo_status": "Chưa quét Zalo",
                     "lms_status": lms_status,
+                    **({"lms_check_disabled": True} if not include_lms else {}),
                     "evaluation_status": eval_status,
                     "issue_description": _resolve_row_issue_description(
-                        fb_meta, st=fb_meta, fb=fb_meta
+                        fb_meta, st=fb_meta, fb=fb_meta, include_lms=include_lms
                     ),
-                    "qc_issue_note": str(fb_meta.get("qc_issue_note") or ""),
+                    "qc_issue_note": strip_teaching_ai_qc_notes(
+                        fb_meta.get("qc_issue_note") or ""
+                    ),
                     "instructor_note": str(fb_meta.get("instructor_note") or ""),
                     "khoi": str(fb_meta.get("khoi") or ""),
                     "bcnb_session_id": str(fb_meta.get("bcnb_session_id") or ""),
@@ -4494,7 +4619,7 @@ class ReportRepository:
                     ),
                 }
                 lms_only_row["category"] = categorize_row(lms_only_row)
-                lms_only_row["is_failed"] = is_failed(lms_only_row)
+                lms_only_row["is_failed"] = is_failed(lms_only_row, include_lms=include_lms)
                 rows.append(lms_only_row)
 
         zalo_exempt = sum(
@@ -4513,40 +4638,54 @@ class ReportRepository:
             0,
             len(rows) - zalo_completed - zalo_late - zalo_exempt - zalo_unscanned,
         )
+        failed_count = sum(1 for r in rows if bool(r.get("is_failed")))
 
-        lms_completed = sum(
-            1
-            for r in rows
-            if str(r.get("lms_status") or "")
-            in {
-                "✅ Đã nhận xét & Tích BCNB",
-                "✅ Đã tích trên BCNB",
-                "✅ Đã nộp LMS",
-            }
-        )
-        lms_dry_run = sum(
-            1 for r in rows if str(r.get("lms_status") or "") == "🧪 Đã nhận xét (Dry-run LMS)"
-        )
-        lms_pending_tick = sum(
-            1 for r in rows if str(r.get("lms_status") or "") == "⏳ Đã nhận xét (Chờ tích BCNB)"
-        )
-        lms_overdue = sum(1 for r in rows if str(r.get("lms_status") or "").startswith(("❌", "⚠️")))
-        lms_unscanned = max(
-            0,
-            len(rows) - lms_completed - lms_dry_run - lms_pending_tick - lms_overdue,
-        )
-
-        summary_lms_fetch_unavailable = bool(
-            (
-                target_job.get("lms_fetch_unavailable")
-                if job_id is not None and target_job is not None
-                else (
-                    matching_jobs_chronological[-1].get("lms_fetch_unavailable")
-                    if matching_jobs_chronological
-                    else False
-                )
+        if include_lms:
+            lms_completed = sum(
+                1
+                for r in rows
+                if str(r.get("lms_status") or "")
+                in {
+                    "✅ Đã nhận xét & Tích BCNB",
+                    "✅ Đã tích trên BCNB",
+                    "✅ Đã nộp LMS",
+                }
             )
-            or any(bool(s.get("lms_fetch_unavailable")) for s in sanitized_items)
+            lms_dry_run = sum(
+                1 for r in rows if str(r.get("lms_status") or "") == "🧪 Đã nhận xét (Dry-run LMS)"
+            )
+            lms_pending_tick = sum(
+                1 for r in rows if str(r.get("lms_status") or "") == "⏳ Đã nhận xét (Chờ tích BCNB)"
+            )
+            lms_overdue = sum(
+                1 for r in rows if str(r.get("lms_status") or "").startswith(("❌", "⚠️"))
+            )
+            lms_unscanned = max(
+                0,
+                len(rows) - lms_completed - lms_dry_run - lms_pending_tick - lms_overdue,
+            )
+        else:
+            lms_completed = 0
+            lms_dry_run = 0
+            lms_pending_tick = 0
+            lms_overdue = 0
+            lms_unscanned = 0
+
+        summary_lms_fetch_unavailable = (
+            bool(
+                (
+                    target_job.get("lms_fetch_unavailable")
+                    if job_id is not None and target_job is not None
+                    else (
+                        matching_jobs_chronological[-1].get("lms_fetch_unavailable")
+                        if matching_jobs_chronological
+                        else False
+                    )
+                )
+                or any(bool(s.get("lms_fetch_unavailable")) for s in sanitized_items)
+            )
+            if include_lms
+            else False
         )
 
         return {
@@ -4559,11 +4698,13 @@ class ReportRepository:
             "execution_mode": requested_mode,
             "is_dry_run": requested_mode == "dry-run",
             "execution_mode_badge": execution_mode_badge,
+            "lms_check_enabled": bool(include_lms),
             "lms_fetch_unavailable": summary_lms_fetch_unavailable,
             "available_weeks": available_weeks,
             "jobs": jobs_for_week,
             "summary": {
                 "total": len(rows),
+                "failed_count": failed_count,
                 "zalo_completed": zalo_completed,
                 "zalo_reported": zalo_completed + zalo_late,
                 "zalo_exempt": zalo_exempt,
@@ -4576,34 +4717,49 @@ class ReportRepository:
                 "lms_overdue": lms_overdue,
                 "lms_unscanned": lms_unscanned,
                 "lms_fetch_unavailable": summary_lms_fetch_unavailable,
+                "lms_check_enabled": bool(include_lms),
             },
-            "lms_summary": {
-                "has_lms_data": bool(
-                    latest_preview is not None or latest_exec is not None or audits
-                ),
-                "analysis_job_id": (
-                    latest_preview["analysis_job_id"] if latest_preview is not None else None
-                ),
-                "execution_job_id": (
-                    latest_exec["execution_job_id"] if latest_exec is not None else None
-                ),
-                "missing_count": sum(
-                    1 for s in lms_status_by_class.values() if s.startswith(("❌", "⚠️"))
-                ),
-                "ticked_count": sum(
-                    1 for s in lms_status_by_class.values() if s == "✅ Đã nhận xét & Tích BCNB"
-                ),
-                "dry_run_count": sum(
-                    1 for s in lms_status_by_class.values() if s == "🧪 Đã nhận xét (Dry-run LMS)"
-                ),
-                "pending_tick_count": sum(
-                    1 for s in lms_status_by_class.values() if s == "⏳ Đã nhận xét (Chờ tích BCNB)"
-                ),
-                "already_checked_count": sum(
-                    1 for s in lms_status_by_class.values() if s == "✅ Đã tích trên BCNB"
-                ),
-                "lms_fetch_unavailable": summary_lms_fetch_unavailable,
-            },
+            "lms_summary": (
+                {
+                    "has_lms_data": bool(
+                        latest_preview is not None or latest_exec is not None or audits
+                    ),
+                    "analysis_job_id": (
+                        latest_preview["analysis_job_id"] if latest_preview is not None else None
+                    ),
+                    "execution_job_id": (
+                        latest_exec["execution_job_id"] if latest_exec is not None else None
+                    ),
+                    "missing_count": sum(
+                        1 for s in lms_status_by_class.values() if s.startswith(("❌", "⚠️"))
+                    ),
+                    "ticked_count": sum(
+                        1 for s in lms_status_by_class.values() if s == "✅ Đã nhận xét & Tích BCNB"
+                    ),
+                    "dry_run_count": sum(
+                        1 for s in lms_status_by_class.values() if s == "🧪 Đã nhận xét (Dry-run LMS)"
+                    ),
+                    "pending_tick_count": sum(
+                        1 for s in lms_status_by_class.values() if s == "⏳ Đã nhận xét (Chờ tích BCNB)"
+                    ),
+                    "already_checked_count": sum(
+                        1 for s in lms_status_by_class.values() if s == "✅ Đã tích trên BCNB"
+                    ),
+                    "lms_fetch_unavailable": summary_lms_fetch_unavailable,
+                }
+                if include_lms
+                else {
+                    "has_lms_data": False,
+                    "analysis_job_id": None,
+                    "execution_job_id": None,
+                    "missing_count": 0,
+                    "ticked_count": 0,
+                    "dry_run_count": 0,
+                    "pending_tick_count": 0,
+                    "already_checked_count": 0,
+                    "lms_fetch_unavailable": False,
+                }
+            ),
             "rows": rows,
             "items": sanitized_items,
         }

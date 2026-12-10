@@ -50,6 +50,7 @@ from services.bcnb_safety import (
 from services.browser_job_guard import exclusive_browser_job
 from services.external_gateways import ExternalGateways
 from services.lms_quality_service import (
+    attach_zalo_only_content_issues,
     fetch_and_evaluate_lms_quality,
     inspect_and_attach_quality_issues_async,
     is_lms_fetch_unavailable,
@@ -946,6 +947,7 @@ def _collect_row_verifiable_auto_issues(
     existing_note: str | None,
     lms_slots_by_class: dict[str, list[dict[str, Any]]] | None,
     proven_auto_issues: Sequence[Any] | None = None,
+    lms_check_enabled: bool = True,
 ) -> tuple[list[Any], bool]:
     """Return ``(effective_auto_issues, should_sync_note)`` for one BCNB row."""
     _, existing_auto = split_checker_issue_note(
@@ -971,6 +973,58 @@ def _collect_row_verifiable_auto_issues(
                 for marker in _ZALO_MANUAL_CHECK_MARKERS
             )
         ]
+
+    if not lms_check_enabled:
+        existing_zalo_auto: list[Any] = [
+            x for x in existing_auto if issue_text(x).upper().startswith("[ZALO]")
+        ]
+        preserved_non_zalo_auto: list[Any] = [
+            x
+            for x in existing_auto
+            if not issue_text(x).upper().startswith("[ZALO]")
+        ]
+        combined_zalo_only = [*zalo_auto, *preserved_non_zalo_auto]
+        if existing_auto and zalo_indeterminate and zalo_auto:
+            def _to_structured_or_raw_zalo(item: Any) -> Any:
+                return (
+                    coerce_structured_issue(item)
+                    if issue_code(item) != ISSUE_CODE_LEGACY_UNCLASSIFIED_FAIL
+                    else item
+                )
+
+            cur_zi = list(result.get("zalo_content_issues") or [])
+            seen_zi = {issue_text(item) for item in cur_zi if issue_text(item)}
+            for restored_z in zalo_auto:
+                rz_text = issue_text(restored_z)
+                if rz_text and rz_text not in seen_zi:
+                    seen_zi.add(rz_text)
+                    cur_zi.append(_to_structured_or_raw_zalo(restored_z))
+            result["zalo_content_issues"] = cur_zi
+            if isinstance(result.get("scan_target"), dict):
+                result["scan_target"]["zalo_content_issues"] = list(cur_zi)
+
+            cur_qi = list(result.get("quality_issues") or [])
+            seen_qi = {issue_text(item) for item in cur_qi if issue_text(item)}
+            for restored_z in zalo_auto:
+                rz_text = issue_text(restored_z)
+                if rz_text and rz_text not in seen_qi:
+                    seen_qi.add(rz_text)
+                    cur_qi.append(_to_structured_or_raw_zalo(restored_z))
+            result["quality_issues"] = cur_qi
+            if isinstance(result.get("scan_target"), dict):
+                result["scan_target"]["quality_issues"] = list(cur_qi)
+
+        before_clean = preserve_bcnb_note_text(existing_note)
+        merged = merge_checker_issue_note(
+            before_clean,
+            combined_zalo_only,
+            proven_auto_issues=proven_auto_issues,
+        )
+        if not zalo_auto and not existing_zalo_auto:
+            should_sync = False
+        else:
+            should_sync = merged != before_clean
+        return combined_zalo_only, should_sync
 
     raw_lms = [
         x
@@ -1387,8 +1441,10 @@ async def update_bcnb_reports(
     check_only: bool = False,
     defer_unexpired_checker_notes: bool = False,
     defer_all_new_checker_notes: bool = False,
+    lms_check_enabled: bool = True,
 ) -> dict[str, Any]:
     """Update both bounded weeks with exact-row matching and server read-back."""
+    effective_tick_lms = bool(tick_lms) and bool(lms_check_enabled)
     await job_repo.ensure_not_cancelled(job_id)
     if scan_plan:
         raw_weeks = scan_plan.get("selected_weeks") or []
@@ -1499,16 +1555,20 @@ async def update_bcnb_reports(
             or _result_period_pair(r) in active_pairs
         )
     ]
-    resolved_lms_slots = await fetch_and_evaluate_lms_quality(
-        page,
-        scoped_results,
-        lms_slots_by_class=lms_slots_by_class,
-        lms_quality_gateway=lms_quality_gateway,
-        ai_reviewer=lms_ai_reviewer,
-        latest_week=latest_pair,
-        now=current_time,
-        reset_ai_batch_counter=reset_ai_batch_counter,
-    )
+    if lms_check_enabled:
+        resolved_lms_slots = await fetch_and_evaluate_lms_quality(
+            page,
+            scoped_results,
+            lms_slots_by_class=lms_slots_by_class,
+            lms_quality_gateway=lms_quality_gateway,
+            ai_reviewer=lms_ai_reviewer,
+            latest_week=latest_pair,
+            now=current_time,
+            reset_ai_batch_counter=reset_ai_batch_counter,
+        )
+    else:
+        resolved_lms_slots = None
+        attach_zalo_only_content_issues(scoped_results)
 
     lms_times_by_identity: dict[tuple[int, int, str, str, str], tuple[str | None, str | None]] = {}
     for scoped_item in scoped_results:
@@ -1579,6 +1639,9 @@ async def update_bcnb_reports(
         row_date_iso = str(row_obj.get("ngay_hoc_iso") or "").strip()
         if row_date_iso and not target_result.get("ngay_hoc_iso"):
             target_result["ngay_hoc_iso"] = row_date_iso
+        if not lms_check_enabled:
+            attach_zalo_only_content_issues([target_result])
+            return False
         page_used_for_lms = False
         if (
             lms_slots_by_class is None
@@ -1662,6 +1725,7 @@ async def update_bcnb_reports(
             existing_note=existing_note,
             lms_slots_by_class=resolved_lms_slots,
             proven_auto_issues=proven_auto_issues,
+            lms_check_enabled=lms_check_enabled,
         )
         if not should_sync:
             return lms_used_page
@@ -2388,13 +2452,13 @@ async def update_bcnb_reports(
 
             # Stage B: BCNB NX LMS checkbox tick (positive verification required)
             lms_target = matched_result or unique_meta_result
-            if tick_lms and lms_target is None and row_is_lesson_14 and not row_missing_zalo:
+            if effective_tick_lms and lms_target is None and row_is_lesson_14 and not row_missing_zalo:
                 lms_target = _apply_lesson_14_result(scan_results, bcnb_row)
                 _attach_bcnb_row_metadata(lms_target, bcnb_row)
                 _sync_row_checked_flags(lms_target, bcnb_row)
 
             if (
-                tick_lms
+                effective_tick_lms
                 and lms_target is not None
                 and not _is_missing_zalo_group_result(lms_target)
                 and not is_lms_fetch_unavailable(resolved_lms_slots)
@@ -2605,7 +2669,7 @@ async def update_bcnb_reports(
             note_target = (
                 matched_result
                 or unique_meta_result
-                or (lms_target if tick_lms else None)
+                or (lms_target if effective_tick_lms else None)
             )
             if report_tick_failed or lms_tick_failed:
                 if note_target is not None:
@@ -2647,14 +2711,17 @@ async def update_bcnb_reports(
                     dom_dirty = True
             await _finalize_row_if_needed()
 
-    await inspect_and_attach_quality_issues_async(
-        scoped_results,
-        lms_slots_by_class=resolved_lms_slots,
-        now=current_time,
-        ai_reviewer=lms_ai_reviewer,
-        latest_week=latest_pair,
-        reset_ai_batch_counter=False,
-    )
+    if lms_check_enabled:
+        await inspect_and_attach_quality_issues_async(
+            scoped_results,
+            lms_slots_by_class=resolved_lms_slots,
+            now=current_time,
+            ai_reviewer=lms_ai_reviewer,
+            latest_week=latest_pair,
+            reset_ai_batch_counter=False,
+        )
+    else:
+        attach_zalo_only_content_issues(scoped_results)
 
     if failures:
         log_message(
@@ -2685,7 +2752,11 @@ async def update_bcnb_reports(
         "target_outcomes": target_outcomes,
         "lms_target_outcomes": lms_target_outcomes,
         "checker_note_outcomes": checker_note_outcomes,
-        "lms_fetch_unavailable": bool(is_lms_fetch_unavailable(resolved_lms_slots)),
+        "lms_fetch_unavailable": (
+            bool(is_lms_fetch_unavailable(resolved_lms_slots))
+            if lms_check_enabled
+            else False
+        ),
     }
 
 

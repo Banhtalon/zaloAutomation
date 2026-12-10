@@ -40,12 +40,14 @@ from repositories.zalo_batch_repository import (
 from services.browser_job_guard import exclusive_browser_job
 from services.external_gateways import ExternalGateways
 from services.lms_quality_service import (
+    attach_zalo_only_content_issues,
     fetch_lms_slots_for_targets,
     inspect_and_attach_quality_issues_async,
     is_lms_fetch_unavailable,
     lms_target_lessons_by_class,
 )
 import inspect
+import services.report_status as _report_status_mod
 from services.report_status import (
     CATEGORY_DONE,
     CATEGORY_EXEMPT,
@@ -961,13 +963,22 @@ def _phase_label(phase: str) -> str:
     }.get(phase, "❓ Chưa rõ giờ")
 
 
-def _normalize_row_issues(row: Mapping[str, Any]) -> list[dict[str, str]]:
+def _normalize_row_issues(
+    row: Mapping[str, Any],
+    *,
+    include_lms: bool = True,
+) -> list[dict[str, str]]:
     seen_texts: set[str] = set()
     normalized: list[dict[str, str]] = []
     st = row.get("scan_target")
     st_map = st if isinstance(st, Mapping) else {}
+    keys = (
+        ("quality_issues", "lms_quality_issues", "zalo_content_issues")
+        if include_lms
+        else ("zalo_content_issues", "quality_issues")
+    )
     for src in (row, st_map):
-        for key in ("quality_issues", "lms_quality_issues", "zalo_content_issues"):
+        for key in keys:
             raw_list = src.get(key)
             if not isinstance(raw_list, list):
                 continue
@@ -975,10 +986,16 @@ def _normalize_row_issues(row: Mapping[str, Any]) -> list[dict[str, str]]:
                 txt = issue_text(item)
                 if not txt or txt in seen_texts:
                     continue
+                item_code = str(issue_code(item) or "").strip()
+                if not include_lms and (
+                    txt.upper().startswith(("[LMS]", "[SPCK]"))
+                    or item_code.upper().startswith("LMS_")
+                ):
+                    continue
                 seen_texts.add(txt)
                 normalized.append(
                     {
-                        "code": issue_code(item) or "UNCLASSIFIED_ISSUE",
+                        "code": item_code or "UNCLASSIFIED_ISSUE",
                         "text": txt,
                         "severity": issue_severity(item) or SEVERITY_NOTE,
                     }
@@ -1016,6 +1033,7 @@ def _normalize_today_item(
     merged_row: dict[str, Any],
     *,
     now_dt: datetime,
+    lms_check_enabled: bool = True,
 ) -> dict[str, Any]:
     """Normalize one session row for the Lớp Hôm Nay timeline & KPIs."""
     class_code = normalize_class_code(merged_row.get("class_code") or merged_row.get("ma_lop") or "")
@@ -1084,46 +1102,60 @@ def _normalize_today_item(
     screenshot_url = evidence_urls[0] if evidence_urls else ""
 
     track_info = classify_course_track(class_code, khoi=khoi, lesson=lesson)
-    issues = _normalize_row_issues(row_for_display)
-    lms_att = row_for_display.get("lms_attendance")
-    lms_com = row_for_display.get("lms_comments")
-    lms_spck = row_for_display.get("lms_spck")
-    lms_att_map = dict(lms_att) if isinstance(lms_att, Mapping) else {}
-    lms_com_map = dict(lms_com) if isinstance(lms_com, Mapping) else {}
-    lms_spck_map = dict(lms_spck) if isinstance(lms_spck, Mapping) else {}
+    issues = _normalize_row_issues(row_for_display, include_lms=lms_check_enabled)
+    if lms_check_enabled:
+        lms_att = row_for_display.get("lms_attendance")
+        lms_com = row_for_display.get("lms_comments")
+        lms_spck = row_for_display.get("lms_spck")
+        lms_att_map = dict(lms_att) if isinstance(lms_att, Mapping) else {}
+        lms_com_map = dict(lms_com) if isinstance(lms_com, Mapping) else {}
+        lms_spck_map = dict(lms_spck) if isinstance(lms_spck, Mapping) else {}
 
-    lms_evaluated = bool(lms_com_map or lms_att_map)
-    lms_fetch_unavailable = bool(row_for_display.get("lms_fetch_unavailable")) or any(
-        it["code"] == ISSUE_CODE_LMS_MANUAL_CHECK for it in issues
-    )
-    lms_status_text = resolve_lms_status(
-        row_for_display,
-        fallback=(
-            "⏳ Đang chờ điểm danh / nhận xét LMS"
-            if not is_ended
-            else ("⚠️ Cần kiểm tra thủ công LMS" if lms_fetch_unavailable else "⏳ Chưa kiểm tra LMS")
-        ),
-    )
-    spck_status_text = resolve_spck_status(row_for_display)
-    if not spck_status_text and track_info["is_spck_session"] and track_info["spck_exempt_course"]:
-        spck_status_text = "⚪ Miễn SPCK (PTB/CSB)"
-    spck_detail_notes = [
-        it["text"]
-        for it in issues
-        if (
-            it["code"]
-            in {
-                ISSUE_CODE_LMS_SPCK_MISSING,
-                ISSUE_CODE_LMS_SPCK_COMMENT_MISSING,
-                ISSUE_CODE_LMS_SPCK_NOTE,
-            }
-            or "SPCK" in it["text"].upper()
+        lms_evaluated = bool(lms_com_map or lms_att_map)
+        lms_fetch_unavailable = bool(row_for_display.get("lms_fetch_unavailable")) or any(
+            it["code"] == ISSUE_CODE_LMS_MANUAL_CHECK for it in issues
         )
-    ]
+        lms_status_text = resolve_lms_status(
+            row_for_display,
+            fallback=(
+                "⏳ Đang chờ điểm danh / nhận xét LMS"
+                if not is_ended
+                else ("⚠️ Cần kiểm tra thủ công LMS" if lms_fetch_unavailable else "⏳ Chưa kiểm tra LMS")
+            ),
+        )
+        spck_status_text = resolve_spck_status(row_for_display)
+        if not spck_status_text and track_info["is_spck_session"] and track_info["spck_exempt_course"]:
+            spck_status_text = "⚪ Miễn SPCK (PTB/CSB)"
+        spck_detail_notes = [
+            it["text"]
+            for it in issues
+            if (
+                it["code"]
+                in {
+                    ISSUE_CODE_LMS_SPCK_MISSING,
+                    ISSUE_CODE_LMS_SPCK_COMMENT_MISSING,
+                    ISSUE_CODE_LMS_SPCK_NOTE,
+                }
+                or "SPCK" in it["text"].upper()
+            )
+        ]
 
-    lms_ready, lms_ready_reason = is_lms_ready_for_bcnb_tick(row_for_display)
-    if not is_ended or not lms_evaluated or lms_fetch_unavailable:
+        lms_ready, lms_ready_reason = is_lms_ready_for_bcnb_tick(row_for_display)
+        if not is_ended or not lms_evaluated or lms_fetch_unavailable:
+            lms_ready = False
+    else:
+        lms_att_map = {}
+        lms_com_map = {}
+        lms_spck_map = {}
+        lms_evaluated = False
+        lms_fetch_unavailable = False
+        lms_status_text = "⏸ Tạm tắt (Teaching theo dõi)"
+        spck_status_text = (
+            "⏸ Tạm tắt (Teaching theo dõi)" if track_info["is_spck_session"] else ""
+        )
+        spck_detail_notes = []
         lms_ready = False
+        lms_ready_reason = ""
 
     start_hm = time_win.get("start_time_hm")
     end_hm = time_win.get("end_time_hm")
@@ -1138,6 +1170,19 @@ def _normalize_today_item(
     raw_nx_lms = row_for_display.get("nx_lms_checked")
     nx_zalo_checked = raw_nx_zalo if isinstance(raw_nx_zalo, bool) else None
     nx_lms_checked = raw_nx_lms if isinstance(raw_nx_lms, bool) else None
+
+    raw_qc_note = str(row_for_display.get("qc_issue_note") or "").strip()
+    strip_teaching_fn = getattr(_report_status_mod, "strip_teaching_ai_qc_notes", None)
+    clean_qc_note = (
+        str(strip_teaching_fn(raw_qc_note)).strip()
+        if callable(strip_teaching_fn)
+        else raw_qc_note
+    )
+    bcnb_completed = (
+        bool(nx_zalo_checked is True and nx_lms_checked is True)
+        if lms_check_enabled
+        else bool(nx_zalo_checked is True)
+    )
 
     fail_count = sum(1 for it in issues if it["severity"] == SEVERITY_FAIL)
     note_count = sum(1 for it in issues if it["severity"] != SEVERITY_FAIL)
@@ -1201,13 +1246,14 @@ def _normalize_today_item(
             "detail_notes": spck_detail_notes,
         },
         "nx_lms_checked": nx_lms_checked,
-        "bcnb_completed_both": bool(nx_zalo_checked is True and nx_lms_checked is True),
+        "lms_check_disabled": not lms_check_enabled,
+        "bcnb_completed_both": bcnb_completed,
         "skipped_already_completed": bool(
             row_for_display.get("skipped_already_completed", False)
         ),
         "lms_ready_for_tick": lms_ready,
         "lms_ready_reason": lms_ready_reason,
-        "qc_issue_note": str(row_for_display.get("qc_issue_note") or "").strip(),
+        "qc_issue_note": clean_qc_note,
         "instructor_note": str(row_for_display.get("instructor_note") or "").strip(),
         "issues": issues,
         "fail_count": fail_count,
@@ -1219,7 +1265,11 @@ def _normalize_today_item(
     }
 
 
-def _compute_today_kpis(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _compute_today_kpis(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    lms_check_enabled: bool = True,
+) -> dict[str, Any]:
     total = {
         "count": len(items),
         "upcoming": sum(1 for it in items if it.get("phase") == PHASE_UPCOMING),
@@ -1244,49 +1294,74 @@ def _compute_today_kpis(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "not_scanned": sum(1 for it in items if it.get("zalo_category") == "not_scanned"),
         "nx_zalo_checked": sum(1 for it in items if it.get("nx_zalo_checked") is True),
     }
-    lms = {
-        "evaluated": sum(1 for it in items if it.get("lms_checked")),
-        "ready_for_tick": sum(1 for it in items if it.get("lms_ready_for_tick")),
-        "nx_lms_checked": sum(1 for it in items if it.get("nx_lms_checked") is True),
-        "comment_issue_count": sum(
-            1
-            for it in items
-            if str((it.get("lms_comments") or {}).get("status") or "").upper() in {"MISSING", "REVIEW"}
-        ),
-        "missing_attendance_count": sum(
-            1
-            for it in items
-            if str((it.get("lms_attendance") or {}).get("status") or "").upper() == "MISSING_ATTENDANCE"
-        ),
-        "attendance_unverified": sum(
-            1
-            for it in items
-            if str((it.get("lms_attendance") or {}).get("status") or "").upper() == "UNVERIFIED"
-        ),
-    }
+    if lms_check_enabled:
+        lms = {
+            "evaluated": sum(1 for it in items if it.get("lms_checked")),
+            "ready_for_tick": sum(1 for it in items if it.get("lms_ready_for_tick")),
+            "nx_lms_checked": sum(1 for it in items if it.get("nx_lms_checked") is True),
+            "comment_issue_count": sum(
+                1
+                for it in items
+                if str((it.get("lms_comments") or {}).get("status") or "").upper()
+                in {"MISSING", "REVIEW"}
+            ),
+            "missing_attendance_count": sum(
+                1
+                for it in items
+                if str((it.get("lms_attendance") or {}).get("status") or "").upper()
+                == "MISSING_ATTENDANCE"
+            ),
+            "attendance_unverified": sum(
+                1
+                for it in items
+                if str((it.get("lms_attendance") or {}).get("status") or "").upper()
+                == "UNVERIFIED"
+            ),
+        }
 
-    spck_rows = [it for it in items if it.get("is_spck_session")]
-    coding_spck = [it for it in spck_rows if it.get("is_coding") and it.get("requires_spck")]
-    robotics_spck = [it for it in spck_rows if it.get("is_robotics") and it.get("requires_spck")]
+        spck_rows = [it for it in items if it.get("is_spck_session")]
+        coding_spck = [it for it in spck_rows if it.get("is_coding") and it.get("requires_spck")]
+        robotics_spck = [
+            it for it in spck_rows if it.get("is_robotics") and it.get("requires_spck")
+        ]
 
-    def _is_spck_complete(row: Mapping[str, Any]) -> bool:
-        spck = row.get("lms_spck")
-        if not isinstance(spck, Mapping):
-            return False
-        st = str(spck.get("status") or "").upper()
-        missing_comments = _safe_int(spck.get("missing_comment_count"))
-        return st in {"COMPLETE", "EXEMPT"} and (missing_comments == 0 or st == "EXEMPT")
+        def _is_spck_complete(row: Mapping[str, Any]) -> bool:
+            spck = row.get("lms_spck")
+            if not isinstance(spck, Mapping):
+                return False
+            st = str(spck.get("status") or "").upper()
+            missing_comments = _safe_int(spck.get("missing_comment_count"))
+            return st in {"COMPLETE", "EXEMPT"} and (missing_comments == 0 or st == "EXEMPT")
 
-    spck_b12_14 = {
-        "total": len(spck_rows),
-        "coding_total": len(coding_spck),
-        "coding_complete": sum(1 for r in coding_spck if _is_spck_complete(r)),
-        "coding_incomplete": sum(1 for r in coding_spck if not _is_spck_complete(r)),
-        "robotics_total": len(robotics_spck),
-        "robotics_complete": sum(1 for r in robotics_spck if _is_spck_complete(r)),
-        "robotics_incomplete": sum(1 for r in robotics_spck if not _is_spck_complete(r)),
-        "exempt_course_total": sum(1 for r in spck_rows if r.get("spck_exempt_course")),
-    }
+        spck_b12_14 = {
+            "total": len(spck_rows),
+            "coding_total": len(coding_spck),
+            "coding_complete": sum(1 for r in coding_spck if _is_spck_complete(r)),
+            "coding_incomplete": sum(1 for r in coding_spck if not _is_spck_complete(r)),
+            "robotics_total": len(robotics_spck),
+            "robotics_complete": sum(1 for r in robotics_spck if _is_spck_complete(r)),
+            "robotics_incomplete": sum(1 for r in robotics_spck if not _is_spck_complete(r)),
+            "exempt_course_total": sum(1 for r in spck_rows if r.get("spck_exempt_course")),
+        }
+    else:
+        lms = {
+            "evaluated": 0,
+            "ready_for_tick": 0,
+            "nx_lms_checked": sum(1 for it in items if it.get("nx_lms_checked") is True),
+            "comment_issue_count": 0,
+            "missing_attendance_count": 0,
+            "attendance_unverified": 0,
+        }
+        spck_b12_14 = {
+            "total": 0,
+            "coding_total": 0,
+            "coding_complete": 0,
+            "coding_incomplete": 0,
+            "robotics_total": 0,
+            "robotics_complete": 0,
+            "robotics_incomplete": 0,
+            "exempt_course_total": 0,
+        }
 
     need_nx_zalo = sum(
         1
@@ -1358,6 +1433,9 @@ async def build_today_overview(
     )
     today_iso = current_now.date().isoformat()
     execution_mode = "dry-run" if container.settings.bcnb_dry_run else "production"
+    lms_enabled = bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
     max_age_minutes = int(getattr(container.settings, "zalo_plan_max_age_minutes", 30))
 
     snapshot = await container.group_repo.get_latest_discovery_snapshot()
@@ -1400,10 +1478,16 @@ async def build_today_overview(
             overlay,
             snapshot_observed_at=observed_dt,
         )
-        normalized_items.append(_normalize_today_item(merged, now_dt=current_now))
+        normalized_items.append(
+            _normalize_today_item(
+                merged,
+                now_dt=current_now,
+                lms_check_enabled=lms_enabled,
+            )
+        )
 
     normalized_items.sort(key=_timeline_sort_key)
-    kpis = _compute_today_kpis(normalized_items)
+    kpis = _compute_today_kpis(normalized_items, lms_check_enabled=lms_enabled)
 
     scope_week_dict = (
         {"week": latest_pair[0], "year": latest_pair[1]}
@@ -1428,6 +1512,7 @@ async def build_today_overview(
         "scope_label": scope_label,
         "generated_at": utc_iso(now_utc()),
         "execution_mode": execution_mode,
+        "lms_check_enabled": lms_enabled,
         "snapshot": snapshot_meta,
         "latest_sync_job": latest_sync_job,
         "kpis": kpis,
@@ -2129,8 +2214,14 @@ async def _scan_ended_zalo_targets(
     return results, scan_failures, setup_notice
 
 
-def _is_entry_bcnb_completed(entry: Mapping[str, Any]) -> bool:
-    """Return True only when BOTH NX Zalo and NX LMS are already ticked on BCNB."""
+def _is_entry_bcnb_completed(
+    entry: Mapping[str, Any],
+    *,
+    lms_check_enabled: bool = True,
+) -> bool:
+    """Return True when the required BCNB checkbox(es) are already ticked."""
+    if not lms_check_enabled:
+        return bool(entry.get("nx_zalo_checked") is True)
     return bool(
         entry.get("nx_zalo_checked") is True
         and entry.get("nx_lms_checked") is True
@@ -2302,6 +2393,7 @@ async def _run_bcnb_sync_on_session(
     target_id_by_key: Mapping[str, int] | None = None,
     claimed_write_rows: list[dict[str, Any]] | None = None,
     completed_claimed_ids: set[int] | None = None,
+    lms_check_enabled: bool = True,
 ) -> dict[str, Any]:
     week_plan = snapshot_plan.get("bcnb_week_plan") or {}
     latest_week = week_plan.get("latest_week")
@@ -2317,7 +2409,7 @@ async def _run_bcnb_sync_on_session(
         scope_entries = ended_results
         scan_results_for_bcnb = ended_results
         effective_check_only = False
-        effective_tick_lms = tick_lms
+        effective_tick_lms = bool(tick_lms) and bool(lms_check_enabled)
 
     scoped_keys = []
     for entry in scope_entries:
@@ -2369,6 +2461,8 @@ async def _run_bcnb_sync_on_session(
         extra_update_kwargs: dict[str, Any] = {}
         if "defer_all_new_checker_notes" in update_params or accepts_var_kw:
             extra_update_kwargs["defer_all_new_checker_notes"] = True
+        if "lms_check_enabled" in update_params or accepts_var_kw:
+            extra_update_kwargs["lms_check_enabled"] = lms_check_enabled
 
         if (
             not effective_check_only
@@ -2501,9 +2595,11 @@ async def _run_bcnb_sync_on_session(
             scan_plan=scan_plan,
             job_repo=job_repo,
             audit_repo=audit_repo,
-            lms_quality_gateway=getattr(external, "lms_quality", None),
-            lms_slots_by_class=resolved_lms_slots,
-            lms_ai_reviewer=ai_reviewer,
+            lms_quality_gateway=(
+                getattr(external, "lms_quality", None) if lms_check_enabled else None
+            ),
+            lms_slots_by_class=resolved_lms_slots if lms_check_enabled else None,
+            lms_ai_reviewer=ai_reviewer if lms_check_enabled else None,
             reset_ai_batch_counter=False,
             tick_lms=effective_tick_lms,
             check_only=effective_check_only,
@@ -2536,8 +2632,16 @@ async def run_today_realtime_sync(
     b_repo = batch_repo or ZaloBatchRepository()
 
     req = payload or {}
+    if "lms_check_enabled" in req and isinstance(req.get("lms_check_enabled"), bool):
+        lms_check_enabled = bool(req.get("lms_check_enabled"))
+    else:
+        lms_check_enabled = bool(getattr(Config, "ZALO_LMS_CHECK_ENABLED", False))
     check_only = bool(req.get("check_only", False))
-    tick_lms = False if check_only else bool(req.get("tick_lms", True))
+    tick_lms = (
+        False
+        if (check_only or not lms_check_enabled)
+        else bool(req.get("tick_lms", True))
+    )
     refresh_discovery_if_stale = bool(req.get("refresh_discovery_if_stale", True))
     scope = parse_today_scope(
         str(req.get("scope")) if req.get("scope") is not None else None
@@ -2632,8 +2736,16 @@ async def run_today_realtime_sync(
                         entry[flag_key] = ov[flag_key]
         filtered = _filter_selected_targets(collected, selected_target_keys)
         if effective_skip_completed:
-            skipped = [e for e in filtered if _is_entry_bcnb_completed(e)]
-            active = [e for e in filtered if not _is_entry_bcnb_completed(e)]
+            skipped = [
+                e
+                for e in filtered
+                if _is_entry_bcnb_completed(e, lms_check_enabled=lms_check_enabled)
+            ]
+            active = [
+                e
+                for e in filtered
+                if not _is_entry_bcnb_completed(e, lms_check_enabled=lms_check_enabled)
+            ]
         else:
             skipped = []
             active = list(filtered)
@@ -2652,6 +2764,7 @@ async def run_today_realtime_sync(
             "selective_rescan": True,
             "check_only": check_only,
             "tick_lms": tick_lms,
+            "lms_check_enabled": lms_check_enabled,
             "scope": scope,
             "scope_week": s_week_payload,
             "scope_label": s_label,
@@ -2676,6 +2789,9 @@ async def run_today_realtime_sync(
         else:
             msg = (
                 f"Tất cả {len(skipped_entries)} lớp đều đã tick đủ NX Zalo & NX LMS "
+                "trên BCNB (bỏ qua quét lại)."
+                if lms_check_enabled
+                else f"Tất cả {len(skipped_entries)} lớp đều đã tick NX Zalo "
                 "trên BCNB (bỏ qua quét lại)."
             )
         await j_repo.update_job(
@@ -2702,12 +2818,24 @@ async def run_today_realtime_sync(
                 job_id,
                 status="RUNNING",
                 message=(
-                    f"Đang kiểm tra Live LMS & Zalo {scope_desc}..."
-                    if check_only
+                    (
+                        f"Đang kiểm tra Live LMS & Zalo {scope_desc}..."
+                        if check_only
+                        else (
+                            "Đang quét Live & tick BCNB tuần thực tế..."
+                            if scope == TODAY_SCOPE_CURRENT_WEEK
+                            else f"Đang quét Live & tick BCNB đúng tuần ngày {target_date_iso}..."
+                        )
+                    )
+                    if lms_check_enabled
                     else (
-                        "Đang quét Live & tick BCNB tuần thực tế..."
-                        if scope == TODAY_SCOPE_CURRENT_WEEK
-                        else f"Đang quét Live & tick BCNB đúng tuần ngày {target_date_iso}..."
+                        f"Đang kiểm tra Live Zalo {scope_desc}..."
+                        if check_only
+                        else (
+                            "Đang quét Live Zalo & tick NX Zalo BCNB tuần thực tế..."
+                            if scope == TODAY_SCOPE_CURRENT_WEEK
+                            else f"Đang quét Live Zalo & tick NX Zalo BCNB đúng tuần ngày {target_date_iso}..."
+                        )
                     )
                 ),
                 progress=5,
@@ -2797,27 +2925,36 @@ async def run_today_realtime_sync(
                     k for e in skipped_completed_entries if (k := _today_lookup_key(e))
                 ]
 
-                await j_repo.update_job(
-                    job_id,
-                    message=f"Đang kiểm tra lịch, nhận xét & SPCK B12–14 trên LMS ({len(active_entries)} lớp)...",
-                    progress=25,
-                )
                 today_candidates = [
                     _make_today_placeholder_result(entry, today=today, deferred=False)
                     for entry in active_entries
                 ]
-                ai_reviewer = getattr(effective_external, "lms_ai_reviewer", None) or getattr(
-                    effective_external, "lms_comment_reviewer", None
-                )
-                resolved_lms_slots = await _prefetch_lms_for_today(
-                    session,
-                    today_candidates=today_candidates,
-                    external=effective_external,
-                    latest_week=latest_week,
-                    now_dt=now_override or now_business(),
-                )
+                ai_reviewer: Any = None
+                resolved_lms_slots: dict[str, list[dict[str, Any]]] | None = None
+                if lms_check_enabled:
+                    await j_repo.update_job(
+                        job_id,
+                        message=f"Đang kiểm tra lịch, nhận xét & SPCK B12–14 trên LMS ({len(active_entries)} lớp)...",
+                        progress=25,
+                    )
+                    ai_reviewer = getattr(effective_external, "lms_ai_reviewer", None) or getattr(
+                        effective_external, "lms_comment_reviewer", None
+                    )
+                    resolved_lms_slots = await _prefetch_lms_for_today(
+                        session,
+                        today_candidates=today_candidates,
+                        external=effective_external,
+                        latest_week=latest_week,
+                        now_dt=now_override or now_business(),
+                    )
+                else:
+                    await j_repo.update_job(
+                        job_id,
+                        message=f"Đang phân loại ca học theo khung giờ Zalo ({len(active_entries)} lớp)...",
+                        progress=25,
+                    )
 
-                # Partition using updated LMS start/end times
+                # Partition using updated LMS start/end times (or Zalo group schedule in Zalo-only mode)
                 eval_now = now_override or now_business()
                 deferred_entries: list[dict[str, Any]] = []
                 ended_scan_targets: list[dict[str, Any]] = []
@@ -2826,12 +2963,13 @@ async def run_today_realtime_sync(
                 lms_by_key: dict[str, Mapping[str, Any]] = {}
 
                 for entry, candidate in zip(active_entries, today_candidates, strict=True):
-                    _copy_lms_fields(entry, candidate)
-                    if isinstance(candidate.get("scan_target"), dict):
-                        _copy_lms_fields(entry, candidate["scan_target"])
-                    lk = _today_lookup_key(entry)
-                    if lk:
-                        lms_by_key[lk] = candidate
+                    if lms_check_enabled:
+                        _copy_lms_fields(entry, candidate)
+                        if isinstance(candidate.get("scan_target"), dict):
+                            _copy_lms_fields(entry, candidate["scan_target"])
+                        lk = _today_lookup_key(entry)
+                        if lk:
+                            lms_by_key[lk] = candidate
                     time_win = _resolve_row_time_window(entry, now=eval_now)
                     if time_win["session_phase"] != PHASE_ENDED:
                         deferred_entries.append(entry)
@@ -2906,19 +3044,22 @@ async def run_today_realtime_sync(
                     *ended_missing_results,
                     *deferred_results,
                 ]
-                for item in all_today_items:
-                    lk = _today_lookup_key(item)
-                    if lk and lk in lms_by_key:
-                        _copy_lms_fields(item, lms_by_key[lk])
+                if lms_check_enabled:
+                    for item in all_today_items:
+                        lk = _today_lookup_key(item)
+                        if lk and lk in lms_by_key:
+                            _copy_lms_fields(item, lms_by_key[lk])
 
-                await inspect_and_attach_quality_issues_async(
-                    all_today_items,
-                    lms_slots_by_class=resolved_lms_slots,
-                    now=eval_now,
-                    ai_reviewer=ai_reviewer,
-                    latest_week=latest_week,
-                    reset_ai_batch_counter=False,
-                )
+                    await inspect_and_attach_quality_issues_async(
+                        all_today_items,
+                        lms_slots_by_class=resolved_lms_slots,
+                        now=eval_now,
+                        ai_reviewer=ai_reviewer,
+                        latest_week=latest_week,
+                        reset_ai_batch_counter=False,
+                    )
+                else:
+                    attach_zalo_only_content_issues(all_today_items)
 
                 if ended_writable_results:
                     await e_repo.register_scan_results(
@@ -2964,9 +3105,17 @@ async def run_today_realtime_sync(
                 await j_repo.update_job(
                     job_id,
                     message=(
-                        "Đang đọc trạng thái NX Zalo & NX LMS từ BCNB..."
-                        if check_only
-                        else "Đang đối chiếu & tick NX Zalo + NX LMS đúng tuần trên BCNB..."
+                        (
+                            "Đang đọc trạng thái NX Zalo & NX LMS từ BCNB..."
+                            if check_only
+                            else "Đang đối chiếu & tick NX Zalo + NX LMS đúng tuần trên BCNB..."
+                        )
+                        if lms_check_enabled
+                        else (
+                            "Đang đọc trạng thái NX Zalo từ BCNB..."
+                            if check_only
+                            else "Đang đối chiếu & tick NX Zalo đúng tuần trên BCNB..."
+                        )
                     ),
                     progress=75,
                 )
@@ -2993,6 +3142,7 @@ async def run_today_realtime_sync(
                     target_id_by_key=target_id_by_key,
                     claimed_write_rows=claimed_write_rows,
                     completed_claimed_ids=completed_claimed_ids,
+                    lms_check_enabled=lms_check_enabled,
                 )
 
                 if persist_batch and ended_writable_results:
@@ -3019,20 +3169,36 @@ async def run_today_realtime_sync(
                     if check_only
                     else ("[DRY-RUN]" if effective_mode == "dry-run" else "[PRODUCTION]")
                 )
-                skip_note = (
-                    f" Bỏ qua {len(skipped_completed_entries)} lớp đã tick đủ BCNB."
-                    if skipped_completed_entries
-                    else ""
-                )
-                summary_msg = (
-                    f"{mode_tag} {scope_label}: {len(all_today_items)} lớp "
-                    f"({len(ended_writable_results)} đủ nhóm/đã tan ca, "
-                    f"{len(ended_missing_results)} thiếu nhóm Zalo, "
-                    f"{len(deferred_results)} chờ giờ học); "
-                    f"NX Zalo: {int(public_bcnb_summary.get('updated_count') or 0)}, "
-                    f"NX LMS: {int(public_bcnb_summary.get('lms_updated_count') or 0)}."
-                    f"{skip_note}"
-                )
+                if lms_check_enabled:
+                    skip_note = (
+                        f" Bỏ qua {len(skipped_completed_entries)} lớp đã tick đủ BCNB."
+                        if skipped_completed_entries
+                        else ""
+                    )
+                    summary_msg = (
+                        f"{mode_tag} {scope_label}: {len(all_today_items)} lớp "
+                        f"({len(ended_writable_results)} đủ nhóm/đã tan ca, "
+                        f"{len(ended_missing_results)} thiếu nhóm Zalo, "
+                        f"{len(deferred_results)} chờ giờ học); "
+                        f"NX Zalo: {int(public_bcnb_summary.get('updated_count') or 0)}, "
+                        f"NX LMS: {int(public_bcnb_summary.get('lms_updated_count') or 0)}."
+                        f"{skip_note}"
+                    )
+                else:
+                    skip_note = (
+                        f" Bỏ qua {len(skipped_completed_entries)} lớp đã tick NX Zalo BCNB."
+                        if skipped_completed_entries
+                        else ""
+                    )
+                    summary_msg = (
+                        f"{mode_tag} {scope_label}: {len(all_today_items)} lớp "
+                        f"({len(ended_writable_results)} đủ nhóm/đã tan ca, "
+                        f"{len(ended_missing_results)} thiếu nhóm Zalo, "
+                        f"{len(deferred_results)} chờ giờ học); "
+                        f"NX Zalo: {int(public_bcnb_summary.get('updated_count') or 0)} "
+                        "(chế độ chỉ kiểm tra Zalo)."
+                        f"{skip_note}"
+                    )
                 if zalo_setup_notice:
                     summary_msg = f"{summary_msg} Lưu ý Zalo: {zalo_setup_notice}"
                 envelope = {
@@ -3040,6 +3206,7 @@ async def run_today_realtime_sync(
                     "selective_rescan": True,
                     "check_only": check_only,
                     "tick_lms": tick_lms,
+                    "lms_check_enabled": lms_check_enabled,
                     "scope": scope,
                     "scope_week": scope_week_payload,
                     "scope_label": scope_label,

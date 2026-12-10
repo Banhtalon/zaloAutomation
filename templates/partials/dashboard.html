@@ -68,10 +68,10 @@
         <!-- ROW 1: PRIMARY 2-BUTTON WORKFLOW (LEFT) & SECONDARY POST-SCAN TOOLS (RIGHT) -->
         <div class="dashboard-action-bar flex flex-wrap items-center justify-between gap-3">
             <div class="dashboard-workflow-group flex flex-wrap items-center gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-300" role="group" aria-label="Quy trình thực thi chính 2 bước">
-                <button type="button" id="btn-discover" onclick="startPlanAndLmsWorkflow()" class="action-button action-button--discover" title="Bước 1: Tự động Dò kế hoạch 2 tuần → Quét LMS → Tự tích NX LMS cho các lớp đủ điều kiện">
+                <button type="button" id="btn-discover" onclick="startPlanAndLmsWorkflow()" class="action-button action-button--discover" title="Bước 1: Dò kế hoạch 2 tuần BCNB &amp; nhóm Zalo (tạm tắt Quét &amp; Tick LMS theo Phương án A)">
                     <span class="step-pill step-pill--dark">1</span>
                     <i class="fa-solid fa-compass" aria-hidden="true"></i>
-                    <span id="btn-discover-label">Kế hoạch &amp; Tick LMS</span>
+                    <span id="btn-discover-label">Dò kế hoạch tuần</span>
                 </button>
                 <i class="fa-solid fa-chevron-right text-slate-400 text-xs hidden sm:inline" aria-hidden="true"></i>
                 <button type="button" id="btn-scan" onclick="startSmartScan()" class="action-button action-button--scan" title="Bước 2: Tự quét toàn tuần nếu là lần đầu, hoặc tự quét lại các lớp lỗi nếu là lần 2+">
@@ -79,6 +79,7 @@
                     <i class="fa-solid fa-bolt" aria-hidden="true"></i>
                     <span id="btn-scan-label">Quét hoàn thành</span>
                 </button>
+                <span id="dashboard-mode-lms-badge" class="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700" title="Chế độ chỉ kiểm tra Zalo theo Phương án A (Teaching theo dõi LMS)">Chỉ kiểm tra Zalo · Tạm tắt LMS</span>
             </div>
 
             <div class="dashboard-actions flex flex-wrap items-center gap-2 bg-slate-200/90 p-1.5 rounded-xl border border-slate-400/80" role="group" aria-label="Công cụ hậu kiểm và xuất báo cáo">

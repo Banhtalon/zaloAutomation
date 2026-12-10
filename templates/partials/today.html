@@ -37,8 +37,8 @@
                 </div>
                 <div class="min-w-0">
                     <p class="metric-card__label uppercase">LMS &amp; Điểm danh</p>
-                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="today-kpi-lms">0</h3>
-                    <p id="today-kpi-lms-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">ĐD chưa XM 0 · Thiếu NX 0</p>
+                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="today-kpi-lms">—</h3>
+                    <p id="today-kpi-lms-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">Tạm tắt (Teaching theo dõi)</p>
                 </div>
             </div>
             <span class="text-[10px] font-extrabold text-indigo-800 bg-indigo-50 px-2 py-1 rounded-md border border-indigo-300 uppercase shrink-0">LMS</span>
@@ -51,8 +51,8 @@
                 </div>
                 <div class="min-w-0">
                     <p class="metric-card__label uppercase">SPCK Buổi 12–14</p>
-                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="today-kpi-spck">0</h3>
-                    <p id="today-kpi-spck-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">Coding 0/0 · Robotics 0/0</p>
+                    <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="today-kpi-spck">—</h3>
+                    <p id="today-kpi-spck-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">Tạm tắt (Teaching theo dõi)</p>
                 </div>
             </div>
             <span class="text-[10px] font-extrabold text-amber-800 bg-amber-50 px-2 py-1 rounded-md border border-amber-300 uppercase shrink-0">SPCK</span>
@@ -66,7 +66,7 @@
                 <div class="min-w-0">
                     <p class="metric-card__label uppercase">Cần tick BCNB</p>
                     <h3 class="metric-card__value font-extrabold font-mono mt-0.5 tabular-nums" id="today-kpi-bcnb">0</h3>
-                    <p id="today-kpi-bcnb-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">Chờ NX Zalo 0 · NX LMS 0</p>
+                    <p id="today-kpi-bcnb-sub" class="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">Chờ NX Zalo 0</p>
                 </div>
             </div>
             <span class="text-[10px] font-extrabold text-rose-700 bg-rose-50 px-2 py-1 rounded-md border border-rose-300 uppercase shrink-0">BCNB</span>
@@ -99,20 +99,20 @@
             </div>
 
             <div class="flex flex-wrap items-center gap-2 bg-slate-200/90 p-1.5 rounded-xl border border-slate-400/80" role="group" aria-label="Thao tác kiểm tra và đồng bộ Lớp Hôm Nay">
-                <label id="today-skip-completed-wrap" for="today-skip-completed-checkbox" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-800 cursor-pointer select-none" title="Khi bật, bỏ qua các lớp đã tick đủ cả NX Zalo và NX LMS khi quét hàng loạt (chọn riêng từng lớp vẫn quét lại)">
+                <label id="today-skip-completed-wrap" for="today-skip-completed-checkbox" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-800 cursor-pointer select-none" title="Khi bật, bỏ qua các lớp đã tick NX Zalo khi quét hàng loạt (chọn riêng từng lớp vẫn quét lại)">
                     <input type="checkbox" id="today-skip-completed-checkbox" checked onchange="toggleTodaySkipCompleted(this.checked)" class="w-4 h-4 rounded border-slate-400 cursor-pointer">
-                    <span>Bỏ qua lớp đã tick đủ (Zalo + LMS)</span>
+                    <span id="today-skip-completed-label">Bỏ qua lớp đã tick NX Zalo</span>
                 </label>
-                <button type="button" id="today-check-live-btn" onclick="triggerTodayLiveSync(true)" class="action-button action-button--scan" title="Kiểm tra Live tin nhắn Zalo và LMS mà không ghi BCNB">
+                <button type="button" id="today-check-live-btn" onclick="triggerTodayLiveSync(true)" class="action-button action-button--scan" title="Kiểm tra Live tin nhắn Zalo mà không ghi BCNB (tạm tắt LMS theo Phương án A)">
                     <i class="fa-solid fa-bolt" aria-hidden="true"></i> Kiểm tra Live ngay
                 </button>
-                <button type="button" id="today-sync-bcnb-btn" onclick="triggerTodayLiveSync(false)" class="action-button action-button--lms" title="Quét Live Zalo + LMS các lớp đã tan ca và chỉ tick xanh (NX Zalo + NX LMS) trên BCNB; không ghi chú lỗi Teaching (dùng Dashboard để quét lỗi toàn phần)">
-                    <i class="fa-solid fa-check-double" aria-hidden="true"></i> Quét &amp; Tick xanh BCNB
+                <button type="button" id="today-sync-bcnb-btn" onclick="triggerTodayLiveSync(false)" class="action-button action-button--lms" title="Quét Live Zalo các lớp đã tan ca và chỉ tick xanh NX Zalo trên BCNB (tạm tắt LMS theo Phương án A); không ghi chú lỗi Teaching">
+                    <i class="fa-solid fa-check-double" aria-hidden="true"></i> <span id="today-sync-bcnb-label">Quét &amp; Tick NX Zalo BCNB</span>
                 </button>
-                <button type="button" id="today-sync-selected-btn" onclick="triggerTodaySelectedSync()" disabled class="action-button action-button--purple" title="Chỉ quét Live &amp; tick xanh NX Zalo / NX LMS cho các lớp đã chọn (không bỏ qua lớp đã tick đủ, không ghi chú lỗi Teaching)">
+                <button type="button" id="today-sync-selected-btn" onclick="triggerTodaySelectedSync()" disabled class="action-button action-button--purple" title="Chỉ quét Live &amp; tick xanh NX Zalo cho các lớp đã chọn (không bỏ qua lớp đã tick NX Zalo, không ghi chú lỗi Teaching)">
                     <i class="fa-solid fa-list-check" aria-hidden="true"></i> Quét các lớp đã chọn (0)
                 </button>
-                <button type="button" id="today-copy-reminders-btn" onclick="copyTodayReminders()" class="action-button action-button--tool" title="Copy danh sách lớp thiếu Zalo, LMS, hoặc SPCK theo từng giáo viên">
+                <button type="button" id="today-copy-reminders-btn" onclick="copyTodayReminders()" class="action-button action-button--tool" title="Copy danh sách lớp thiếu báo cáo Zalo theo từng giáo viên">
                     <i class="fa-regular fa-copy text-blue-600" aria-hidden="true"></i> Copy nhắc GV
                 </button>
             </div>
@@ -133,8 +133,8 @@
                 <button type="button" id="today-chip-upcoming" onclick="setTodayFilter('upcoming')" class="today-filter-chip px-2.5 py-1 rounded-lg border font-bold text-xs bg-white text-slate-700 border-slate-300 transition-colors duration-150">Sắp diễn ra (0)</button>
                 <button type="button" id="today-chip-ended" onclick="setTodayFilter('ended')" class="today-filter-chip px-2.5 py-1 rounded-lg border font-bold text-xs bg-white text-slate-700 border-slate-300 transition-colors duration-150">Đã tan ca (0)</button>
                 <button type="button" id="today-chip-missing-zalo" onclick="setTodayFilter('missing_zalo')" class="today-filter-chip px-2.5 py-1 rounded-lg border font-bold text-xs bg-white text-slate-700 border-slate-300 transition-colors duration-150">Thiếu Zalo (0)</button>
-                <button type="button" id="today-chip-missing-lms" onclick="setTodayFilter('missing_lms')" class="today-filter-chip px-2.5 py-1 rounded-lg border font-bold text-xs bg-white text-slate-700 border-slate-300 transition-colors duration-150">Thiếu LMS / NX (0)</button>
-                <button type="button" id="today-chip-spck" onclick="setTodayFilter('spck')" class="today-filter-chip px-2.5 py-1 rounded-lg border font-bold text-xs bg-white text-slate-700 border-slate-300 transition-colors duration-150">SPCK B12–B14 (0)</button>
+                <button type="button" id="today-chip-missing-lms" onclick="setTodayFilter('missing_lms')" class="today-filter-chip hidden px-2.5 py-1 rounded-lg border font-bold text-xs bg-white text-slate-700 border-slate-300 transition-colors duration-150">Thiếu LMS / NX (0)</button>
+                <button type="button" id="today-chip-spck" onclick="setTodayFilter('spck')" class="today-filter-chip hidden px-2.5 py-1 rounded-lg border font-bold text-xs bg-white text-slate-700 border-slate-300 transition-colors duration-150">SPCK B12–B14 (0)</button>
             </div>
         </div>
 
@@ -163,7 +163,7 @@
                 <i class="fa-solid fa-clock text-emerald-400" aria-hidden="true"></i>
                 <span id="today-table-title" class="text-xs font-extrabold uppercase tracking-wider">Bảng theo dõi Real-time tuần thực tế (theo ngày &amp; khung giờ)</span>
             </div>
-            <span class="text-[11px] font-bold text-slate-300">Chỉ lớp đã tan ca &amp; có nhóm Zalo mới được tick xanh NX Zalo / NX LMS; lỗi Teaching quét ở Dashboard</span>
+            <span id="today-table-subtitle" class="text-[11px] font-bold text-slate-300">Chỉ lớp đã tan ca &amp; có nhóm Zalo mới được tick xanh NX Zalo; tạm tắt LMS (Teaching theo dõi)</span>
         </div>
 
         <div class="table-scroll shrink-0 flex-1">

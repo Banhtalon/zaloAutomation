@@ -108,8 +108,14 @@ class Config:
     ZALO_AI_ASSIST_CLASSIFIER = (
         os.getenv("ZALO_AI_ASSIST_CLASSIFIER", "false").strip().lower() == "true"
     )
+    # Option A (DEC-065): temporarily disable LMS quality check & NX LMS ticking
+    # across Zalo Auto and Lớp Hôm Nay while keeping Báo cáo GV and Google Form
+    # LMS student fetching active. Set ZALO_LMS_CHECK_ENABLED=true to re-enable.
+    ZALO_LMS_CHECK_ENABLED = (
+        os.getenv("ZALO_LMS_CHECK_ENABLED", "false").strip().lower() == "true"
+    )
     LMS_AI_COMMENT_CHECK = (
-        os.getenv("LMS_AI_COMMENT_CHECK", "true").strip().lower() == "true"
+        os.getenv("LMS_AI_COMMENT_CHECK", "false").strip().lower() == "true"
     )
     LMS_AI_MAX_BATCHES_PER_SCAN = max(
         1, int(os.getenv("LMS_AI_MAX_BATCHES_PER_SCAN", "25"))

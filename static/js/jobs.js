@@ -1034,6 +1034,173 @@
             });
         }
 
+        function isRowLmsCheckDisabled(r) {
+            if (typeof isLmsCheckEnabled === 'function' && !isLmsCheckEnabled()) return true;
+            if (!r || typeof r !== 'object') return false;
+            const st = r.scan_target && typeof r.scan_target === 'object' ? r.scan_target : {};
+            return r.lms_check_disabled === true || st.lms_check_disabled === true;
+        }
+
+        const LMS_OR_SPCK_TEXT_PREFIX_RE = /^(?:\[(?:NOTE|FAIL)\s*:\s*(?:LMS_|SPCK_)[^\]]*\]|(?:\[(?:NOTE|FAIL)\s*:\s*[^\]]*\]\s*)*\[(?:LMS|SPCK)\])\s*/i;
+        const LMS_OR_SPCK_CODE_RE = /^(?:LMS_|SPCK_)/i;
+
+        function isLmsOrSpckIssueText(text) {
+            const s = String(text || '').trim();
+            return Boolean(s && LMS_OR_SPCK_TEXT_PREFIX_RE.test(s));
+        }
+
+        function isLmsOrSpckStructuredEntry(entry) {
+            if (!entry || typeof entry !== 'object') return false;
+            const code = String(entry.code || '').trim().toUpperCase();
+            if (LMS_OR_SPCK_CODE_RE.test(code)) return true;
+            const txt = String(entry.text || entry.message || entry.issue || '').trim();
+            return isLmsOrSpckIssueText(txt);
+        }
+
+        function stripTeachingAiQcNotesInJs(rawNote) {
+            if (rawNote === null || rawNote === undefined) return '';
+            const raw = String(rawNote).normalize('NFC');
+            if (!raw.trim()) return '';
+
+            const botTagRe = /\[(?:Zalo|LMS|SPCK|NOTE\s*:|FAIL\s*:|Auto\s+QC\s*:)/i;
+            const botTagStartRe = /^\s*(?:\|\s*)?\[(?:Zalo|LMS|SPCK|NOTE\s*:|FAIL\s*:|Auto\s+QC\s*:)/i;
+            const evalHeaderRe = /\[\s*nh[ậa]n\s+x[eé]t\s+[ĐDđd][áa]nh\s+gi[áa]\s+chung\s*\]\s*:?/i;
+            const spellSegmentRe = /(^|[\s.;|\])])((?:[•●▪◦\-*–—]\s*)?(?:ch[íi]nh\s+t[ảa]\s+summary|l[ỗo]i\s+ch[íi]nh\s+t[ảa])\s*:)/i;
+            const spellHeaderOnlyRe = /^\s*(?:[•●▪◦\-*–—]\s*)?(?:ch[íi]nh\s+t[ảa]\s+summary|l[ỗo]i\s+ch[íi]nh\s+t[ảa])\s*:\s*$/i;
+            const knownBulletRe = /(^|[\s.;|\])])((?:[•●▪◦\-*–—]\s*)(?:ch[ưu]a\s+c[oó]\s+nh[ậa]n\s+x[eé]t|thi[ếe]u\s+[ĐDđd]i[ểe]m|thi[ếe]u\s+l[ờo]i\s+khuy[êe]n|[ĐDđd][áa]nh\s+gi[áa]\s+chung)\b|ch[ưu]a\s+c[oó]\s+nh[ậa]n\s+x[eé]t\s+[ĐDđd][áa]nh\s+gi[áa]\s+chung\b)/i;
+            const blockBulletLineRe = /^\s*[•●▪◦\-*–—]\s*/;
+            const blockPhraseLineRe = /^\s*(?:ch[ưu]a\s+c[oó]\s+nh[ậa]n\s+x[eé]t|thi[ếe]u\s+[ĐDđd]i[ểe]m|thi[ếe]u\s+l[ờo]i\s+khuy[êe]n|[ĐDđd][áa]nh\s+gi[áa]\s+chung)\b/i;
+
+            const isWsOrIn = (ch, extra) => ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\u00a0' || extra.includes(ch);
+            const trimEndChars = (str, extra) => {
+                let end = str.length;
+                while (end > 0 && isWsOrIn(str[end - 1], extra)) end -= 1;
+                return end === str.length ? str : str.slice(0, end);
+            };
+            const trimEdgeChars = (str, extra) => {
+                let start = 0;
+                let end = str.length;
+                while (start < end && isWsOrIn(str[start], extra)) start += 1;
+                while (end > start && isWsOrIn(str[end - 1], extra)) end -= 1;
+                return (start === 0 && end === str.length) ? str : str.slice(start, end);
+            };
+
+            const findNextBotTag = (str, fromIdx) => {
+                if (fromIdx >= str.length) return str.length;
+                const m = botTagRe.exec(str.slice(fromIdx));
+                return m ? fromIdx + m.index : str.length;
+            };
+
+            const findEarliestAiMarker = (str, fromIdx) => {
+                const sub = fromIdx > 0 ? str.slice(fromIdx) : str;
+                let best = null;
+                const consider = (start, endOfHeader, kind) => {
+                    if (best === null || start < best.start) {
+                        best = { start, endOfHeader, kind };
+                    }
+                };
+                const mHdr = evalHeaderRe.exec(sub);
+                if (mHdr) {
+                    consider(fromIdx + mHdr.index, fromIdx + mHdr.index + mHdr[0].length, 'eval_header');
+                }
+                const mSpell = spellSegmentRe.exec(sub);
+                if (mSpell) {
+                    const s = fromIdx + mSpell.index + mSpell[1].length;
+                    consider(s, s + mSpell[2].length, 'spell');
+                }
+                const mBul = knownBulletRe.exec(sub);
+                if (mBul) {
+                    const s = fromIdx + mBul.index + mBul[1].length;
+                    consider(s, s + mBul[2].length, 'known_bullet');
+                }
+                return best;
+            };
+
+            const lines = raw.split(/\r?\n/);
+            const keptLines = [];
+            let inAiBlock = false;
+
+            for (let li = 0; li < lines.length; li += 1) {
+                const trimmed = lines[li].trim();
+                if (!trimmed) {
+                    inAiBlock = false;
+                    continue;
+                }
+
+                let working = trimmed;
+                let strippedAny = false;
+
+                if (inAiBlock) {
+                    if (botTagStartRe.test(working)) {
+                        inAiBlock = false;
+                    } else if (blockBulletLineRe.test(working) || blockPhraseLineRe.test(working)) {
+                        const nextTagIdx = findNextBotTag(working, 0);
+                        strippedAny = true;
+                        if (nextTagIdx < working.length) {
+                            working = working.slice(nextTagIdx).trim();
+                            inAiBlock = false;
+                        } else {
+                            continue;
+                        }
+                    } else if (spellHeaderOnlyRe.test(working)) {
+                        continue;
+                    } else {
+                        const mSpellLine = spellSegmentRe.exec(working);
+                        if (!(mSpellLine && mSpellLine.index === 0)) {
+                            inAiBlock = false;
+                        }
+                    }
+                }
+
+                let cursor = 0;
+                while (cursor < working.length) {
+                    const marker = findEarliestAiMarker(working, cursor);
+                    if (!marker) break;
+
+                    const spanEnd = findNextBotTag(working, marker.endOfHeader);
+                    const before = trimEndChars(working.slice(0, marker.start), ';|');
+                    const after = working.slice(spanEnd).trim();
+                    const headerOnlyAtEol = spanEnd >= working.length && (
+                        marker.kind === 'eval_header'
+                        || (marker.kind === 'spell' && !working.slice(marker.endOfHeader).trim())
+                    );
+                    strippedAny = true;
+
+                    if (after) {
+                        const sep = before ? ' | ' : '';
+                        working = `${before}${sep}${after}`;
+                        cursor = before.length + sep.length + 1;
+                        inAiBlock = false;
+                    } else {
+                        working = before;
+                        if (headerOnlyAtEol || marker.kind === 'eval_header') {
+                            inAiBlock = true;
+                        }
+                        break;
+                    }
+                }
+
+                if (strippedAny) {
+                    working = trimEdgeChars(working.replace(/\s{2,}/g, ' '), ';|');
+                } else {
+                    working = trimEdgeChars(working, '|');
+                }
+
+                if (working) {
+                    keptLines.push(working);
+                }
+            }
+
+            if (keptLines.length === 0) return '';
+            let joined = keptLines[0];
+            for (let i = 1; i < keptLines.length; i += 1) {
+                const prevIsTag = botTagStartRe.test(keptLines[i - 1]);
+                const currIsTag = botTagStartRe.test(keptLines[i]);
+                joined += (prevIsTag || currIsTag) ? ` | ${keptLines[i]}` : `\n${keptLines[i]}`;
+            }
+            return trimEdgeChars(joined, '|');
+        }
+
         function normalizeAutoIssueTextInJs(rawText) {
             const cleaned = String(rawText || '').replace(/\s+/g, ' ').replace(/^[;| ]+|[;| ]+$/g, '').trim();
             if (!cleaned) return '';
@@ -1189,7 +1356,8 @@
 
         function resolveRowIssueSeverity(r) {
             if (!r || typeof r !== 'object') return 'FAIL';
-            if (hasRowSpckMissingFail(r) || hasRowSpckCommentMissingFail(r)) {
+            const lmsDisabled = isRowLmsCheckDisabled(r);
+            if (!lmsDisabled && (hasRowSpckMissingFail(r) || hasRowSpckCommentMissingFail(r))) {
                 return 'FAIL';
             }
             if (!resolveRowIsFailed(r)) {
@@ -1213,15 +1381,28 @@
                     return;
                 }
                 if (typeof val === 'object') {
+                    if (lmsDisabled && isLmsOrSpckStructuredEntry(val)) {
+                        return;
+                    }
                     structuredEntries.push(val);
                 }
             };
             collectStructured(r.quality_issues || st.quality_issues);
-            collectStructured(r.lms_quality_issues || st.lms_quality_issues);
+            if (!lmsDisabled) {
+                collectStructured(r.lms_quality_issues || st.lms_quality_issues);
+            }
             collectStructured(r.zalo_content_issues || st.zalo_content_issues);
+            const hasRemainingPlainText = rawVal => {
+                const stripped = stripTeachingAiQcNotesInJs(rawVal || '').trim();
+                if (!stripped) return false;
+                if (!lmsDisabled) return true;
+                const parsed = splitCheckerIssueNoteInJs(stripped);
+                if (parsed.manual.trim()) return true;
+                return parsed.autoIssues.some(seg => !isLmsOrSpckIssueText(seg));
+            };
             const hasManualOrPlainString = Boolean(
-                String(r.issue_description || '').trim()
-                || String(r.qc_issue_note || st.qc_issue_note || '').trim()
+                hasRemainingPlainText(r.issue_description)
+                || hasRemainingPlainText(r.qc_issue_note || st.qc_issue_note)
             );
             if (structuredEntries.length > 0 && !hasManualOrPlainString) {
                 const allNote = structuredEntries.every(item => {
@@ -1257,8 +1438,11 @@
         function resolveRowIsFailed(r) {
             if (!r || typeof r !== 'object') return false;
             if (isRowSessionDeferred(r)) return false;
-            if (typeof r.is_failed === 'boolean') return r.is_failed;
             const category = resolveRowCategory(r);
+            if (isRowLmsCheckDisabled(r)) {
+                return category === 'MISSING' || category === 'REVIEW';
+            }
+            if (typeof r.is_failed === 'boolean') return r.is_failed;
             if (category === 'MISSING' || category === 'REVIEW') return true;
             const lmsStatus = resolveDashboardRowLmsStatus(r);
             if (lmsStatus.startsWith('❌') || lmsStatus.startsWith('⚠️')) return true;
@@ -1367,7 +1551,7 @@
                 remaining = before && after ? `${before} | ${after}` : (before || after);
             }
             const manualChunks = [];
-            const autoTagRe = /^(?:\[LMS\]|\[Zalo\]|\[SPCK\])\s*/i;
+            const autoTagRe = /^(?:\[(?:NOTE|FAIL)\s*:\s*[^\]]*\]\s*)*(?:\[LMS\]|\[Zalo\]|\[SPCK\])\s*|^(?:\[(?:NOTE|FAIL)\s*:\s*(?:LMS_|SPCK_|ZALO_)[^\]]*\])\s*/i;
             remaining.split('|').forEach(pipeChunk => {
                 const chunkManual = [];
                 pipeChunk.split(';').forEach(seg => {
@@ -1388,7 +1572,10 @@
         }
 
         function resolveDashboardRowLmsStatus(r) {
-            if (!r || typeof r !== 'object') return 'Chưa quét LMS';
+            if (!r || typeof r !== 'object') {
+                return isRowLmsCheckDisabled(r) ? '⏸ Tạm tắt (Teaching theo dõi)' : 'Chưa quét LMS';
+            }
+            if (isRowLmsCheckDisabled(r)) return '⏸ Tạm tắt (Teaching theo dõi)';
             if (isRowSessionDeferred(r)) return '⏳ Chưa tới giờ kiểm tra';
             const st = r.scan_target && typeof r.scan_target === 'object' ? r.scan_target : {};
             const comments = r.lms_comments || st.lms_comments;
@@ -1437,6 +1624,7 @@
 
         function resolveDashboardRowIssueDescription(r) {
             if (!r || typeof r !== 'object') return '';
+            const lmsDisabled = isRowLmsCheckDisabled(r);
             const st = r.scan_target && typeof r.scan_target === 'object' ? r.scan_target : {};
             const parts = [];
             const keyToIdx = new Map();
@@ -1505,6 +1693,9 @@
             const addOne = (seg, isAuto = false) => {
                 let cleaned = String(seg || '').replace(/\s+/g, ' ').replace(/^[;\s]+|[;\s]+$/g, '').trim();
                 if (!cleaned) return;
+                if (lmsDisabled && isLmsOrSpckIssueText(cleaned)) {
+                    return;
+                }
                 if (
                     legacyDupRe.test(cleaned) ||
                     (isAuto && /^\[LMS\]/i.test(cleaned) && cleaned.toLowerCase().includes('copy-paste trùng lặp'))
@@ -1555,13 +1746,16 @@
                     return;
                 }
                 if (typeof val === 'object') {
-                    const objText = String(val.text || val.message || val.issue || '').trim();
+                    if (lmsDisabled && isLmsOrSpckStructuredEntry(val)) {
+                        return;
+                    }
+                    const objText = stripTeachingAiQcNotesInJs(val.text || val.message || val.issue || '').trim();
                     if (objText) {
                         addOne(objText, true);
                     }
                     return;
                 }
-                const text = String(val).trim();
+                const text = stripTeachingAiQcNotesInJs(val).trim();
                 if (!text) return;
                 const parsed = splitCheckerIssueNoteInJs(text);
                 if (parsed.autoIssues.length > 0 || /\[Auto\s+QC:\s*/i.test(text)) {
@@ -1576,14 +1770,16 @@
                 }
             };
             if (r.issue_description) {
-                addVal(r.issue_description, false);
+                addVal(stripTeachingAiQcNotesInJs(r.issue_description), false);
             }
             const qcNote = r.qc_issue_note !== undefined && r.qc_issue_note !== null
                 ? r.qc_issue_note
                 : st.qc_issue_note;
-            addVal(qcNote, false);
+            addVal(stripTeachingAiQcNotesInJs(qcNote), false);
             addVal(r.quality_issues || st.quality_issues, false);
-            addVal(r.lms_quality_issues || st.lms_quality_issues, false);
+            if (!lmsDisabled) {
+                addVal(r.lms_quality_issues || st.lms_quality_issues, false);
+            }
             addVal(r.zalo_content_issues || st.zalo_content_issues, false);
             const isSpckManualCheck = p => (
                 /^\[SPCK\]\s*Kiểm\s+tra\s+tay\b/i.test(p)
@@ -1601,6 +1797,7 @@
         }
 
         function resolveDashboardRowSpckStatus(r) {
+            if (isRowLmsCheckDisabled(r)) return '';
             const st = r.scan_target && typeof r.scan_target === 'object' ? r.scan_target : {};
             const spck = r.lms_spck || st.lms_spck;
             if (!spck || spck.status === 'NOT_REQUIRED') return '';
@@ -1617,6 +1814,13 @@
             if (isRowSessionDeferred(r)) return '⏳ Chưa tới giờ kiểm tra';
             const st = r.scan_target && typeof r.scan_target === 'object' ? r.scan_target : {};
             const category = resolveRowCategory(r);
+            if (isRowLmsCheckDisabled(r)) {
+                if (category === 'EXEMPT') return '✅ Miễn báo cáo Zalo (Buổi 14)';
+                if (category === 'DONE' || category === 'LATE') return '✅ Đã hoàn thành nhận xét Zalo';
+                if (category === 'MISSING') return '❌ Chưa nhận xét Zalo';
+                if (category === 'REVIEW') return '⚠️ Zalo cần kiểm tra thủ công';
+                return '';
+            }
             let explicitEval = String(r.evaluation_status || st.evaluation_status || '').trim();
             if (explicitEval === '❌ Chưa nộp SPCK trên LMS') {
                 explicitEval = '⚠️ Chưa nộp SPCK trên LMS';
@@ -1731,6 +1935,7 @@
 
         function isRowSpckOnlyWarningFail(r, rowCategory, resolvedLms, resolvedIssue) {
             if (!r || typeof r !== 'object') return false;
+            if (isRowLmsCheckDisabled(r)) return false;
             if (!hasRowSpckMissingFail(r) && !hasRowSpckCommentMissingFail(r)) return false;
             if (rowCategory === 'MISSING' || rowCategory === 'REVIEW') return false;
             const lmsStr = String(resolvedLms || '');
@@ -2016,7 +2221,9 @@
                             const lmsDetail = document.createElement('div');
                             lmsDetail.className = resolvedLms.startsWith('❌')
                                 ? 'status-detail font-semibold text-rose-700'
-                                : 'status-detail';
+                                : (resolvedLms.startsWith('⏸')
+                                    ? 'status-detail text-slate-500'
+                                    : 'status-detail');
                             lmsDetail.textContent = `LMS: ${resolvedLms}`;
                             td.appendChild(lmsDetail);
                         }
@@ -2822,7 +3029,8 @@
         function updateWeeklyHistoryStatusBadge() {
             const badge = document.getElementById('weekly-history-status-badge');
             if (!badge) return;
-            const lmsUnavailable = Boolean(
+            const lmsEnabled = typeof isLmsCheckEnabled === 'function' ? isLmsCheckEnabled() : true;
+            const lmsUnavailable = lmsEnabled && Boolean(
                 (typeof latestLmsFetchUnavailable !== 'undefined' && latestLmsFetchUnavailable)
                 || (weeklyHistoryView && (
                     weeklyHistoryView.lmsFetchUnavailable
@@ -2845,8 +3053,8 @@
             const y = Number(weeklyHistoryView.year);
             const jobId = weeklyHistoryView.jobId;
             const lms = weeklyHistoryView.lmsSummary || {};
-            let lmsText = ' · LMS: chưa quét';
-            if (lms.has_lms_data) {
+            let lmsText = lmsEnabled ? ' · LMS: chưa quét' : ' · LMS: tạm tắt (Teaching theo dõi)';
+            if (lmsEnabled && lms.has_lms_data) {
                 const lmsParts = [`${lms.ticked_count || 0} đã tích`];
                 if (Number(lms.dry_run_count || 0) > 0) {
                     lmsParts.push(`${lms.dry_run_count} chạy thử (dry-run)`);
@@ -3032,6 +3240,14 @@
                         : (detail || 'Không thể tải lịch sử báo cáo tuần.');
                     alert('Lỗi: ' + message);
                     return null;
+                }
+                if (typeof hydrateLmsCheckEnabled === 'function') {
+                    hydrateLmsCheckEnabled(data);
+                } else if (data && typeof data === 'object' && typeof data.lms_check_enabled === 'boolean') {
+                    zaloLmsCheckEnabled = data.lms_check_enabled;
+                }
+                if (typeof renderLmsCheckModeUi === 'function') {
+                    renderLmsCheckModeUi();
                 }
                 const dataLmsUnavailable = Boolean(
                     data && (
@@ -3403,6 +3619,9 @@
 
         // Một lần tải ban đầu để khôi phục job đang chạy sau khi reload.
         // Các lần tiếp theo chỉ được lên lịch khi job thực sự còn hoạt động.
+        if (typeof renderLmsCheckModeUi === 'function') {
+            renderLmsCheckModeUi();
+        }
         updateDashboardData();
         if (typeof refreshWorkflowStatus === 'function') {
             refreshWorkflowStatus({ silent: true });

@@ -71,6 +71,7 @@
         let lmsConfirmInFlight = false;
         let latestZaloResults = [];
         let latestLmsFetchUnavailable = false;
+        let zaloLmsCheckEnabled = false;
         let zaloScanPlan = null;
         let zaloPreflight = null;
         let activeWorkflowState = null;
@@ -84,6 +85,61 @@
         let weeklyHistoryRequestSeq = 0;
         let lastExportedWeeklyCsv = '';
         let lastFailedCsvEmailResult = null;
+
+        function isLmsCheckEnabled() {
+            return Boolean(zaloLmsCheckEnabled);
+        }
+
+        function hydrateLmsCheckEnabled(data, options = {}) {
+            if (data && typeof data === 'object' && typeof data.lms_check_enabled === 'boolean') {
+                const changed = zaloLmsCheckEnabled !== data.lms_check_enabled;
+                zaloLmsCheckEnabled = data.lms_check_enabled;
+                if (changed && options && options.refreshTable && typeof refreshDashboardRequiredWeekView === 'function') {
+                    refreshDashboardRequiredWeekView();
+                }
+            }
+        }
+
+        function renderLmsCheckModeUi() {
+            if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+            const enabled = isLmsCheckEnabled();
+            const discoverLabel = document.getElementById('btn-discover-label');
+            const discoverBtn = document.getElementById('btn-discover');
+            const lmsBtn = document.getElementById('btn-lms-run');
+            const modeBadge = document.getElementById('dashboard-mode-lms-badge');
+            const busy = Boolean(
+                currentJobActive
+                || isWorkflowActive()
+                || (typeof lmsConfirmInFlight !== 'undefined' && lmsConfirmInFlight)
+                || (typeof lmsStudentsFetchBusy !== 'undefined' && lmsStudentsFetchBusy)
+            );
+            if (!enabled) {
+                if (discoverLabel) discoverLabel.textContent = 'Dò kế hoạch tuần';
+                if (discoverBtn) {
+                    discoverBtn.title = 'Bước 1: Dò kế hoạch 2 tuần BCNB & nhóm Zalo (tạm tắt Quét & Tick LMS theo Phương án A)';
+                }
+                if (lmsBtn) {
+                    lmsBtn.disabled = true;
+                    lmsBtn.title = 'Đang tạm tắt (ZALO_LMS_CHECK_ENABLED=false)';
+                }
+                if (modeBadge) {
+                    modeBadge.textContent = 'Chỉ kiểm tra Zalo · Tạm tắt LMS';
+                    if (modeBadge.classList) modeBadge.classList.remove('hidden');
+                }
+            } else {
+                if (discoverLabel) discoverLabel.textContent = 'Kế hoạch & Tick LMS';
+                if (discoverBtn) {
+                    discoverBtn.title = 'Bước 1: Tự động Dò kế hoạch 2 tuần → Quét LMS → Tự tích NX LMS cho các lớp đủ điều kiện';
+                }
+                if (lmsBtn) {
+                    lmsBtn.disabled = busy;
+                    lmsBtn.title = 'Mở hộp thoại Tick LMS thủ công để xem trước từng lớp hoặc tải ảnh';
+                }
+                if (modeBadge && modeBadge.classList) {
+                    modeBadge.classList.add('hidden');
+                }
+            }
+        }
 
         function isWorkflowActive() {
             return Boolean(activeWorkflowState && activeWorkflowState.status === 'RUNNING');
@@ -135,7 +191,11 @@
                 return false;
             }
             if (isWorkflowActive()) {
-                alert('Đang có một chuỗi Kế hoạch & Tick LMS hoạt động. Hãy chờ hoàn tất hoặc bấm Hủy chuỗi.');
+                alert(
+                    isLmsCheckEnabled()
+                        ? 'Đang có một chuỗi Kế hoạch & Tick LMS hoạt động. Hãy chờ hoàn tất hoặc bấm Hủy chuỗi.'
+                        : 'Đang có một chuỗi Dò kế hoạch tuần hoạt động. Hãy chờ hoàn tất hoặc bấm Hủy chuỗi.'
+                );
                 return false;
             }
             if (!currentJobActive) return true;
@@ -378,7 +438,9 @@
             const scanTitle = busy
                 ? 'Đang có một job hoặc chuỗi workflow hoạt động.'
                 : (!hasPlan
-                    ? 'Hãy bấm Kế hoạch & Tick LMS trước.'
+                    ? (isLmsCheckEnabled()
+                        ? 'Hãy bấm Kế hoạch & Tick LMS trước.'
+                        : 'Hãy bấm Dò kế hoạch tuần trước.')
                     : (!hasPreflight
                         ? 'Bấm “Kiểm tra lại” trước khi chạy.'
                         : (blocked ? 'Cần xử lý kiểm tra đỏ trước khi chạy.' : '')));
@@ -397,7 +459,7 @@
                 discoverOnlyButton.disabled = busy;
             }
             if (lmsButton) {
-                lmsButton.disabled = busy;
+                lmsButton.disabled = busy || !isLmsCheckEnabled();
             }
             if (rescanButton) {
                 const inHistoricalView = typeof isHistoricalWeekViewActive === 'function'
@@ -440,6 +502,7 @@
                     buttons.forEach(syncRowButton);
                 });
             }
+            renderLmsCheckModeUi();
             renderZaloWorkflow();
             if (typeof syncTodayActionButtons === 'function') {
                 syncTodayActionButtons();
@@ -612,6 +675,8 @@
                 const response = await fetch('/api/zalo-scan-plan');
                 if (!response.ok) throw new Error('Không đọc được kế hoạch BCNB.');
                 const plan = await response.json();
+                hydrateLmsCheckEnabled(plan);
+                renderLmsCheckModeUi();
                 renderZaloScanPlan(plan);
                 await refreshZaloPreflight(plan && plan.snapshot_id ? plan.snapshot_id : null);
                 if (
@@ -722,7 +787,7 @@
                 ? lmsSummary.missing_classes.length
                 : 0;
             if (copyBtn) {
-                copyBtn.classList.toggle('hidden', overdueCount === 0);
+                copyBtn.classList.toggle('hidden', overdueCount === 0 || !isLmsCheckEnabled());
                 if (overdueCount > 0) {
                     copyBtn.textContent = `Copy quá hạn LMS (${overdueCount})`;
                 }
@@ -745,8 +810,10 @@
                 if (!data || typeof data !== 'object') return null;
                 const prevStatus = activeWorkflowState ? activeWorkflowState.status : null;
                 const prevId = activeWorkflowState ? activeWorkflowState.workflow_id : null;
+                hydrateLmsCheckEnabled(data, { refreshTable: true });
                 activeWorkflowState = data.workflow || null;
                 smartScanRecommendation = data.smart_scan || null;
+                renderLmsCheckModeUi();
                 renderWorkflowBanner();
                 renderSmartScanButtonState();
                 applyZaloRunState();
@@ -784,7 +851,7 @@
         async function startPlanAndLmsWorkflow() {
             if (!canStartAnotherJob()) return;
             const isProd = Boolean(zaloPreflight && zaloPreflight.mode === 'production');
-            if (isProd) {
+            if (isProd && isLmsCheckEnabled()) {
                 const confirmFn = (typeof window !== 'undefined' && typeof window.confirm === 'function')
                     ? window.confirm.bind(window)
                     : (typeof confirm === 'function' ? confirm : null);
@@ -806,7 +873,11 @@
                     const detail = data && data.detail;
                     const msg = detail && typeof detail === 'object'
                         ? (detail.message || detail.code)
-                        : (detail || (data && data.message) || 'Không thể bắt đầu chuỗi Kế hoạch & Tick LMS.');
+                        : (detail || (data && data.message) || (
+                            isLmsCheckEnabled()
+                                ? 'Không thể bắt đầu chuỗi Kế hoạch & Tick LMS.'
+                                : 'Không thể bắt đầu dò kế hoạch tuần.'
+                        ));
                     alert('Lỗi: ' + msg);
                     return;
                 }
@@ -867,7 +938,11 @@
                 await refreshZaloScanPlan();
             }
             if (!isZaloScanPlanRunnable(zaloScanPlan)) {
-                alert('Hãy bấm Kế hoạch & Tick LMS để tạo kế hoạch hai tuần trước khi quét.');
+                alert(
+                    isLmsCheckEnabled()
+                        ? 'Hãy bấm Kế hoạch & Tick LMS để tạo kế hoạch hai tuần trước khi quét.'
+                        : 'Hãy bấm Dò kế hoạch tuần để tạo kế hoạch hai tuần trước khi quét.'
+                );
                 return;
             }
             await refreshZaloPreflight(zaloScanPlan.snapshot_id);
@@ -1037,3 +1112,5 @@
                 alert("Lỗi kết nối đến server!");
             }
         }
+
+        renderLmsCheckModeUi();

@@ -754,7 +754,12 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
         ):
             await run_today_realtime_sync(
                 job_id,
-                {"target_date_iso": "2026-11-14", "check_only": False, "tick_lms": True},
+                {
+                    "target_date_iso": "2026-11-14",
+                    "check_only": False,
+                    "tick_lms": True,
+                    "lms_check_enabled": True,
+                },
                 "dry-run",
                 runtime=runtime,
                 external=gateways,
@@ -1205,7 +1210,12 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
         ):
             await run_today_realtime_sync(
                 job_id,
-                {"target_date_iso": "2026-11-14", "check_only": False, "tick_lms": True},
+                {
+                    "target_date_iso": "2026-11-14",
+                    "check_only": False,
+                    "tick_lms": True,
+                    "lms_check_enabled": True,
+                },
                 "production",
                 runtime=runtime,
                 external=gateways,
@@ -1558,7 +1568,12 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
         ):
             await run_today_realtime_sync(
                 job_id,
-                {"target_date_iso": "2026-11-14", "check_only": False, "tick_lms": True},
+                {
+                    "target_date_iso": "2026-11-14",
+                    "check_only": False,
+                    "tick_lms": True,
+                    "lms_check_enabled": True,
+                },
                 "production",
                 runtime=runtime,
                 external=gateways,
@@ -1824,6 +1839,7 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
                     "target_date_iso": "2026-11-14",
                     "check_only": False,
                     "tick_lms": True,
+                    "lms_check_enabled": True,
                     "selected_target_keys": ["2026-W46|VT-JS01|8|2026-11-14"],
                 },
                 "production",
@@ -2506,7 +2522,12 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
         ):
             await run_today_realtime_sync(
                 job_id,
-                {"target_date_iso": "2026-11-14", "check_only": True, "tick_lms": False},
+                {
+                    "target_date_iso": "2026-11-14",
+                    "check_only": True,
+                    "tick_lms": False,
+                    "lms_check_enabled": True,
+                },
                 "dry-run",
                 runtime=runtime,
                 external=gateways,
@@ -2608,7 +2629,12 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
         ):
             await run_today_realtime_sync(
                 job_id,
-                {"target_date_iso": "2026-11-14", "check_only": True, "tick_lms": False},
+                {
+                    "target_date_iso": "2026-11-14",
+                    "check_only": True,
+                    "tick_lms": False,
+                    "lms_check_enabled": True,
+                },
                 "dry-run",
                 runtime=runtime,
                 external=gateways,
@@ -3984,6 +4010,7 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
                     "target_date_iso": "2026-11-22",
                     "check_only": False,
                     "tick_lms": True,
+                    "lms_check_enabled": True,
                     "refresh_discovery_if_stale": False,
                 },
                 "dry-run",
@@ -4057,6 +4084,7 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
                     "selected_target_keys": ["2026-W47|VT-MON01|1|2026-11-16"],
                     "check_only": False,
                     "tick_lms": True,
+                    "lms_check_enabled": True,
                     "refresh_discovery_if_stale": False,
                 },
                 "dry-run",
@@ -4169,6 +4197,7 @@ class TodayOpsServiceTests(unittest.IsolatedAsyncioTestCase):
                 "scope": "current_week",
                 "skip_completed_bcnb": True,
                 "check_only": False,
+                "lms_check_enabled": True,
                 "refresh_discovery_if_stale": False,
             },
             "dry-run",

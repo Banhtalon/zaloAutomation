@@ -329,7 +329,7 @@ class WeeklyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_smart_scan_rescan_includes_zalo_lms_spck_b14_and_new_unscanned_targets(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            settings = self._make_settings(temp_dir)
+            settings = self._make_settings(temp_dir, zalo_lms_check_enabled=True)
             with database.database_context(settings.database_path):
                 database.init_db(settings.database_path)
                 container = self._make_fake_container(settings)
@@ -577,7 +577,7 @@ class WeeklyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_and_lms_workflow_happy_path_and_no_token_leak(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            settings = self._make_settings(temp_dir)
+            settings = self._make_settings(temp_dir, zalo_lms_check_enabled=True)
             with database.database_context(settings.database_path):
                 database.init_db(settings.database_path)
                 job_repo = JobRepository()
@@ -689,7 +689,7 @@ class WeeklyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_and_lms_skips_tick_cleanly_when_all_already_checked(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            settings = self._make_settings(temp_dir)
+            settings = self._make_settings(temp_dir, zalo_lms_check_enabled=True)
             with database.database_context(settings.database_path):
                 database.init_db(settings.database_path)
                 job_repo = JobRepository()
@@ -841,7 +841,12 @@ class WeeklyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_and_lms_production_audit_pending_blocks_fail_closed(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            settings = self._make_settings(temp_dir, bcnb_dry_run=False, local_production_ack=True)
+            settings = self._make_settings(
+                temp_dir,
+                bcnb_dry_run=False,
+                local_production_ack=True,
+                zalo_lms_check_enabled=True,
+            )
             with database.database_context(settings.database_path):
                 database.init_db(settings.database_path)
                 container = self._make_fake_container(settings)
@@ -901,7 +906,7 @@ class WeeklyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_and_lms_blocking_issues_halts_before_lms_automation(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            settings = self._make_settings(temp_dir)
+            settings = self._make_settings(temp_dir, zalo_lms_check_enabled=True)
             with database.database_context(settings.database_path):
                 database.init_db(settings.database_path)
                 job_repo = JobRepository()
@@ -1245,7 +1250,7 @@ class WeeklyWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_step2_create_job_exception_preserves_step1_success_and_skips_step3(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            settings = self._make_settings(temp_dir)
+            settings = self._make_settings(temp_dir, zalo_lms_check_enabled=True)
             with database.database_context(settings.database_path):
                 database.init_db(settings.database_path)
                 job_repo = JobRepository()

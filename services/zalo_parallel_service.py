@@ -32,6 +32,7 @@ from services.bcnb_safety import (
     verify_checkbox_persisted,
 )
 from services.lms_quality_service import (
+    attach_zalo_only_content_issues,
     fetch_and_evaluate_lms_quality,
     fetch_lms_slots_for_targets,
     inspect_and_attach_quality_issues_async,
@@ -42,6 +43,7 @@ from services.report_status import (
     ISSUE_CODE_LMS_MANUAL_CHECK,
     is_lesson_14,
     issue_code,
+    issue_text,
 )
 from services.zalo_bcnb_service import get_evidence_reference, update_bcnb_reports
 from services.zalo_discovery_service import _login_bcnb_if_needed
@@ -58,6 +60,14 @@ from services.zalo_scan_evidence import (
 )
 from services.zalo_target_eligibility import split_scan_targets_for_execution
 from services.zalo_auth_readiness import AUTH_READINESS_SELECTOR_CONTRACT_VERSION
+
+
+def _resolve_scan_plan_lms_enabled(scan_plan: Mapping[str, Any] | None) -> bool:
+    if isinstance(scan_plan, Mapping) and "lms_check_enabled" in scan_plan:
+        raw = scan_plan.get("lms_check_enabled")
+        if isinstance(raw, bool):
+            return raw
+    return bool(getattr(Config, "ZALO_LMS_CHECK_ENABLED", False))
 
 
 SYSTEMIC_MARKERS = (
@@ -2598,93 +2608,102 @@ async def run_parallel_zalo_batch(
             }
 
         scan_results = list(scan_results_by_key.values())
-        requested_lms_lessons = lms_target_lessons_by_class(scan_results)
+        lms_check_enabled = _resolve_scan_plan_lms_enabled(scan_plan)
+        requested_lms_lessons: dict[str, list[int]] = {}
         prefetched_lms_slots: dict[str, list[dict[str, Any]]] | None = None
         pre_codes: list[str] = []
-        pre_gw = getattr(runtime.external, "lms_quality", None)
-        if (
-            not policy.halted.is_set()
-            and not reconciliation_only
-            and pre_gw is not None
-            and hasattr(pre_gw, "fetch_class_slots")
-        ):
-            pre_codes = sorted(
-                {
-                    str(
-                        (r.get("scan_target") or {}).get("class_code")
-                        if isinstance(r.get("scan_target"), dict)
-                        else r.get("class_code") or ""
-                    )
-                    .strip()
-                    .upper()
-                    for r in scan_results
-                    if isinstance(r, dict)
-                }
-                - {""}
-            )
-            if pre_codes:
-                if type(pre_gw).__name__ != "PlaywrightLmsQualityGateway":
-                    try:
-                        fetched_pre = await fetch_lms_slots_for_targets(
-                            pre_gw, None, pre_codes, requested_lms_lessons
+        pre_gw: Any = None
+        runtime_ai_reviewer: Any = None
+        if lms_check_enabled:
+            requested_lms_lessons = lms_target_lessons_by_class(scan_results)
+            pre_gw = getattr(runtime.external, "lms_quality", None)
+            if (
+                not policy.halted.is_set()
+                and not reconciliation_only
+                and pre_gw is not None
+                and hasattr(pre_gw, "fetch_class_slots")
+            ):
+                pre_codes = sorted(
+                    {
+                        str(
+                            (r.get("scan_target") or {}).get("class_code")
+                            if isinstance(r.get("scan_target"), dict)
+                            else r.get("class_code") or ""
                         )
-                        prefetched_lms_slots = (
-                            fetched_pre
-                            if isinstance(fetched_pre, dict)
-                            else {c: [{"fetch_error": True}] for c in pre_codes}
-                        )
-                    except Exception:
-                        prefetched_lms_slots = {
-                            c: [{"fetch_error": True}] for c in pre_codes
-                        }
-                elif (
-                    os.getenv("ZALO_QUALITY_ISOLATED") != "1"
-                    and urlsplit(
-                        str(getattr(Config, "LMS_URL", "") or "").strip()
-                    ).scheme.lower()
-                    == "https"
-                    and (
-                        urlsplit(
+                        .strip()
+                        .upper()
+                        for r in scan_results
+                        if isinstance(r, dict)
+                    }
+                    - {""}
+                )
+                if pre_codes:
+                    if type(pre_gw).__name__ != "PlaywrightLmsQualityGateway":
+                        try:
+                            fetched_pre = await fetch_lms_slots_for_targets(
+                                pre_gw, None, pre_codes, requested_lms_lessons
+                            )
+                            prefetched_lms_slots = (
+                                fetched_pre
+                                if isinstance(fetched_pre, dict)
+                                else {c: [{"fetch_error": True}] for c in pre_codes}
+                            )
+                        except Exception:
+                            prefetched_lms_slots = {
+                                c: [{"fetch_error": True}] for c in pre_codes
+                            }
+                    elif (
+                        os.getenv("ZALO_QUALITY_ISOLATED") != "1"
+                        and urlsplit(
                             str(getattr(Config, "LMS_URL", "") or "").strip()
-                        ).hostname
-                        or ""
-                    ).lower()
-                    == "lms.mindx.edu.vn"
-                    and not str(getattr(type(session), "__module__", "") or "").startswith(
-                        "tests."
-                    )
-                    and callable(getattr(session, "new_page", None))
-                ):
-                    lms_pre_page = None
-                    try:
-                        lms_pre_page = await session.new_page()
-                        fetched_pre = await fetch_lms_slots_for_targets(
-                            pre_gw, lms_pre_page, pre_codes, requested_lms_lessons
-                        )
-                        if isinstance(fetched_pre, dict) and fetched_pre:
-                            prefetched_lms_slots = fetched_pre
-                    except Exception:
-                        prefetched_lms_slots = None
-                    finally:
-                        if lms_pre_page is not None and callable(
-                            getattr(session, "close_page", None)
-                        ):
-                            with contextlib.suppress(Exception):
-                                await session.close_page(lms_pre_page)
-        runtime_ai_reviewer = (
-            getattr(getattr(runtime, "external", None), "lms_ai_reviewer", None)
-            or getattr(getattr(runtime, "external", None), "lms_comment_reviewer", None)
-        )
-        await inspect_and_attach_quality_issues_async(
-            scan_results,
-            lms_slots_by_class=prefetched_lms_slots,
-            now=scan_started_at or today,
-            ai_reviewer=runtime_ai_reviewer,
-            latest_week=(scan_plan or {}).get("latest_week")
-            if isinstance(scan_plan, Mapping)
-            else None,
-            reset_ai_batch_counter=True,
-        )
+                        ).scheme.lower()
+                        == "https"
+                        and (
+                            urlsplit(
+                                str(getattr(Config, "LMS_URL", "") or "").strip()
+                            ).hostname
+                            or ""
+                        ).lower()
+                        == "lms.mindx.edu.vn"
+                        and not str(
+                            getattr(type(session), "__module__", "") or ""
+                        ).startswith("tests.")
+                        and callable(getattr(session, "new_page", None))
+                    ):
+                        lms_pre_page = None
+                        try:
+                            lms_pre_page = await session.new_page()
+                            fetched_pre = await fetch_lms_slots_for_targets(
+                                pre_gw, lms_pre_page, pre_codes, requested_lms_lessons
+                            )
+                            if isinstance(fetched_pre, dict) and fetched_pre:
+                                prefetched_lms_slots = fetched_pre
+                        except Exception:
+                            prefetched_lms_slots = None
+                        finally:
+                            if lms_pre_page is not None and callable(
+                                getattr(session, "close_page", None)
+                            ):
+                                with contextlib.suppress(Exception):
+                                    await session.close_page(lms_pre_page)
+            runtime_ai_reviewer = (
+                getattr(getattr(runtime, "external", None), "lms_ai_reviewer", None)
+                or getattr(
+                    getattr(runtime, "external", None), "lms_comment_reviewer", None
+                )
+            )
+            await inspect_and_attach_quality_issues_async(
+                scan_results,
+                lms_slots_by_class=prefetched_lms_slots,
+                now=scan_started_at or today,
+                ai_reviewer=runtime_ai_reviewer,
+                latest_week=(scan_plan or {}).get("latest_week")
+                if isinstance(scan_plan, Mapping)
+                else None,
+                reset_ai_batch_counter=True,
+            )
+        else:
+            attach_zalo_only_content_issues(scan_results)
         await evidence_repo.register_scan_results(
             job_id=job_id,
             results=scan_results,
@@ -2782,7 +2801,8 @@ async def run_parallel_zalo_batch(
         async def _retry_lms_prefetch_if_unavailable(worker_page: Any) -> None:
             nonlocal prefetched_lms_slots, lms_prefetch_retried
             if (
-                not pre_codes
+                not lms_check_enabled
+                or not pre_codes
                 or pre_gw is None
                 or type(pre_gw).__name__ != "PlaywrightLmsQualityGateway"
                 or os.getenv("ZALO_QUALITY_ISOLATED") == "1"
@@ -2944,44 +2964,65 @@ async def run_parallel_zalo_batch(
                             in assigned_set
                         ]
                         if scoped_unclaimed:
-                            resolved_slots = await fetch_and_evaluate_lms_quality(
-                                page,
-                                scoped_unclaimed,
-                                lms_slots_by_class=prefetched_lms_slots,
-                                lms_quality_gateway=getattr(
-                                    runtime.external, "lms_quality", None
-                                ),
-                                allow_page_fallback=True,
-                                now=scan_started_at or today,
-                                ai_reviewer=runtime_ai_reviewer,
-                                latest_week=(scan_plan or {}).get("latest_week"),
-                                reset_ai_batch_counter=False,
-                            )
-                            has_verifiable_note_issues = any(
-                                (
-                                    issue_code(issue) != ISSUE_CODE_LMS_MANUAL_CHECK
-                                    or not is_lms_fetch_unavailable(resolved_slots)
+                            if lms_check_enabled:
+                                resolved_slots = await fetch_and_evaluate_lms_quality(
+                                    page,
+                                    scoped_unclaimed,
+                                    lms_slots_by_class=prefetched_lms_slots,
+                                    lms_quality_gateway=getattr(
+                                        runtime.external, "lms_quality", None
+                                    ),
+                                    allow_page_fallback=True,
+                                    now=scan_started_at or today,
+                                    ai_reviewer=runtime_ai_reviewer,
+                                    latest_week=(scan_plan or {}).get("latest_week"),
+                                    reset_ai_batch_counter=False,
                                 )
-                                for r in scoped_unclaimed
-                                for issue in (
-                                    *(r.get("lms_quality_issues") or []),
-                                    *(r.get("zalo_content_issues") or []),
-                                    *(r.get("quality_issues") or []),
+                                has_verifiable_note_issues = any(
+                                    (
+                                        issue_code(issue) != ISSUE_CODE_LMS_MANUAL_CHECK
+                                        or not is_lms_fetch_unavailable(resolved_slots)
+                                    )
+                                    for r in scoped_unclaimed
+                                    for issue in (
+                                        *(r.get("lms_quality_issues") or []),
+                                        *(r.get("zalo_content_issues") or []),
+                                        *(r.get("quality_issues") or []),
+                                    )
+                                ) or any(
+                                    any(
+                                        marker
+                                        in str(
+                                            r.get("qc_issue_note")
+                                            or (r.get("scan_target") or {}).get(
+                                                "qc_issue_note"
+                                            )
+                                            or ""
+                                        ).lower()
+                                        for marker in ("[auto qc:", "[lms]", "[zalo]", "[spck]")
+                                    )
+                                    for r in scoped_unclaimed
                                 )
-                            ) or any(
-                                any(
-                                    marker
-                                    in str(
-                                        r.get("qc_issue_note")
-                                        or (r.get("scan_target") or {}).get(
-                                            "qc_issue_note"
-                                        )
-                                        or ""
-                                    ).lower()
-                                    for marker in ("[auto qc:", "[lms]", "[zalo]", "[spck]")
+                            else:
+                                resolved_slots = None
+                                attach_zalo_only_content_issues(scoped_unclaimed)
+                                has_verifiable_note_issues = any(
+                                    bool(r.get("zalo_content_issues"))
+                                    for r in scoped_unclaimed
+                                ) or any(
+                                    any(
+                                        marker
+                                        in str(
+                                            r.get("qc_issue_note")
+                                            or (r.get("scan_target") or {}).get(
+                                                "qc_issue_note"
+                                            )
+                                            or ""
+                                        ).lower()
+                                        for marker in ("[auto qc:", "[zalo]")
+                                    )
+                                    for r in scoped_unclaimed
                                 )
-                                for r in scoped_unclaimed
-                            )
                             if (
                                 not has_verifiable_note_issues
                                 and audit_repo is not None
@@ -3020,7 +3061,14 @@ async def run_parallel_zalo_batch(
                                         ).strip()
                                         or None,
                                     )
-                                    if row_proven:
+                                    if lms_check_enabled:
+                                        if row_proven:
+                                            has_verifiable_note_issues = True
+                                            break
+                                    elif any(
+                                        issue_text(item).upper().startswith("[ZALO]")
+                                        for item in (row_proven or ())
+                                    ):
                                         has_verifiable_note_issues = True
                                         break
                             if (
@@ -3047,14 +3095,26 @@ async def run_parallel_zalo_batch(
                                         or accepts_var_kw
                                     ):
                                         extra_note_kwargs["notes_only"] = True
-                                    if resolved_slots is not None and (
+                                    if (
+                                        "lms_check_enabled" in update_sig_params
+                                        or accepts_var_kw
+                                    ):
+                                        extra_note_kwargs["lms_check_enabled"] = (
+                                            lms_check_enabled
+                                        )
+                                    if not lms_check_enabled and (
+                                        "tick_lms" in update_sig_params
+                                        or accepts_var_kw
+                                    ):
+                                        extra_note_kwargs["tick_lms"] = False
+                                    if lms_check_enabled and resolved_slots is not None and (
                                         "lms_slots_by_class" in update_sig_params
                                         or accepts_var_kw
                                     ):
                                         extra_note_kwargs["lms_slots_by_class"] = (
                                             resolved_slots
                                         )
-                                    if runtime_ai_reviewer is not None and (
+                                    if lms_check_enabled and runtime_ai_reviewer is not None and (
                                         "lms_ai_reviewer" in update_sig_params
                                         or accepts_var_kw
                                     ):
@@ -3176,20 +3236,29 @@ async def run_parallel_zalo_batch(
                         for p in update_params.values()
                     )
                     extra_update_kwargs: dict[str, Any] = {}
-                    if prefetched_lms_slots is not None and (
-                        "lms_slots_by_class" in update_params or accepts_var_kw
+                    if "lms_check_enabled" in update_params or accepts_var_kw:
+                        extra_update_kwargs["lms_check_enabled"] = lms_check_enabled
+                    if not lms_check_enabled and (
+                        "tick_lms" in update_params or accepts_var_kw
                     ):
-                        extra_update_kwargs["lms_slots_by_class"] = prefetched_lms_slots
-                    elif getattr(runtime.external, "lms_quality", None) is not None and (
-                        "lms_quality_gateway" in update_params or accepts_var_kw
-                    ):
-                        extra_update_kwargs["lms_quality_gateway"] = getattr(
-                            runtime.external, "lms_quality", None
-                        )
-                    if runtime_ai_reviewer is not None and (
-                        "lms_ai_reviewer" in update_params or accepts_var_kw
-                    ):
-                        extra_update_kwargs["lms_ai_reviewer"] = runtime_ai_reviewer
+                        extra_update_kwargs["tick_lms"] = False
+                    if lms_check_enabled:
+                        if prefetched_lms_slots is not None and (
+                            "lms_slots_by_class" in update_params or accepts_var_kw
+                        ):
+                            extra_update_kwargs["lms_slots_by_class"] = (
+                                prefetched_lms_slots
+                            )
+                        elif getattr(runtime.external, "lms_quality", None) is not None and (
+                            "lms_quality_gateway" in update_params or accepts_var_kw
+                        ):
+                            extra_update_kwargs["lms_quality_gateway"] = getattr(
+                                runtime.external, "lms_quality", None
+                            )
+                        if runtime_ai_reviewer is not None and (
+                            "lms_ai_reviewer" in update_params or accepts_var_kw
+                        ):
+                            extra_update_kwargs["lms_ai_reviewer"] = runtime_ai_reviewer
                     if "reset_ai_batch_counter" in update_params or accepts_var_kw:
                         extra_update_kwargs["reset_ai_batch_counter"] = False
                     if "on_row_finalized" in update_params or accepts_var_kw:
@@ -3347,15 +3416,19 @@ async def run_parallel_zalo_batch(
                 checker_note_failure_count += raw_cnt
             else:
                 checker_note_failure_count += len(s.get("checker_note_failures") or [])
-    lms_fetch_unavailable = bool(
-        is_lms_fetch_unavailable(prefetched_lms_slots)
-        or any(
-            isinstance(s, dict) and bool(s.get("lms_fetch_unavailable"))
-            for s in summaries
-        )
-        or any(
-            isinstance(r, dict) and bool(r.get("lms_fetch_unavailable"))
-            for r in scan_results_by_key.values()
+    lms_fetch_unavailable = (
+        False
+        if not lms_check_enabled
+        else bool(
+            is_lms_fetch_unavailable(prefetched_lms_slots)
+            or any(
+                isinstance(s, dict) and bool(s.get("lms_fetch_unavailable"))
+                for s in summaries
+            )
+            or any(
+                isinstance(r, dict) and bool(r.get("lms_fetch_unavailable"))
+                for r in scan_results_by_key.values()
+            )
         )
     )
     return {

@@ -66,12 +66,13 @@ const requiredIds = [
   'dashboard-compact-strip', 'dashboard-preflight-pill',
   'dashboard-plan-strip-text', 'dashboard-progress-strip-text',
   'dashboard-preflight-drawer', 'dashboard-preflight-drawer-checks',
-  'dashboard-advanced-panel', 'btn-toggle-dashboard-advanced',
+  'dashboard-advanced-panel', 'btn-toggle-dashboard-advanced', 'dashboard-mode-lms-badge',
   'btn-today', 'tab-today',
   'today-kpi-total', 'today-kpi-total-label', 'today-kpi-zalo', 'today-kpi-lms', 'today-kpi-spck', 'today-kpi-bcnb',
   'today-scope-week-btn', 'today-scope-date-btn', 'today-date-controls',
   'today-date-input', 'today-reset-date-btn', 'today-refresh-overview-btn',
   'today-mode-badge', 'today-snapshot-badge', 'today-sync-banner', 'today-skip-completed-checkbox',
+  'today-skip-completed-label', 'today-sync-bcnb-label',
   'today-check-live-btn', 'today-sync-bcnb-btn', 'today-sync-selected-btn', 'today-copy-reminders-btn',
   'today-search-input', 'today-spck-panel', 'today-spck-cards',
   'today-table-title', 'today-results-table', 'today-results-tbody', 'today-select-all',
@@ -1771,6 +1772,7 @@ async function checkWeeklyHistoryAndCsvExport() {
     year: 2026,
     period_key: '2026-W41',
     selected_job_id: 702,
+    lms_check_enabled: true,
     available_weeks: [
       { week: 42, year: 2026, period_key: '2026-W42', label: 'W42/2026' },
       { week: 41, year: 2026, period_key: '2026-W41', label: 'W41/2026' },
@@ -2039,6 +2041,7 @@ async function checkWeeklyHistoryAndCsvExport() {
   });
 
   vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), harness.context);
+  vm.runInContext('zaloLmsCheckEnabled = true;', harness.context);
   vm.runInContext(jobsSource, harness.context);
   await flushAsyncWork();
   harness.timers.clear();
@@ -2603,6 +2606,7 @@ async function checkPhase57FrontendHardening() {
     year: 2026,
     period_key: '2026-W42',
     selected_job_id: 500,
+    lms_check_enabled: true,
     available_weeks: [{ week: 42, year: 2026, period_key: '2026-W42', label: 'W42/2026' }],
     jobs: [{ job_id: 500, status: 'SUCCESS', execution_mode: 'dry-run', selective_rescan: true, target_count: 1 }],
     summary: { total: 3 },
@@ -2725,6 +2729,7 @@ async function checkPhase57FrontendHardening() {
           available: true,
           snapshot_id: 88,
           target_count: 3,
+          lms_check_enabled: true,
           required_week: { week: 42, year: 2026 },
           latest_week: { week: 43, year: 2026 },
           selected_weeks: [
@@ -2796,6 +2801,7 @@ async function checkPhase57FrontendHardening() {
   };
 
   vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), harness.context);
+  vm.runInContext('zaloLmsCheckEnabled = true;', harness.context);
   vm.runInContext(jobsSource, harness.context);
   await flushAsyncWork();
   harness.timers.clear();
@@ -3331,6 +3337,7 @@ async function checkTodayLivePageWorkflow() {
     target_date_iso: '2026-11-14',
     today_iso: '2026-11-14',
     is_today: true,
+    lms_check_enabled: true,
     scope: 'current_week',
     scope_week: { week: 46, year: 2026 },
     scope_label: 'Tuần thực tế W46/2026',
@@ -3509,6 +3516,7 @@ async function checkTodayLivePageWorkflow() {
     target_date_iso: '2026-11-15',
     today_iso: '2026-11-14',
     is_today: false,
+    lms_check_enabled: true,
     scope: 'date',
     scope_week: { week: 46, year: 2026 },
     scope_label: 'Ngày 2026-11-15',
@@ -3614,6 +3622,7 @@ async function checkTodayLivePageWorkflow() {
     target_date_iso: '2026-11-22',
     today_iso: '2026-11-22',
     is_today: true,
+    lms_check_enabled: true,
     scope: 'current_week',
     scope_week: { week: 47, year: 2026 },
     scope_label: 'Tuần thực tế W47/2026',
@@ -3760,6 +3769,7 @@ async function checkTodayLivePageWorkflow() {
   ]) {
     vm.runInContext(scriptSourceByPath.get(scriptPath), harness.context);
   }
+  vm.runInContext('zaloLmsCheckEnabled = true; todayLmsCheckEnabled = true;', harness.context);
 
   // Out-of-order protection: slow request #1 starts, fast request #2 finishes first, then #1 resolves late and must be ignored.
   const pSlow = vm.runInContext(`loadTodayOverview({ dateIso: '2026-11-01' })`, harness.context);
@@ -4174,6 +4184,7 @@ async function checkTwoButtonWeeklyWorkflow() {
   let confirmCalls = 0;
   let workflowStatusPayload = {
     workflow: null,
+    lms_check_enabled: true,
     smart_scan: {
       available: true,
       mode: 'FULL_FIRST_SCAN',
@@ -4261,6 +4272,7 @@ async function checkTwoButtonWeeklyWorkflow() {
         json: async () => ({
           available: true,
           snapshot_id: 50,
+          lms_check_enabled: true,
           required_week: { week: 48, year: 2026 },
           latest_week: { week: 49, year: 2026 },
           selected_weeks: [{ week: 48, year: 2026 }, { week: 49, year: 2026 }],
@@ -4335,6 +4347,7 @@ async function checkTwoButtonWeeklyWorkflow() {
   vm.runInContext('activeWorkflowState = null; currentJobActive = false; stopWorkflowPolling(); stopJobPolling();', harness.context);
   workflowStatusPayload = {
     workflow: null,
+    lms_check_enabled: true,
     smart_scan: {
       available: true,
       mode: 'RESCAN_FAILED',
@@ -4367,6 +4380,7 @@ async function checkTwoButtonWeeklyWorkflow() {
   vm.runInContext('currentJobActive = false; stopJobPolling();', harness.context);
   workflowStatusPayload = {
     workflow: null,
+    lms_check_enabled: true,
     smart_scan: {
       available: true,
       mode: 'ALL_CLEAR',
@@ -4917,6 +4931,544 @@ async function checkTeachersReportPageWorkflow() {
   );
 }
 
+async function checkZaloOnlyOptionAMode() {
+  const requests = [];
+  const todaySyncBodies = [];
+  const confirmPrompts = [];
+  let serverLmsCheckEnabled = false;
+  let planRunnable = true;
+
+  const todayItemSpckAndLmsMissing = {
+    target_key: '2026:49:VT-C4K-GA01:12:2026-12-05',
+    week: 49,
+    year: 2026,
+    week_label: 'W49/2026',
+    is_current_week: true,
+    class_code: 'VT-C4K-GA01',
+    lesson: '12',
+    lesson_num: 12,
+    class_date: '05/12/2026',
+    class_date_iso: '2026-12-05',
+    group_name: '[VT]-C4K-GA01',
+    person: 'GV Option A',
+    missing_zalo_group: false,
+    phase: 'ENDED',
+    phase_label: 'Đã tan ca',
+    eligible_for_sync: true,
+    time_range_display: '18:00 – 20:00',
+    is_coding: true,
+    is_robotics: false,
+    spck_exempt_course: false,
+    is_spck_session: true,
+    requires_spck: true,
+    zalo_category: 'DONE',
+    zalo_status_label: '✅ Đã báo cáo',
+    nx_zalo_checked: true,
+    lms_checked: false,
+    lms_status_text: '❌ Chưa điểm danh LMS',
+    lms_attendance: { status: 'MISSING_ATTENDANCE', attended_count: 0, absent_count: 0 },
+    lms_comments: { status: 'MISSING', submitted_count: 0, exempt_count: 0 },
+    lms_spck: {
+      status: 'MISSING',
+      submitted_count: 0,
+      attended_count: 5,
+      exempt_count: 0,
+      missing_comment_count: 5,
+      summary_text: '❌ Chưa nộp SPCK (5/5 HS)',
+      detail_notes: ['[SPCK] Chưa nộp (0/5)'],
+    },
+    nx_lms_checked: false,
+    lms_ready_for_tick: false,
+    bcnb_completed_both: true,
+    issues: [{ code: 'LMS_SPCK_MISSING', severity: 'FAIL', text: '[SPCK] Chưa nộp (0/5)' }],
+    fail_count: 1,
+    note_count: 0,
+  };
+  const todayItemMissingZalo = {
+    target_key: '2026:49:VT-JSB02:04:2026-12-05',
+    week: 49,
+    year: 2026,
+    week_label: 'W49/2026',
+    is_current_week: true,
+    class_code: 'VT-JSB02',
+    lesson: '4',
+    lesson_num: 4,
+    class_date: '05/12/2026',
+    class_date_iso: '2026-12-05',
+    group_name: '[VT]-JSB02',
+    person: 'GV Zalo Miss',
+    missing_zalo_group: false,
+    phase: 'ENDED',
+    phase_label: 'Đã tan ca',
+    eligible_for_sync: true,
+    time_range_display: '19:00 – 21:00',
+    is_coding: true,
+    is_robotics: false,
+    spck_exempt_course: false,
+    is_spck_session: false,
+    requires_spck: false,
+    zalo_category: 'MISSING',
+    zalo_status_label: '❌ Chưa nhận xét',
+    nx_zalo_checked: false,
+    lms_checked: false,
+    lms_attendance: { status: 'MISSING_ATTENDANCE', attended_count: 0, absent_count: 0 },
+    lms_comments: { status: 'MISSING', submitted_count: 0, exempt_count: 0 },
+    nx_lms_checked: false,
+    lms_ready_for_tick: false,
+    bcnb_completed_both: false,
+    issues: [],
+    fail_count: 1,
+    note_count: 0,
+  };
+
+  const harness = createFrontendHarness(async (url, opts = {}) => {
+    const method = (opts && opts.method) || 'GET';
+    requests.push({ url, method, body: opts && opts.body });
+    if (url.startsWith('/api/workflow/status')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          workflow: null,
+          smart_scan: null,
+          lms_check_enabled: serverLmsCheckEnabled,
+        }),
+      };
+    }
+    if (url === '/api/workflow/plan-and-lms' && method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'started',
+          workflow_id: 'wf-zalo-only-1',
+          initial_job_id: 910,
+          workflow: {
+            workflow_id: 'wf-zalo-only-1',
+            status: 'RUNNING',
+            active_job_id: 910,
+            message: 'Bước 1/1: Đang dò kế hoạch 2 tuần BCNB & nhóm Zalo...',
+            steps: [
+              { key: 'discovery', label: 'Dò kế hoạch 2 tuần', status: 'RUNNING', job_id: 910 },
+              { key: 'lms_analysis', label: 'Quét LMS & đối chiếu', status: 'SKIPPED' },
+              { key: 'lms_tick', label: 'Tự động tích NX LMS', status: 'SKIPPED' },
+            ],
+          },
+        }),
+      };
+    }
+    if (url === '/api/zalo-scan-plan') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => (
+          planRunnable
+            ? {
+                available: true,
+                snapshot_id: 91,
+                target_count: 5,
+                exempt_target_count: 0,
+                required_week: { week: 49, year: 2026 },
+                latest_week: { week: 50, year: 2026 },
+                selected_weeks: [{ week: 49, year: 2026 }, { week: 50, year: 2026 }],
+                lms_check_enabled: serverLmsCheckEnabled,
+              }
+            : {
+                available: false,
+                snapshot_id: null,
+                lms_check_enabled: serverLmsCheckEnabled,
+              }
+        ),
+      };
+    }
+    if (url.startsWith('/api/zalo-scan-preflight')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'GREEN',
+          mode: 'production',
+          target_count: 5,
+          worker_count: 1,
+          checks: [],
+        }),
+      };
+    }
+    if (url.startsWith('/api/reports/weekly-summary')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          week: 49,
+          year: 2026,
+          period_key: '2026-W49',
+          lms_check_enabled: serverLmsCheckEnabled,
+          available_weeks: [{ week: 49, year: 2026, period_key: '2026-W49', label: 'W49/2026' }],
+          jobs: [],
+          rows: [],
+          items: [],
+          lms_summary: { has_lms_data: false },
+        }),
+      };
+    }
+    if (url.startsWith('/api/today/overview')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          target_date_iso: '2026-12-05',
+          today_iso: '2026-12-05',
+          is_today: true,
+          scope: 'current_week',
+          scope_week: { week: 49, year: 2026 },
+          scope_label: 'Tuần thực tế W49/2026',
+          execution_mode: 'production',
+          lms_check_enabled: serverLmsCheckEnabled,
+          snapshot: {
+            snapshot_id: 91,
+            is_stale: false,
+            required_week: { week: 48, year: 2026 },
+            latest_week: { week: 49, year: 2026 },
+          },
+          kpis: {
+            total: { count: 2, ongoing: 0, upcoming: 0, ended: 2, missing_zalo_group: 0 },
+            zalo: { submitted_or_exempt: 1, done: 1, late: 0, exempt: 0, missing: 1 },
+            lms: { ready_for_tick: 0, missing_attendance_count: 0, attendance_unverified: 0, comment_issue_count: 0 },
+            spck_b12_14: { total: 1, coding_total: 1, coding_complete: 0, robotics_total: 0, robotics_complete: 0, exempt_course_total: 0 },
+            bcnb_pending: { need_nx_zalo: 1, need_nx_lms: 0, total_pending_rows: 1, completed_both_count: 1 },
+          },
+          items: [todayItemSpckAndLmsMissing, todayItemMissingZalo],
+        }),
+      };
+    }
+    if (url === '/api/today/sync' && method === 'POST') {
+      todaySyncBodies.push(JSON.parse(opts.body || '{}'));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ job_id: 920, message: 'Đang quét Live Zalo...' }),
+      };
+    }
+    if (url === '/api/jobs/latest') {
+      return { ok: true, status: 200, json: async () => null };
+    }
+    if (/^\/api\/jobs\/\d+/.test(url)) {
+      return { ok: true, status: 200, json: async () => ({ id: 910, job_type: 'ZALO_DISCOVERY', status: 'SUCCESS', message: 'OK' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  harness.context.confirm = msg => {
+    confirmPrompts.push(String(msg || ''));
+    return true;
+  };
+  harness.context.window.confirm = harness.context.confirm;
+
+  vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), harness.context);
+  vm.runInContext(jobsSource, harness.context);
+  vm.runInContext(scriptSourceByPath.get('/static/js/today.js'), harness.context);
+  await flushAsyncWork();
+  harness.timers.clear();
+
+  // 1. Default Zalo-only mode UI state (renderLmsCheckModeUi + initial today.js syncTodayLmsModeUi before loadTodayOverview)
+  const todayHtmlSource = fs.readFileSync('templates/partials/today.html', 'utf8');
+  assertFrontend(
+    !todayHtmlSource.includes('NX LMS 0') &&
+      /id="today-chip-missing-lms"[^>]*class="[^"]*\bhidden\b/.test(todayHtmlSource) &&
+      /id="today-chip-spck"[^>]*class="[^"]*\bhidden\b/.test(todayHtmlSource),
+    'today.html static markup must start in clean Zalo-only state without NX LMS 0 and with LMS/SPCK chips hidden',
+  );
+  assertFrontend(
+    vm.runInContext('isLmsCheckEnabled()', harness.context) === false &&
+      harness.elements.get('btn-discover-label').textContent === 'Dò kế hoạch tuần' &&
+      harness.elements.get('btn-discover').title.includes('tạm tắt Quét & Tick LMS theo Phương án A') &&
+      harness.elements.get('btn-lms-run').disabled === true &&
+      harness.elements.get('btn-lms-run').title === 'Đang tạm tắt (ZALO_LMS_CHECK_ENABLED=false)' &&
+      !harness.elements.get('dashboard-mode-lms-badge').classList.contains('hidden') &&
+      harness.elements.get('dashboard-mode-lms-badge').textContent === 'Chỉ kiểm tra Zalo · Tạm tắt LMS' &&
+      harness.elements.get('today-skip-completed-label').textContent === 'Bỏ qua lớp đã tick NX Zalo' &&
+      harness.elements.get('today-sync-bcnb-label').textContent === 'Quét & Tick NX Zalo BCNB' &&
+      !harness.elements.get('today-sync-selected-btn').title.includes('NX LMS') &&
+      !harness.elements.get('today-copy-reminders-btn').title.includes('LMS') &&
+      harness.elements.get('today-chip-missing-lms').classList.contains('hidden') &&
+      harness.elements.get('today-chip-spck').classList.contains('hidden'),
+    'Option A default Zalo-only mode must initialize Dashboard and Today UI controls cleanly on script load',
+  );
+
+  // 2. Step 1 production start skips LMS tick warning when !isLmsCheckEnabled()
+  confirmPrompts.length = 0;
+  await vm.runInContext('startPlanAndLmsWorkflow()', harness.context);
+  await flushAsyncWork();
+  harness.timers.clear();
+  assertFrontend(
+    confirmPrompts.length === 0 &&
+      requests.some(r => r.url === '/api/workflow/plan-and-lms' && r.method === 'POST'),
+    'Option A startPlanAndLmsWorkflow must proceed directly without LMS tick production confirm warning',
+  );
+
+  // 3. Step 2 alert wording when plan is not runnable and !isLmsCheckEnabled()
+  vm.runInContext('activeWorkflowState = null; currentJobActive = false; zaloScanPlan = null;', harness.context);
+  planRunnable = false;
+  await vm.runInContext('startSmartScan()', harness.context);
+  assertFrontend(
+    harness.alerts.at(-1) === 'Hãy bấm Dò kế hoạch tuần để tạo kế hoạch hai tuần trước khi quét.',
+    'Option A startSmartScan with missing plan must direct user to Dò kế hoạch tuần',
+  );
+  planRunnable = true;
+
+  // 4. stripTeachingAiQcNotesInJs PII stripping (multi-line, pipe-delimited, inline, adversarial bypasses, ReDoS check)
+  const teachingAiNoteWithPii = [
+    '[Nhận xét Đánh giá chung]',
+    '• Chưa có nhận xét Đánh giá chung (1 HS): Nguyen Van A.',
+    '• Thiếu Điểm cần cải thiện (2 HS): Nguyen Van A, Tran Thi B.',
+    '- Chính tả Summary: tìm hiểu -> tìm hiểu.',
+    '- Lỗi chính tả: Tran Thi B (Diễn học muộn -> Đi học muộn).',
+  ].join('\n');
+  const piiCheck = vm.runInContext(
+    `(() => {
+      const rawOnly = ${JSON.stringify(teachingAiNoteWithPii)};
+      const withZalo = rawOnly + ' | [Zalo] Sai ngày (05/12)';
+      const withManualAndZalo = 'GV đổi lịch T5 | ' + rawOnly + ' | [Zalo] Thiếu ngày/buổi';
+      const inlineWithManual = 'GV xin dời lịch T6; - Lỗi chính tả: Tran Thi B (sai -> đúng)';
+      const botTagPlusEval = '[Zalo] Sai ngày (05/12) [Nhận xét Đánh giá chung] • Chưa có nhận xét (1 HS): Nguyen Van A.';
+      const botTagPlusSpell = '[Zalo] Sai ngày (05/12) - Lỗi chính tả: Tran Thi B (a -> b)';
+      const botTagPlusBullet = '[Zalo] Sai ngày (05/12) • Chưa có nhận xét Đánh giá chung (1 HS): Nguyen Van A.';
+      const chainedTrailingSpell = '[Nhận xét Đánh giá chung] • HS: Nguyen Van A. [Zalo] Sai ngày - Lỗi chính tả: Tran Thi B (a -> b)';
+      const semiInsideNames = 'GV đổi lịch T5 [Nhận xét Đánh giá chung] • Thiếu Điểm mạnh: Nguyen Van A; Tran Thi B';
+      const inlineHeaderNextGenericBullet = 'GV đổi lịch T5 [Nhận xét Đánh giá chung]\\n• Nhận xét quá ngắn (1 HS): Tran Thi B.\\n● Thêm nhận xét: Le Van C.';
+      const manualDotNoDashSpell = 'GV đổi lịch T5. Lỗi chính tả: Tran Thi B (a -> b)';
+      const multilineSpellHeader = '- Lỗi chính tả:\\n• Nguyen Van A (học bài -> học bài)\\n▪ Tran Thi B (sai -> đúng)';
+      const noSpaceDashBullets = '[Nhận xét Đánh giá chung]\\n-Chưa có nhận xét Đánh giá chung (1 HS): Nguyen Van A.\\n-Học sinh nghỉ: Tran Thi B.';
+      const pipeInsideAiBullet = '• Thiếu Lời khuyên | Giải pháp (1 HS): Nguyen Van A.';
+      const orphanShortBullets = 'GV ghi chú • Chưa có nhận xét (1 HS): Nguyen Van A.\\n• Thiếu Điểm tốt (2 HS): Tran Thi B.\\n◦ Đánh giá chung: Le Van C.';
+      const nfdDecomposed = ('GV đổi lịch T5 [Nhận xét Đánh giá chung] • Thiếu Điểm cần cải thiện (1 HS): Nguyen Van A.').normalize('NFD');
+      const t0 = Date.now();
+      const redosOut = stripTeachingAiQcNotesInJs('• Chưa có nhận xét ' + ' '.repeat(20000) + 'end');
+      const redosMs = Date.now() - t0;
+      return {
+        strippedOnly: stripTeachingAiQcNotesInJs(rawOnly),
+        strippedWithZalo: stripTeachingAiQcNotesInJs(withZalo),
+        strippedManualZalo: stripTeachingAiQcNotesInJs(withManualAndZalo),
+        strippedInline: stripTeachingAiQcNotesInJs(inlineWithManual),
+        botTagPlusEval: stripTeachingAiQcNotesInJs(botTagPlusEval),
+        botTagPlusSpell: stripTeachingAiQcNotesInJs(botTagPlusSpell),
+        botTagPlusBullet: stripTeachingAiQcNotesInJs(botTagPlusBullet),
+        chainedTrailingSpell: stripTeachingAiQcNotesInJs(chainedTrailingSpell),
+        semiInsideNames: stripTeachingAiQcNotesInJs(semiInsideNames),
+        inlineHeaderNextGenericBullet: stripTeachingAiQcNotesInJs(inlineHeaderNextGenericBullet),
+        manualDotNoDashSpell: stripTeachingAiQcNotesInJs(manualDotNoDashSpell),
+        multilineSpellHeader: stripTeachingAiQcNotesInJs(multilineSpellHeader),
+        noSpaceDashBullets: stripTeachingAiQcNotesInJs(noSpaceDashBullets),
+        pipeInsideAiBullet: stripTeachingAiQcNotesInJs(pipeInsideAiBullet),
+        orphanShortBullets: stripTeachingAiQcNotesInJs(orphanShortBullets),
+        nfdDecomposed: stripTeachingAiQcNotesInJs(nfdDecomposed),
+        redosOut,
+        redosMs,
+      };
+    })()`,
+    harness.context,
+  );
+  assertFrontend(
+    piiCheck.strippedOnly === '' &&
+      piiCheck.strippedWithZalo === '[Zalo] Sai ngày (05/12)' &&
+      piiCheck.strippedManualZalo === 'GV đổi lịch T5 | [Zalo] Thiếu ngày/buổi' &&
+      piiCheck.strippedInline === 'GV xin dời lịch T6' &&
+      piiCheck.botTagPlusEval === '[Zalo] Sai ngày (05/12)' &&
+      piiCheck.botTagPlusSpell === '[Zalo] Sai ngày (05/12)' &&
+      piiCheck.botTagPlusBullet === '[Zalo] Sai ngày (05/12)' &&
+      piiCheck.chainedTrailingSpell === '[Zalo] Sai ngày' &&
+      piiCheck.semiInsideNames === 'GV đổi lịch T5' &&
+      piiCheck.inlineHeaderNextGenericBullet === 'GV đổi lịch T5' &&
+      piiCheck.manualDotNoDashSpell === 'GV đổi lịch T5.' &&
+      piiCheck.multilineSpellHeader === '' &&
+      piiCheck.noSpaceDashBullets === '' &&
+      piiCheck.pipeInsideAiBullet === '' &&
+      piiCheck.orphanShortBullets === 'GV ghi chú' &&
+      piiCheck.nfdDecomposed === 'GV đổi lịch T5' &&
+      piiCheck.redosOut === '' &&
+      piiCheck.redosMs < 200 &&
+      !JSON.stringify(piiCheck).includes('Nguyen Van A') &&
+      !JSON.stringify(piiCheck).includes('Tran Thi B') &&
+      !JSON.stringify(piiCheck).includes('Le Van C'),
+    `stripTeachingAiQcNotesInJs adversarial checks failed: ${JSON.stringify(piiCheck)}`,
+  );
+
+  // 5. resolveDashboardRowIssueDescription, resolveDashboardRowLmsStatus, resolveRowIsFailed, resolveRowIssueSeverity in Zalo-only mode
+  const zaloOnlyRowChecks = vm.runInContext(
+    `(() => {
+      const rowDoneWithLmsFailAndPii = {
+        group: 'VT-C4K-OPT-A',
+        person: 'GV Test',
+        status: '✅ Đã nộp – Có minh chứng',
+        evidence_state: 'SUBMITTED_VERIFIED',
+        is_failed: true,
+        nx_lms_checked: false,
+        lms_status: '❌ Chưa nộp LMS',
+        lms_attendance: { status: 'MISSING_ATTENDANCE', attended_count: 0, absent_count: 0 },
+        lms_comments: { status: 'MISSING', submitted_count: 0 },
+        lms_spck: { status: 'MISSING', submitted_count: 0, attended_count: 4, exempt_count: 0 },
+        qc_issue_note: 'GV đổi lịch T5 | ' + ${JSON.stringify(teachingAiNoteWithPii)} + ' | [NOTE:LMS_SUMMARY_NOTE] [LMS] Chưa có nội dung bài; [FAIL:LMS_SPCK_MISSING] [SPCK] Chưa nộp (0/4); [Zalo] Sai ngày (05/12)',
+        quality_issues: [
+          { code: 'LMS_QUALITY_FAIL', severity: 'FAIL', text: 'Chưa nhận xét học viên (6/6 HS)' },
+          { code: 'ZALO_REPORT_WRONG_DATE', severity: 'NOTE', text: '[Zalo] Sai ngày (05/12)' },
+        ],
+        lms_quality_issues: [{ code: 'LMS_SPCK_MISSING', severity: 'FAIL', text: '[SPCK] Chưa nộp (0/4)' }],
+        zalo_content_issues: [{ code: 'ZALO_REPORT_WRONG_DATE', severity: 'NOTE', text: '[Zalo] Sai ngày (05/12)' }],
+        scan_target: { week: 49, year: 2026, class_code: 'VT-C4K-OPT-A', lesson: '12', class_date: '05/12/2026', class_date_iso: '2026-12-05' },
+      };
+      const rowMissingZaloWithStructuredLmsFail = {
+        group: 'VT-C4K-MISS-Z',
+        person: 'GV Miss',
+        status: '❌ Chưa nhận xét',
+        evidence_state: 'NOT_FOUND_VERIFIED',
+        quality_issues: [
+          { code: 'LMS_QUALITY_FAIL', severity: 'FAIL', text: 'Chưa điểm danh buổi học' },
+          { code: 'ZALO_REPORT_NO_DATE', severity: 'NOTE', text: '[Zalo] Thiếu ngày/buổi' },
+        ],
+        scan_target: { week: 49, year: 2026, class_code: 'VT-C4K-MISS-Z', lesson: '3', class_date: '05/12/2026', class_date_iso: '2026-12-05' },
+      };
+      const rowExplicitStaleLmsFail = {
+        group: 'VT-EXPLICIT-STALE',
+        person: 'GV Stale',
+        status: '✅ Đã nộp – Có minh chứng',
+        evidence_state: 'SUBMITTED_VERIFIED',
+        is_failed: true,
+        scan_target: { week: 49, year: 2026, class_code: 'VT-EXPLICIT-STALE', lesson: '5', class_date: '05/12/2026', class_date_iso: '2026-12-05' },
+      };
+      zaloScanPlan = { snapshot_id: 91, required_week: { week: 49, year: 2026 } };
+      renderZaloResults([rowDoneWithLmsFailAndPii, rowMissingZaloWithStructuredLmsFail, rowExplicitStaleLmsFail], true, { snapshotId: 91, periodKey: '2026-W49' });
+      const firstRowStatusChildren = document.getElementById('results-table').children[0].children[3].children;
+      const firstRowTexts = firstRowStatusChildren.map(c => c.textContent || '').join(' || ');
+      const lmsDiv = firstRowStatusChildren.find(c => String(c.textContent || '').startsWith('LMS: '));
+      const failedKeys = collectFailedRequiredWeekTargetKeys([rowDoneWithLmsFailAndPii, rowMissingZaloWithStructuredLmsFail, rowExplicitStaleLmsFail]);
+      return {
+        lmsStatus: resolveDashboardRowLmsStatus(rowDoneWithLmsFailAndPii),
+        issueDesc: resolveDashboardRowIssueDescription(rowDoneWithLmsFailAndPii),
+        missingIssueDesc: resolveDashboardRowIssueDescription(rowMissingZaloWithStructuredLmsFail),
+        missingIssueSev: resolveRowIssueSeverity(rowMissingZaloWithStructuredLmsFail),
+        doneIsFailed: resolveRowIsFailed(rowDoneWithLmsFailAndPii),
+        missingIsFailed: resolveRowIsFailed(rowMissingZaloWithStructuredLmsFail),
+        staleDoneIsFailed: resolveRowIsFailed(rowExplicitStaleLmsFail),
+        countFailed: document.getElementById('count-failed').innerText,
+        countSuccess: document.getElementById('count-success').innerText,
+        failedKeyList: failedKeys.keys,
+        lmsDivText: lmsDiv ? lmsDiv.textContent : '',
+        lmsDivClass: lmsDiv ? String(lmsDiv.className || '') : '',
+        firstRowTexts,
+      };
+    })()`,
+    harness.context,
+  );
+  assertFrontend(
+    zaloOnlyRowChecks.lmsStatus === '⏸ Tạm tắt (Teaching theo dõi)' &&
+      zaloOnlyRowChecks.lmsDivText === 'LMS: ⏸ Tạm tắt (Teaching theo dõi)' &&
+      !zaloOnlyRowChecks.lmsDivClass.includes('text-rose-700') &&
+      zaloOnlyRowChecks.lmsDivClass.includes('text-slate-500') &&
+      zaloOnlyRowChecks.issueDesc === 'GV đổi lịch T5; [Zalo] Sai ngày (05/12)' &&
+      zaloOnlyRowChecks.missingIssueDesc === '[Zalo] Thiếu ngày/buổi' &&
+      zaloOnlyRowChecks.missingIssueSev === 'NOTE' &&
+      !zaloOnlyRowChecks.firstRowTexts.includes('Nguyen Van A') &&
+      !zaloOnlyRowChecks.firstRowTexts.includes('Tran Thi B') &&
+      !zaloOnlyRowChecks.firstRowTexts.includes('[LMS]') &&
+      !zaloOnlyRowChecks.firstRowTexts.includes('[SPCK]') &&
+      !zaloOnlyRowChecks.firstRowTexts.includes('Chưa nhận xét học viên') &&
+      zaloOnlyRowChecks.doneIsFailed === false &&
+      zaloOnlyRowChecks.staleDoneIsFailed === false &&
+      zaloOnlyRowChecks.missingIsFailed === true &&
+      zaloOnlyRowChecks.countFailed === 1 &&
+      zaloOnlyRowChecks.countSuccess === 2 &&
+      JSON.stringify(zaloOnlyRowChecks.failedKeyList) === JSON.stringify(['2026-W49|VT-C4K-MISS-Z|3|2026-12-05']),
+    `Zalo-only row resolution/rendering failed: ${JSON.stringify(zaloOnlyRowChecks)}`,
+  );
+
+  // 6. Today page in Zalo-only mode (lms_check_enabled: false)
+  await vm.runInContext('loadTodayOverview()', harness.context);
+  await flushAsyncWork();
+  assertFrontend(
+    vm.runInContext('todayLmsCheckEnabled', harness.context) === false &&
+      harness.elements.get('today-skip-completed-label').textContent === 'Bỏ qua lớp đã tick NX Zalo' &&
+      !harness.elements.get('today-check-live-btn').title.includes('và LMS') &&
+      harness.elements.get('today-sync-bcnb-label').textContent === 'Quét & Tick NX Zalo BCNB' &&
+      harness.elements.get('today-spck-panel').classList.contains('hidden') &&
+      harness.elements.get('today-chip-missing-lms').classList.contains('hidden') &&
+      harness.elements.get('today-chip-missing-lms').className.includes('hidden') &&
+      harness.elements.get('today-chip-spck').classList.contains('hidden') &&
+      harness.elements.get('today-chip-spck').className.includes('hidden') &&
+      harness.elements.get('today-kpi-lms-sub').textContent === 'Tạm tắt (Teaching theo dõi)' &&
+      harness.elements.get('today-kpi-spck-sub').textContent === 'Tạm tắt (Teaching theo dõi)',
+    'Today page in Option A Zalo-only mode must hide SPCK panel & LMS/SPCK chips and show Zalo-only labels/subtitles',
+  );
+  const todayReasonsCheck = vm.runInContext(
+    `({
+      doneZaloOnly: collectTodayMissingReasons(todayAllItems[0]),
+      missingZaloOnly: collectTodayMissingReasons(todayAllItems[1]),
+    })`,
+    harness.context,
+  );
+  assertFrontend(
+    todayReasonsCheck.doneZaloOnly.length === 0 &&
+      todayReasonsCheck.missingZaloOnly.length === 1 &&
+      todayReasonsCheck.missingZaloOnly[0].includes('Chưa nhận xét'),
+    `collectTodayMissingReasons in Zalo-only mode must return ONLY Zalo missing reasons: ${JSON.stringify(todayReasonsCheck)}`,
+  );
+  confirmPrompts.length = 0;
+  vm.runInContext('currentJobActive = false; activeWorkflowState = null;', harness.context);
+  await vm.runInContext('triggerTodayLiveSync(false)', harness.context);
+  await flushAsyncWork();
+  harness.timers.clear();
+  assertFrontend(
+    todaySyncBodies.length === 1 &&
+      todaySyncBodies[0].tick_lms === false &&
+      confirmPrompts.length === 1 &&
+      !confirmPrompts[0].includes('NX LMS'),
+    'Today sync in Option A Zalo-only mode must send tick_lms=false and omit NX LMS from confirm prompt',
+  );
+
+  // 7. Re-enabling via server lms_check_enabled: true restores LMS UI cleanly (while STILL stripping Teaching PII!)
+  serverLmsCheckEnabled = true;
+  vm.runInContext('currentJobActive = false; activeWorkflowState = null;', harness.context);
+  await vm.runInContext('refreshWorkflowStatus({ silent: true })', harness.context);
+  await vm.runInContext('loadTodayOverview()', harness.context);
+  await flushAsyncWork();
+  assertFrontend(
+    vm.runInContext('isLmsCheckEnabled()', harness.context) === true &&
+      harness.elements.get('btn-discover-label').textContent === 'Kế hoạch & Tick LMS' &&
+      harness.elements.get('btn-lms-run').disabled === false &&
+      harness.elements.get('dashboard-mode-lms-badge').classList.contains('hidden') &&
+      vm.runInContext('todayLmsCheckEnabled', harness.context) === true &&
+      harness.elements.get('today-skip-completed-label').textContent === 'Bỏ qua lớp đã tick đủ (Zalo + LMS)' &&
+      harness.elements.get('today-sync-bcnb-label').textContent === 'Quét & Tick xanh BCNB' &&
+      !harness.elements.get('today-spck-panel').classList.contains('hidden') &&
+      !harness.elements.get('today-chip-missing-lms').classList.contains('hidden') &&
+      !harness.elements.get('today-chip-spck').classList.contains('hidden') &&
+      vm.runInContext("resolveRowIsFailed({ status: '✅ Đã nộp', evidence_state: 'SUBMITTED_VERIFIED', is_failed: true })", harness.context) === true,
+    'Hydrating lms_check_enabled=true must restore Dashboard and Today LMS UI controls and explicit is_failed',
+  );
+  const piiStillStrippedWhenEnabled = vm.runInContext(
+    `resolveDashboardRowIssueDescription({
+      qc_issue_note: 'GV đổi lịch T5 | ' + ${JSON.stringify(teachingAiNoteWithPii)} + ' | [LMS] Chưa có nội dung bài; [Zalo] Sai ngày (05/12)'
+    })`,
+    harness.context,
+  );
+  assertFrontend(
+    !piiStillStrippedWhenEnabled.includes('Nguyen Van A') &&
+      !piiStillStrippedWhenEnabled.includes('Tran Thi B') &&
+      piiStillStrippedWhenEnabled.includes('GV đổi lịch T5') &&
+      piiStillStrippedWhenEnabled.includes('[LMS] Chưa có nội dung bài') &&
+      piiStillStrippedWhenEnabled.includes('[Zalo] Sai ngày (05/12)'),
+    `Teaching AI PII must remain stripped even when lms_check_enabled=true, got: ${piiStillStrippedWhenEnabled}`,
+  );
+  // And hydrating false from /api/reports/weekly-summary switches back to Zalo-only UI
+  serverLmsCheckEnabled = false;
+  await vm.runInContext('loadWeeklyHistorySummary({ week: 49, year: 2026, keepLiveMode: true, silent: true })', harness.context);
+  assertFrontend(
+    vm.runInContext('isLmsCheckEnabled()', harness.context) === false &&
+      harness.elements.get('btn-discover-label').textContent === 'Dò kế hoạch tuần' &&
+      harness.elements.get('btn-lms-run').disabled === true,
+    'Hydrating lms_check_enabled=false from /api/reports/weekly-summary must restore Zalo-only UI',
+  );
+}
+
 async function runFrontendBehaviorChecks() {
   await checkJobPollingAndTerminalDetails();
   await checkGoogleFormHistoryAndHttpError();
@@ -4934,7 +5486,8 @@ async function runFrontendBehaviorChecks() {
   await checkTodayLivePageWorkflow();
   await checkTwoButtonWeeklyWorkflow();
   await checkTeachersReportPageWorkflow();
-  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=16`);
+  await checkZaloOnlyOptionAMode();
+  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=17`);
 }
 
 runFrontendBehaviorChecks().catch(error => {

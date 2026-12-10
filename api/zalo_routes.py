@@ -1,3 +1,4 @@
+import inspect
 import re
 
 from fastapi import APIRouter, Body, Depends, Query, Response
@@ -34,6 +35,32 @@ from services.zalo_preflight import (
 
 
 router = APIRouter()
+
+
+async def _fetch_weekly_summary(
+    report_repo: object,
+    *,
+    week: int | None,
+    year: int | None,
+    job_id: int | None,
+    execution_mode: str | None,
+    include_dry_run: bool,
+    include_lms: bool,
+) -> dict:
+    fn = report_repo.get_weekly_summary  # type: ignore[attr-defined]
+    params = inspect.signature(fn).parameters
+    kwargs: dict[str, object] = {
+        "week": week,
+        "year": year,
+        "job_id": job_id,
+        "execution_mode": execution_mode,
+        "include_dry_run": include_dry_run,
+    }
+    if "include_lms" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        kwargs["include_lms"] = include_lms
+    return await fn(**kwargs)
 
 
 def _snapshot_is_stale(snapshot: dict, max_age_minutes: int) -> bool:
@@ -293,6 +320,9 @@ async def admit_zalo_scan_job(
         dry_run=dry_run,
         confirm_yellow=confirm_yellow,
     )
+    lms_enabled = bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
     scan_plan: dict[str, object] = {
         "snapshot_id": snapshot["snapshot_id"],
         "observed_at": snapshot.get("observed_at"),
@@ -304,6 +334,7 @@ async def admit_zalo_scan_job(
         "deferred_targets": deferred_targets,
         "exempt_targets": exempt_targets,
         "dropped_rows": validation.get("dropped_rows"),
+        "lms_check_enabled": lms_enabled,
     }
     if normalized_selected_keys is not None:
         scan_plan["selective_rescan"] = True
@@ -607,9 +638,12 @@ async def get_zalo_scan_preflight(
 
 @router.get("/api/zalo-scan-plan", dependencies=[Depends(require_viewer)])
 async def get_zalo_scan_plan(container: AppContainer = Depends(get_container)):
+    lms_enabled = bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
     snapshot = await container.group_repo.get_latest_discovery_snapshot()
     if snapshot is None:
-        return {"available": False, "plan": None}
+        return {"available": False, "plan": None, "lms_check_enabled": lms_enabled}
     max_age_minutes = int(
         getattr(container.settings, "zalo_plan_max_age_minutes", 30)
     )
@@ -637,6 +671,7 @@ async def get_zalo_scan_plan(container: AppContainer = Depends(get_container)):
         "exempt_target_count": validation["exempt_target_count"],
         "candidate_target_count": validation["candidate_target_count"],
         "dropped_rows": validation["dropped_rows"],
+        "lms_check_enabled": lms_enabled,
     }
 
 
@@ -841,13 +876,19 @@ async def get_weekly_summary(
         False if hasattr(include_dry_run, "default") else bool(include_dry_run)
     )
 
+    lms_enabled = bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
+
     try:
-        payload = await container.report_repo.get_weekly_summary(
+        payload = await _fetch_weekly_summary(
+            container.report_repo,
             week=week,
             year=year,
             job_id=job_id,
             execution_mode=exec_mode_param,
             include_dry_run=include_dry_run_flag,
+            include_lms=lms_enabled,
         )
     except WeeklySummaryError as exc:
         raise public_error(exc.status_code, exc.code, str(exc)) from exc
@@ -856,7 +897,9 @@ async def get_weekly_summary(
 
     rows_for_output = payload.get("rows") or []
     if failed_only_flag:
-        rows_for_output = filter_failed_weekly_summary_rows(rows_for_output)
+        rows_for_output = filter_failed_weekly_summary_rows(
+            rows_for_output, include_lms=lms_enabled
+        )
 
     if fmt == "csv":
         is_dry_run_csv = bool(
@@ -868,6 +911,7 @@ async def get_weekly_summary(
             rows_for_output,
             is_dry_run=is_dry_run_csv,
             execution_mode_badge=payload.get("execution_mode_badge"),
+            include_lms=lms_enabled,
         )
         sel_w = payload.get("week")
         sel_y = payload.get("year")
@@ -894,7 +938,10 @@ async def get_weekly_summary(
             **payload,
             "rows": rows_for_output,
             "failed_only": True,
+            "lms_check_enabled": payload.get("lms_check_enabled", lms_enabled),
         }
+    if isinstance(payload, dict) and "lms_check_enabled" not in payload:
+        return {**payload, "lms_check_enabled": lms_enabled}
     return payload
 
 
@@ -947,13 +994,18 @@ async def send_failed_csv_email_report(
                 err.detail["active_jobs"] = active_jobs
             raise err
 
+    lms_enabled = bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
     try:
-        payload = await container.report_repo.get_weekly_summary(
+        payload = await _fetch_weekly_summary(
+            container.report_repo,
             week=week,
             year=year,
             job_id=job_id,
             execution_mode=exec_mode_param,
             include_dry_run=include_dry_run_flag,
+            include_lms=lms_enabled,
         )
     except WeeklySummaryError as exc:
         raise public_error(exc.status_code, exc.code, str(exc)) from exc
@@ -961,7 +1013,7 @@ async def send_failed_csv_email_report(
         raise internal_error(exc, event="api.reports.weekly_summary_failed") from exc
 
     all_rows = payload.get("rows") or []
-    failed_rows = filter_failed_weekly_summary_rows(all_rows)
+    failed_rows = filter_failed_weekly_summary_rows(all_rows, include_lms=lms_enabled)
     sel_w = payload.get("week") or week
     sel_y = payload.get("year") or year
     if sel_w is None or sel_y is None:
@@ -986,6 +1038,7 @@ async def send_failed_csv_email_report(
             execution_mode_badge=payload.get("execution_mode_badge"),
             audit_repo=getattr(container, "audit_repo", None),
             report_repo=getattr(container, "report_repo", None),
+            include_lms=lms_enabled,
         )
     except ReportEmailError as exc:
         err = public_error(exc.status_code, exc.code, str(exc))

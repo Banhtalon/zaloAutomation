@@ -36,10 +36,12 @@ from services.report_status import (
     CATEGORY_REVIEW,
     ISSUE_CODE_LMS_SPCK_COMMENT_MISSING,
     ISSUE_CODE_LMS_SPCK_MISSING,
+    LMS_CHECK_DISABLED_STATUS,
     NOT_FOUND_VERIFIED,
     categorize_row,
     has_spck_comment_missing_fail,
     has_spck_missing_fail,
+    is_failed,
     is_spck_only_warning_row,
     issue_code,
     resolve_lms_status,
@@ -58,6 +60,15 @@ EMAIL_TABLE_HEADERS: tuple[str, ...] = (
     "NX LMS",
     "Mô tả vấn đề (TE/TF/QC)",
 )
+EMAIL_TABLE_HEADERS_ZALO_ONLY: tuple[str, ...] = (
+    "STT",
+    "Mã lớp",
+    "Buổi",
+    "Ngày học",
+    "Giảng viên",
+    "NX Zalo",
+    "Mô tả vấn đề (TE/TF/QC)",
+)
 _EMAIL_TABLE_COL_SPECS: tuple[tuple[str, str], ...] = (
     ("4%", "center"),   # STT
     ("13%", "left"),    # Mã lớp
@@ -67,6 +78,15 @@ _EMAIL_TABLE_COL_SPECS: tuple[tuple[str, str], ...] = (
     ("13%", "left"),    # NX Zalo
     ("19%", "left"),    # NX LMS
     ("20%", "left"),    # Mô tả vấn đề (TE/TF/QC)
+)
+_EMAIL_TABLE_COL_SPECS_ZALO_ONLY: tuple[tuple[str, str], ...] = (
+    ("5%", "center"),   # STT
+    ("15%", "left"),    # Mã lớp
+    ("6%", "center"),   # Buổi
+    ("10%", "center"),  # Ngày học
+    ("19%", "left"),    # Giảng viên
+    ("17%", "left"),    # NX Zalo
+    ("28%", "left"),    # Mô tả vấn đề (TE/TF/QC)
 )
 _TEACHER_LATE_SUFFIX_RE = re.compile(
     r"^(.*?)\s*\((\d+)\s+(lỗi\s+trễ[^)]*)\)\s*$",
@@ -97,6 +117,22 @@ _NX_GROUP_META: dict[str, tuple[str, str, str, str, str]] = {
         "#fef3c7",
         "#92400e",
         "#d97706",
+    ),
+    "review": (
+        "group-review",
+        "⚠️ Cần kiểm tra thủ công",
+        "#f1f5f9",
+        "#334155",
+        "#64748b",
+    ),
+}
+_NX_GROUP_META_ZALO_ONLY: dict[str, tuple[str, str, str, str, str]] = {
+    "zalo_only": (
+        "group-zalo-only",
+        "🔴 Chưa nhận xét Zalo",
+        "#fee2e2",
+        "#991b1b",
+        "#dc2626",
     ),
     "review": (
         "group-review",
@@ -388,7 +424,12 @@ def _compose_gmail_url(to_joined: str, subject: str, body: str) -> str:
     )
 
 
-def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
+def _prepare_email_row_fields(
+    idx: int,
+    row: dict[str, Any],
+    *,
+    include_lms: bool = True,
+) -> dict[str, str]:
     raw_st = row.get("scan_target")
     st: dict[str, Any] = raw_st if isinstance(raw_st, dict) else {}
     class_code = _clean_single_line(row.get("class_code"), "KHONG_RO_LOP")
@@ -403,7 +444,11 @@ def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
         item=row,
         st=st,
     )
-    lms_status = resolve_lms_status(row, _clean_single_line(row.get("lms_status"), "Chưa quét LMS"))
+    lms_status = (
+        resolve_lms_status(row, _clean_single_line(row.get("lms_status"), "Chưa quét LMS"))
+        if include_lms
+        else LMS_CHECK_DISABLED_STATUS
+    )
     computed_category = categorize_row({**row, "zalo_status": zalo_status})
     raw_cat = str(row.get("category") or "").strip()
     is_stale_not_found_review = (
@@ -414,7 +459,8 @@ def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
     row_category = computed_category if is_stale_not_found_review else (raw_cat or computed_category)
     raw_eval = str(row.get("evaluation_status") or "").strip()
     if (
-        not raw_eval
+        not include_lms
+        or not raw_eval
         or is_stale_not_found_review
         or "lms_comments" in row
         or "lms_comments" in st
@@ -439,6 +485,7 @@ def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
             row=row,
             category=row_category,
             raw_evaluation_status=raw_eval,
+            include_lms=include_lms,
         )
     evaluation_status = _clean_single_line(raw_eval, "—")
     raw_issue = str(row.get("issue_description") or "").strip()
@@ -446,13 +493,14 @@ def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
         raw_issue = _resolve_row_issue_description(
             {"qc_issue_note": raw_issue},
             st={},
+            include_lms=include_lms,
         )
-    else:
-        raw_issue = _resolve_row_issue_description(row, st=st)
+    if not raw_issue:
+        raw_issue = _resolve_row_issue_description(row, st=st, include_lms=include_lms)
     issue_description = _clean_single_line(raw_issue, "—")
     verified_at = _clean_single_line(row.get("verified_at"), "—")
     is_zalo_missing = row_category == CATEGORY_MISSING
-    is_lms_failed = lms_status.startswith("❌")
+    is_lms_failed = include_lms and lms_status.startswith("❌")
     if is_zalo_missing and is_lms_failed:
         nx_group = "both"
     elif is_zalo_missing:
@@ -478,16 +526,32 @@ def _prepare_email_row_fields(idx: int, row: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _build_unicode_table(prepared_rows: list[dict[str, str]]) -> str:
+def _build_unicode_table(
+    prepared_rows: list[dict[str, str]],
+    *,
+    include_lms: bool = True,
+) -> str:
     col_specs: tuple[tuple[str, str, int], ...] = (
-        ("stt", "STT", 4),
-        ("class_code", "Mã lớp", 16),
-        ("lesson", "Buổi", 5),
-        ("class_date", "Ngày học", 10),
-        ("teacher", "Giảng viên", 22),
-        ("zalo_status", "NX Zalo", 22),
-        ("lms_status", "NX LMS", 24),
-        ("issue_description", "Mô tả vấn đề", 36),
+        (
+            ("stt", "STT", 4),
+            ("class_code", "Mã lớp", 16),
+            ("lesson", "Buổi", 5),
+            ("class_date", "Ngày học", 10),
+            ("teacher", "Giảng viên", 22),
+            ("zalo_status", "NX Zalo", 22),
+            ("lms_status", "NX LMS", 24),
+            ("issue_description", "Mô tả vấn đề", 36),
+        )
+        if include_lms
+        else (
+            ("stt", "STT", 4),
+            ("class_code", "Mã lớp", 16),
+            ("lesson", "Buổi", 5),
+            ("class_date", "Ngày học", 10),
+            ("teacher", "Giảng viên", 22),
+            ("zalo_status", "NX Zalo", 22),
+            ("issue_description", "Mô tả vấn đề", 42),
+        )
     )
     matrix: list[list[str]] = []
     for item in prepared_rows:
@@ -603,25 +667,32 @@ def _render_teacher_cell_html(teacher_text: str, *, teaching_week_url: str = "")
 
 def _compute_nx_failure_breakdown(
     prepared_nx_rows: list[dict[str, str]],
+    *,
+    include_lms: bool = True,
 ) -> dict[str, int]:
     zalo_missing = 0
+    review_count = 0
     lms_failed = 0
     both_failed = 0
     missing_content = 0
     for item in prepared_nx_rows:
         z_miss = item.get("is_zalo_missing") == "1"
-        l_fail = item.get("is_lms_failed") == "1"
+        l_fail = include_lms and item.get("is_lms_failed") == "1"
         if z_miss:
             zalo_missing += 1
+        elif not l_fail:
+            review_count += 1
         if l_fail:
             lms_failed += 1
         if z_miss and l_fail:
             both_failed += 1
-        issue_low = str(item.get("issue_description") or "").lower()
-        if "chưa có nội dung bài" in issue_low or "chưa ghi nội dung bài học" in issue_low:
-            missing_content += 1
+        if include_lms:
+            issue_low = str(item.get("issue_description") or "").lower()
+            if "chưa có nội dung bài" in issue_low or "chưa ghi nội dung bài học" in issue_low:
+                missing_content += 1
     return {
         "zalo_missing": zalo_missing,
+        "review_count": review_count,
         "lms_failed": lms_failed,
         "both_failed": both_failed,
         "missing_content": missing_content,
@@ -634,7 +705,12 @@ def _build_html_rows_table(
     header_bg: str = "#0f172a",
     teaching_week_url: str = "",
     show_nx_group_headers: bool = False,
+    include_lms: bool = True,
 ) -> str:
+    headers = EMAIL_TABLE_HEADERS if include_lms else EMAIL_TABLE_HEADERS_ZALO_ONLY
+    col_specs = _EMAIL_TABLE_COL_SPECS if include_lms else _EMAIL_TABLE_COL_SPECS_ZALO_ONLY
+    group_meta = _NX_GROUP_META if include_lms else _NX_GROUP_META_ZALO_ONLY
+    issue_col_idx = len(headers) - 1
     group_counts: dict[str, int] = {}
     if show_nx_group_headers:
         for item in prepared_rows:
@@ -647,31 +723,42 @@ def _build_html_rows_table(
             g_key = item.get("nx_group") or "review"
             if g_key not in seen_groups:
                 seen_groups.add(g_key)
-                anchor_id, label, g_bg, g_color, g_border = _NX_GROUP_META.get(
-                    g_key, _NX_GROUP_META["review"]
+                anchor_id, label, g_bg, g_color, g_border = group_meta.get(
+                    g_key, group_meta["review"]
                 )
                 g_count = group_counts.get(g_key, 0)
                 html_rows.append(
                     f'<tr id="{anchor_id}">'
-                    f'<td colspan="{len(EMAIL_TABLE_HEADERS)}" style="border:1px solid #cbd5e1;'
+                    f'<td colspan="{len(headers)}" style="border:1px solid #cbd5e1;'
                     f'border-left:4px solid {g_border};background:{g_bg};color:{g_color};'
                     'padding:7px 10px;font-size:12px;font-weight:700;">'
                     f"{html.escape(label)} ({g_count} buổi)</td></tr>"
                 )
         is_zalo_missing = item.get("is_zalo_missing") == "1"
-        is_lms_failed = item.get("is_lms_failed") == "1"
+        is_lms_failed = include_lms and item.get("is_lms_failed") == "1"
         is_both_failed = is_zalo_missing and is_lms_failed
         row_bg = "#fff5f5" if is_both_failed else ("#ffffff" if row_idx % 2 == 0 else "#f8fafc")
-        cells = [
-            item["stt"],
-            sanitize_csv_cell(item["class_code"]) or "—",
-            sanitize_csv_cell(item["lesson"]) or "—",
-            sanitize_csv_cell(item["class_date"]) or "—",
-            sanitize_csv_cell(item["teacher"]) or "—",
-            sanitize_csv_cell(item["zalo_status"]) or "—",
-            sanitize_csv_cell(item["lms_status"]) or "—",
-            sanitize_csv_cell(item["issue_description"]) or "—",
-        ]
+        if include_lms:
+            cells = [
+                item["stt"],
+                sanitize_csv_cell(item["class_code"]) or "—",
+                sanitize_csv_cell(item["lesson"]) or "—",
+                sanitize_csv_cell(item["class_date"]) or "—",
+                sanitize_csv_cell(item["teacher"]) or "—",
+                sanitize_csv_cell(item["zalo_status"]) or "—",
+                sanitize_csv_cell(item["lms_status"]) or "—",
+                sanitize_csv_cell(item["issue_description"]) or "—",
+            ]
+        else:
+            cells = [
+                item["stt"],
+                sanitize_csv_cell(item["class_code"]) or "—",
+                sanitize_csv_cell(item["lesson"]) or "—",
+                sanitize_csv_cell(item["class_date"]) or "—",
+                sanitize_csv_cell(item["teacher"]) or "—",
+                sanitize_csv_cell(item["zalo_status"]) or "—",
+                sanitize_csv_cell(item["issue_description"]) or "—",
+            ]
         td_parts: list[str] = []
         for col_i, cell in enumerate(cells):
             extra_style = ""
@@ -694,10 +781,10 @@ def _build_html_rows_table(
             elif col_i == 5 and is_zalo_missing:
                 extra_style = "color:#dc2626;font-weight:700;"
                 cell_html = f'<span style="color:#dc2626;font-weight:700;">{cell_html}</span>'
-            elif col_i == 6 and is_lms_failed:
+            elif include_lms and col_i == 6 and is_lms_failed:
                 extra_style = "color:#dc2626;font-weight:700;"
                 cell_html = f'<span style="color:#dc2626;font-weight:700;">{cell_html}</span>'
-            elif col_i in (5, 6):
+            elif col_i == 5 or (include_lms and col_i == 6):
                 if cell.startswith("✅"):
                     extra_style = "color:#15803d;font-weight:600;"
                     cell_html = f'<span style="color:#15803d;font-weight:600;">{cell_html}</span>'
@@ -707,7 +794,7 @@ def _build_html_rows_table(
                 elif cell.startswith("⏳"):
                     extra_style = "color:#475569;font-weight:600;"
                     cell_html = f'<span style="color:#475569;font-weight:600;">{cell_html}</span>'
-            elif col_i == 7:
+            elif col_i == issue_col_idx:
                 if cell != "—":
                     extra_style = "color:#334155;font-weight:400;line-height:1.5;"
                     issues_list = _split_display_issues(cell)
@@ -720,13 +807,16 @@ def _build_html_rows_table(
                             r"^\[Zalo\]\s*Chưa\s+(?:gửi|nhận\s+xét|báo\s+cáo)",
                             issue,
                             flags=re.IGNORECASE,
-                        ) or re.match(
-                            r"^\[LMS\]\s*(?:Chưa\s+(?:(?:có\s+)?(?:NX|nhận\s+xét)|điểm\s+danh)|Thiếu\s+nhận\s+xét)",
-                            issue,
-                            flags=re.IGNORECASE,
+                        ) or (
+                            include_lms
+                            and re.match(
+                                r"^\[LMS\]\s*(?:Chưa\s+(?:(?:có\s+)?(?:NX|nhận\s+xét)|điểm\s+danh)|Thiếu\s+nhận\s+xét)",
+                                issue,
+                                flags=re.IGNORECASE,
+                            )
                         ):
                             issue_style += "color:#dc2626;font-weight:600;"
-                        elif code in {
+                        elif include_lms and code in {
                             ISSUE_CODE_LMS_SPCK_MISSING,
                             ISSUE_CODE_LMS_SPCK_COMMENT_MISSING,
                         }:
@@ -759,14 +849,14 @@ def _build_html_rows_table(
 
     colgroup_html = (
         "<colgroup>"
-        + "".join(f'<col style="width:{col_w};">' for col_w, _align in _EMAIL_TABLE_COL_SPECS)
+        + "".join(f'<col style="width:{col_w};">' for col_w, _align in col_specs)
         + "</colgroup>"
     )
     th_html = "".join(
         f'<th width="{col_w}" style="width:{col_w};border:1px solid {header_bg};background:{header_bg};color:#ffffff;'
         f'padding:9px 10px;font-size:12px;font-weight:700;text-align:{col_align};white-space:nowrap;">'
         f"{html.escape(header)}</th>"
-        for header, (col_w, col_align) in zip(EMAIL_TABLE_HEADERS, _EMAIL_TABLE_COL_SPECS)
+        for header, (col_w, col_align) in zip(headers, col_specs)
     )
     return (
         '<table style="border-collapse:collapse;table-layout:auto;width:100%;max-width:1120px;margin-top:12px;'
@@ -791,21 +881,44 @@ def build_failed_classes_email_package(
     is_dry_run: bool = False,
     execution_mode_badge: str | None = None,
     bcnb_base_url: str | None = None,
+    include_lms: bool = True,
 ) -> dict[str, Any]:
     """Build CSV attachment, subject, text/HTML bodies, and mailto/Gmail compose links."""
     safe_week = int(week)
     safe_year = int(year)
     valid_failed_rows = [row for row in failed_rows if isinstance(row, dict)]
-    raw_nx_failed_rows = [row for row in valid_failed_rows if not is_spck_only_warning_row(row)]
+    if not include_lms:
+        valid_failed_rows = [
+            row for row in valid_failed_rows if is_failed(row, include_lms=False)
+        ]
+    raw_nx_failed_rows = [
+        row
+        for row in valid_failed_rows
+        if not is_spck_only_warning_row(row, include_lms=include_lms)
+    ]
     ranked_nx_pairs = sorted(
         (
-            (_nx_failure_sort_priority(_prepare_email_row_fields(0, row)), orig_idx, row)
+            (
+                _nx_failure_sort_priority(
+                    _prepare_email_row_fields(0, row, include_lms=include_lms)
+                ),
+                orig_idx,
+                row,
+            )
             for orig_idx, row in enumerate(raw_nx_failed_rows)
         ),
         key=lambda item: (item[0], item[1]),
     )
     nx_failed_rows = [row for _prio, _orig_idx, row in ranked_nx_pairs]
-    spck_only_rows = [row for row in valid_failed_rows if is_spck_only_warning_row(row)]
+    spck_only_rows = (
+        [
+            row
+            for row in valid_failed_rows
+            if is_spck_only_warning_row(row, include_lms=True)
+        ]
+        if include_lms
+        else []
+    )
     ordered_failed_rows = [*nx_failed_rows, *spck_only_rows]
     teaching_week_url = _resolve_bcnb_week_url(safe_week, safe_year, bcnb_base_url)
 
@@ -838,16 +951,17 @@ def build_failed_classes_email_package(
         ordered_failed_rows,
         is_dry_run=resolved_is_dry_run,
         execution_mode_badge=resolved_badge,
+        include_lms=include_lms,
     )
 
     job_suffix = f" (Job #{int(selected_job_id)})" if selected_job_id else ""
-    if nx_failed_count > 0 and spck_only_count > 0:
+    if include_lms and nx_failed_count > 0 and spck_only_count > 0:
         subject = (
             f"{badge_prefix}[MindX BCNB] Báo cáo danh sách lớp lỗi Tuần W{safe_week:02d}/{safe_year}"
             f"{job_suffix} - {nx_failed_count}/{total_count} buổi lỗi NX ({nx_failed_classes_count} lớp) · "
             f"{spck_only_count} buổi lưu ý SPCK"
         )
-    elif nx_failed_count == 0 and spck_only_count > 0:
+    elif include_lms and nx_failed_count == 0 and spck_only_count > 0:
         subject = (
             f"{badge_prefix}[MindX BCNB] Báo cáo lưu ý SPCK Tuần W{safe_week:02d}/{safe_year}"
             f"{job_suffix} - 0/{total_count} buổi lỗi NX · {spck_only_count} buổi lưu ý SPCK ({spck_only_classes_count} lớp)"
@@ -859,22 +973,32 @@ def build_failed_classes_email_package(
         )
 
     prepared_nx_rows = [
-        _prepare_email_row_fields(idx, row)
+        _prepare_email_row_fields(idx, row, include_lms=include_lms)
         for idx, row in enumerate(nx_failed_rows, start=1)
     ]
-    prepared_spck_rows = [
-        _prepare_email_row_fields(idx, row)
-        for idx, row in enumerate(spck_only_rows, start=1)
-    ]
+    prepared_spck_rows = (
+        [
+            _prepare_email_row_fields(idx, row, include_lms=True)
+            for idx, row in enumerate(spck_only_rows, start=1)
+        ]
+        if include_lms
+        else []
+    )
     text_table_parts: list[str] = []
     if prepared_nx_rows:
-        text_table_parts.append(_build_unicode_table(prepared_nx_rows))
+        text_table_parts.append(
+            _build_unicode_table(prepared_nx_rows, include_lms=include_lms)
+        )
     else:
-        text_table_parts.append("✅ Không có buổi học lỗi nhận xét Zalo / LMS.")
+        text_table_parts.append(
+            "✅ Không có buổi học lỗi nhận xét Zalo / LMS."
+            if include_lms
+            else "✅ Không có buổi học lỗi nhận xét Zalo."
+        )
     if prepared_spck_rows:
         text_table_parts.append(
             "⚠️ Lưu ý lớp chưa hoàn tất SPCK trên LMS (đã hoàn tất NX Zalo & LMS, không tính lỗi nhận xét):\n"
-            + _build_unicode_table(prepared_spck_rows)
+            + _build_unicode_table(prepared_spck_rows, include_lms=True)
         )
     text_table = "\n\n".join(text_table_parts)
 
@@ -888,21 +1012,10 @@ def build_failed_classes_email_package(
                 if item["issue_description"] and item["issue_description"] != "—"
                 else ""
             )
-            det.append(
-                f"{item['stt']}. [{item['class_code']}] GV: {item['teacher']} | Buổi {item['lesson']} ({item['class_date']}) "
-                f"| Zalo: {item['zalo_status']} | LMS: {item['lms_status']}{issue_suffix}"
-            )
             short_issue = (
                 f" | {_truncate_cell(item['issue_description'], 48)}"
                 if item["issue_description"] and item["issue_description"] != "—"
                 else ""
-            )
-            ultra.append(
-                f"{item['stt']}. [{item['class_code']}] B{item['lesson']} ({item['class_date']}) "
-                f"| {_truncate_cell(item['teacher'], 22)} "
-                f"| Zalo:{_truncate_cell(item['zalo_status'], 18)} "
-                f"| LMS:{_truncate_cell(item['lms_status'], 16)}"
-                f"{short_issue}"
             )
             clean_teacher = (
                 re.sub(r"\s*\([^)]*\)", "", item["teacher"] or "").strip()
@@ -915,12 +1028,41 @@ def build_failed_classes_email_package(
             )
             short_url_issue = _short_url_issue(item["issue_description"])
             url_issue_suffix = f" - {short_url_issue}" if short_url_issue else ""
-            url_c.append(
-                f"{item['stt']}. {item['class_code']} B{item['lesson']} ({short_date}) "
-                f"- {_truncate_url_text(clean_teacher, 18)} "
-                f"- Zalo:{_short_url_status(item['zalo_status'])}/LMS:{_short_url_status(item['lms_status'])}"
-                f"{url_issue_suffix}"
-            )
+            if include_lms:
+                det.append(
+                    f"{item['stt']}. [{item['class_code']}] GV: {item['teacher']} | Buổi {item['lesson']} ({item['class_date']}) "
+                    f"| Zalo: {item['zalo_status']} | LMS: {item['lms_status']}{issue_suffix}"
+                )
+                ultra.append(
+                    f"{item['stt']}. [{item['class_code']}] B{item['lesson']} ({item['class_date']}) "
+                    f"| {_truncate_cell(item['teacher'], 22)} "
+                    f"| Zalo:{_truncate_cell(item['zalo_status'], 18)} "
+                    f"| LMS:{_truncate_cell(item['lms_status'], 16)}"
+                    f"{short_issue}"
+                )
+                url_c.append(
+                    f"{item['stt']}. {item['class_code']} B{item['lesson']} ({short_date}) "
+                    f"- {_truncate_url_text(clean_teacher, 18)} "
+                    f"- Zalo:{_short_url_status(item['zalo_status'])}/LMS:{_short_url_status(item['lms_status'])}"
+                    f"{url_issue_suffix}"
+                )
+            else:
+                det.append(
+                    f"{item['stt']}. [{item['class_code']}] GV: {item['teacher']} | Buổi {item['lesson']} ({item['class_date']}) "
+                    f"| Zalo: {item['zalo_status']}{issue_suffix}"
+                )
+                ultra.append(
+                    f"{item['stt']}. [{item['class_code']}] B{item['lesson']} ({item['class_date']}) "
+                    f"| {_truncate_cell(item['teacher'], 22)} "
+                    f"| Zalo:{_truncate_cell(item['zalo_status'], 18)}"
+                    f"{short_issue}"
+                )
+                url_c.append(
+                    f"{item['stt']}. {item['class_code']} B{item['lesson']} ({short_date}) "
+                    f"- {_truncate_url_text(clean_teacher, 18)} "
+                    f"- Zalo:{_short_url_status(item['zalo_status'])}"
+                    f"{url_issue_suffix}"
+                )
         return det, ultra, url_c
 
     nx_det, nx_ultra, nx_url = _format_text_lists(prepared_nx_rows)
@@ -945,27 +1087,46 @@ def build_failed_classes_email_package(
         url_compact_lines.append("Lưu ý SPCK:")
         url_compact_lines.extend(spck_url)
 
-    nx_breakdown = _compute_nx_failure_breakdown(prepared_nx_rows)
+    nx_breakdown = _compute_nx_failure_breakdown(
+        prepared_nx_rows, include_lms=include_lms
+    )
     breakdown_parts: list[str] = []
     if nx_failed_count > 0:
-        if nx_breakdown["zalo_missing"] > 0:
-            breakdown_parts.append(f"Thiếu Zalo: {nx_breakdown['zalo_missing']}")
-        if nx_breakdown["lms_failed"] > 0:
-            breakdown_parts.append(f"Thiếu LMS: {nx_breakdown['lms_failed']}")
-        if nx_breakdown["both_failed"] > 0:
-            breakdown_parts.append(f"Thiếu cả hai: {nx_breakdown['both_failed']}")
-        if nx_breakdown["missing_content"] > 0:
-            breakdown_parts.append(f"Thiếu nội dung bài: {nx_breakdown['missing_content']}")
+        if include_lms:
+            if nx_breakdown["zalo_missing"] > 0:
+                breakdown_parts.append(f"Thiếu Zalo: {nx_breakdown['zalo_missing']}")
+            if nx_breakdown["lms_failed"] > 0:
+                breakdown_parts.append(f"Thiếu LMS: {nx_breakdown['lms_failed']}")
+            if nx_breakdown["both_failed"] > 0:
+                breakdown_parts.append(f"Thiếu cả hai: {nx_breakdown['both_failed']}")
+            if nx_breakdown["missing_content"] > 0:
+                breakdown_parts.append(f"Thiếu nội dung bài: {nx_breakdown['missing_content']}")
+        else:
+            if nx_breakdown["zalo_missing"] > 0:
+                breakdown_parts.append(
+                    f"Chưa nhận xét Zalo: {nx_breakdown['zalo_missing']}"
+                )
+            if nx_breakdown["review_count"] > 0:
+                breakdown_parts.append(
+                    f"Cần kiểm tra thủ công: {nx_breakdown['review_count']}"
+                )
     breakdown_text_suffix = (
         f" — {' · '.join(breakdown_parts)}" if breakdown_parts else ""
     )
+
+    nx_summary_label = (
+        "Số buổi học lỗi nhận xét (Zalo / LMS)"
+        if include_lms
+        else "Số buổi học lỗi nhận xét Zalo"
+    )
+    col_count_label = "8 cột" if include_lms else "7 cột"
 
     header_lines = [
         "Kính gửi Quản lý,",
         "",
         f"Hệ thống Zalo & BCNB Automation gửi báo cáo danh sách các lớp lỗi/chưa hoàn tất trong Tuần W{safe_week:02d}/{safe_year}{job_suffix}{badge_suffix}:",
         f"- Tổng số buổi học trong kỳ: {total_count} ({total_classes_count} lớp)",
-        f"- Số buổi học lỗi nhận xét (Zalo / LMS): {nx_failed_count} ({nx_failed_classes_count} lớp){breakdown_text_suffix}",
+        f"- {nx_summary_label}: {nx_failed_count} ({nx_failed_classes_count} lớp){breakdown_text_suffix}",
     ]
     if spck_only_count > 0:
         header_lines.append(
@@ -1012,7 +1173,7 @@ def build_failed_classes_email_package(
         [
             "Kính gửi Quản lý,",
             f"Báo cáo lớp lỗi Tuần W{safe_week:02d}/{safe_year}{job_suffix}{badge_suffix}: {nx_failed_count}/{total_count} buổi lỗi NX ({nx_failed_classes_count} lớp){spck_url_summary}.",
-            "(Mẹo: Bảng 8 cột kẻ khung đã tự động copy vào Clipboard - bấm Ctrl+V trong Gmail để dán bảng màu đầy đủ)",
+            f"(Mẹo: Bảng {col_count_label} kẻ khung đã tự động copy vào Clipboard - bấm Ctrl+V trong Gmail để dán bảng màu đầy đủ)",
             "",
             *url_compact_lines,
             *footer_lines,
@@ -1027,11 +1188,17 @@ def build_failed_classes_email_package(
                 header_bg="#0f172a",
                 teaching_week_url=teaching_week_url,
                 show_nx_group_headers=True,
+                include_lms=include_lms,
             )
         )
     else:
+        empty_table_msg = (
+            "✅ Không có buổi học lỗi nhận xét Zalo / LMS."
+            if include_lms
+            else "✅ Không có buổi học lỗi nhận xét Zalo."
+        )
         html_table_parts.append(
-            '<p style="margin:10px 0;color:#15803d;font-weight:600;">✅ Không có buổi học lỗi nhận xét Zalo / LMS.</p>'
+            f'<p style="margin:10px 0;color:#15803d;font-weight:600;">{empty_table_msg}</p>'
         )
     if prepared_spck_rows:
         html_table_parts.append(
@@ -1041,6 +1208,7 @@ def build_failed_classes_email_package(
                 prepared_spck_rows,
                 header_bg="#78350f",
                 teaching_week_url=teaching_week_url,
+                include_lms=True,
             )
         )
     html_table = "".join(html_table_parts)
@@ -1049,30 +1217,44 @@ def build_failed_classes_email_package(
     lms_anchor = "#group-lms-only" if "lms_only" in present_nx_groups else "#group-both-failed"
     html_breakdown_badges: list[str] = []
     if nx_failed_count > 0:
-        if nx_breakdown["both_failed"] > 0:
-            html_breakdown_badges.append(
-                '<a href="#group-both-failed" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
-                'background:#fecaca;color:#991b1b;font-size:12px;font-weight:700;text-decoration:none;border:1px solid #fca5a5;">'
-                f'Thiếu cả hai: {nx_breakdown["both_failed"]}</a>'
-            )
-        if nx_breakdown["zalo_missing"] > 0:
-            html_breakdown_badges.append(
-                f'<a href="{zalo_anchor}" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
-                'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #fecaca;">'
-                f'Thiếu Zalo: {nx_breakdown["zalo_missing"]}</a>'
-            )
-        if nx_breakdown["lms_failed"] > 0:
-            html_breakdown_badges.append(
-                f'<a href="{lms_anchor}" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
-                'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #fecaca;">'
-                f'Thiếu LMS: {nx_breakdown["lms_failed"]}</a>'
-            )
-        if nx_breakdown["missing_content"] > 0:
-            html_breakdown_badges.append(
-                '<span style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
-                'background:#e2e8f0;color:#334155;font-size:12px;font-weight:600;">'
-                f'Thiếu nội dung bài: {nx_breakdown["missing_content"]}</span>'
-            )
+        if include_lms:
+            if nx_breakdown["both_failed"] > 0:
+                html_breakdown_badges.append(
+                    '<a href="#group-both-failed" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                    'background:#fecaca;color:#991b1b;font-size:12px;font-weight:700;text-decoration:none;border:1px solid #fca5a5;">'
+                    f'Thiếu cả hai: {nx_breakdown["both_failed"]}</a>'
+                )
+            if nx_breakdown["zalo_missing"] > 0:
+                html_breakdown_badges.append(
+                    f'<a href="{zalo_anchor}" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                    'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #fecaca;">'
+                    f'Thiếu Zalo: {nx_breakdown["zalo_missing"]}</a>'
+                )
+            if nx_breakdown["lms_failed"] > 0:
+                html_breakdown_badges.append(
+                    f'<a href="{lms_anchor}" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                    'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #fecaca;">'
+                    f'Thiếu LMS: {nx_breakdown["lms_failed"]}</a>'
+                )
+            if nx_breakdown["missing_content"] > 0:
+                html_breakdown_badges.append(
+                    '<span style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                    'background:#e2e8f0;color:#334155;font-size:12px;font-weight:600;">'
+                    f'Thiếu nội dung bài: {nx_breakdown["missing_content"]}</span>'
+                )
+        else:
+            if nx_breakdown["zalo_missing"] > 0:
+                html_breakdown_badges.append(
+                    '<a href="#group-zalo-only" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                    'background:#fee2e2;color:#b91c1c;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #fecaca;">'
+                    f'Chưa nhận xét Zalo: {nx_breakdown["zalo_missing"]}</a>'
+                )
+            if nx_breakdown["review_count"] > 0:
+                html_breakdown_badges.append(
+                    '<a href="#group-review" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
+                    'background:#f1f5f9;color:#334155;font-size:12px;font-weight:600;text-decoration:none;border:1px solid #cbd5e1;">'
+                    f'Cần kiểm tra thủ công: {nx_breakdown["review_count"]}</a>'
+                )
     if spck_only_count > 0:
         html_breakdown_badges.append(
             '<a href="#group-spck-only" style="display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border-radius:4px;'
@@ -1107,7 +1289,7 @@ def build_failed_classes_email_package(
         '<span style="display:inline-block;width:10px;height:10px;background:#fff5f5;'
         'border:1px solid #fca5a5;border-left:3px solid #dc2626;vertical-align:middle;margin-right:6px;"></span>'
         "Dòng nền đỏ nhạt: lớp thiếu đồng thời cả NX Zalo và NX LMS (đã xếp lên trên cùng để ưu tiên xử lý trước).</p>"
-        if nx_breakdown["both_failed"] > 0
+        if include_lms and nx_breakdown["both_failed"] > 0
         else ""
     )
     html_body = (
@@ -1119,7 +1301,7 @@ def build_failed_classes_email_package(
         'padding:10px 14px;margin:0 0 12px;max-width:1120px;box-sizing:border-box;">'
         '<ul style="margin:0;padding-left:18px;">'
         f'<li style="margin:0 0 4px;">Tổng số buổi học trong kỳ: <strong>{total_count}</strong> ({total_classes_count} lớp)</li>'
-        f'<li style="margin:0;">Số buổi học lỗi nhận xét (Zalo / LMS): <strong style="color:#dc2626;">{nx_failed_count}</strong> ({nx_failed_classes_count} lớp)'
+        f'<li style="margin:0;">{html.escape(nx_summary_label)}: <strong style="color:#dc2626;">{nx_failed_count}</strong> ({nx_failed_classes_count} lớp)'
         f"{html_breakdown_div}</li>"
         f"{spck_summary_li}"
         "</ul>"
@@ -1189,6 +1371,7 @@ def build_failed_classes_email_package(
         "nx_failed_classes_count": nx_failed_classes_count,
         "spck_only_count": spck_only_count,
         "spck_only_classes_count": spck_only_classes_count,
+        "lms_check_enabled": bool(include_lms),
         "execution_mode": "dry-run" if resolved_is_dry_run else "production",
         "is_dry_run": resolved_is_dry_run,
         "execution_mode_badge": resolved_badge,
@@ -1375,6 +1558,7 @@ async def send_failed_classes_report_email(
     audit_repo: Any = None,
     report_repo: Any = None,
     env_file: Path | None = None,
+    include_lms: bool = True,
 ) -> dict[str, Any]:
     """Validate failed-classes rows, build CSV package, and dispatch via SMTP if configured."""
     resolved_report_repo = report_repo or ReportRepository()
@@ -1400,7 +1584,16 @@ async def send_failed_classes_report_email(
             code="EMPTY_WEEKLY_SUMMARY",
             status_code=409,
         )
-    if not failed_rows:
+    effective_failed_rows = (
+        failed_rows
+        if include_lms
+        else [
+            row
+            for row in (failed_rows or [])
+            if isinstance(row, dict) and is_failed(row, include_lms=False)
+        ]
+    )
+    if not effective_failed_rows:
         raise ReportEmailError(
             "Không có lớp lỗi nào trong tuần đã chọn cần xuất CSV hoặc gửi mail.",
             code="NO_FAILED_CLASSES",
@@ -1421,7 +1614,7 @@ async def send_failed_classes_report_email(
     package = build_failed_classes_email_package(
         week=week,
         year=year,
-        failed_rows=failed_rows,
+        failed_rows=effective_failed_rows,
         total_rows_count=len(all_rows),
         selected_job_id=selected_job_id,
         recipients=recipients,
@@ -1429,6 +1622,7 @@ async def send_failed_classes_report_email(
         execution_mode=execution_mode,
         is_dry_run=is_dry_run,
         execution_mode_badge=execution_mode_badge,
+        include_lms=include_lms,
     )
     resolved_exec_mode = str(package.get("execution_mode") or "production")
     resolved_is_dry_run = bool(package.get("is_dry_run", False))
@@ -1453,6 +1647,7 @@ async def send_failed_classes_report_email(
     smtp_ready = bool(
         smtp_host and smtp_username and smtp_password and not isolated_quality
     )
+    col_count_label = "8 cột" if include_lms else "7 cột"
     if not smtp_ready or resolved_is_dry_run:
         return {
             "ok": True,
@@ -1462,15 +1657,16 @@ async def send_failed_classes_report_email(
             "execution_mode": resolved_exec_mode,
             "is_dry_run": resolved_is_dry_run,
             "execution_mode_badge": resolved_badge,
+            "lms_check_enabled": bool(include_lms),
             "message": (
-                f"Đã chuẩn bị báo cáo {len(failed_rows)} buổi học lỗi (bảng 8 cột đã tự động copy vào Clipboard — bấm Ctrl+V trong Gmail để dán bảng màu). "
+                f"Đã chuẩn bị báo cáo {len(effective_failed_rows)} buổi học lỗi (bảng {col_count_label} đã tự động copy vào Clipboard — bấm Ctrl+V trong Gmail để dán bảng màu). "
                 f"Hệ thống đang mở sẵn khung gửi mail tới {', '.join(recipients)}."
             ),
             "week": int(week),
             "year": int(year),
             "selected_job_id": selected_job_id,
             "total_count": len(all_rows),
-            "failed_count": len(failed_rows),
+            "failed_count": len(effective_failed_rows),
             "total_classes_count": package["total_classes_count"],
             "failed_classes_count": package["failed_classes_count"],
             "nx_failed_count": package["nx_failed_count"],
@@ -1511,10 +1707,11 @@ async def send_failed_classes_report_email(
         "recipients_sha256": recipients_sha256,
         "content_sha256": content_sha256,
         "confirm_duplicate": bool(confirm_duplicate),
-        "failed_count": len(failed_rows),
+        "failed_count": len(effective_failed_rows),
         "total_count": len(all_rows),
         "failed_classes_count": package["failed_classes_count"],
         "total_classes_count": package["total_classes_count"],
+        "lms_check_enabled": bool(include_lms),
     }
     intended_state = {
         "recipients": recipients,
@@ -1680,7 +1877,7 @@ async def send_failed_classes_report_email(
             extra={
                 "filename": package["filename"],
                 "csv_text": package["csv_text"],
-                "failed_count": len(failed_rows),
+                "failed_count": len(effective_failed_rows),
                 "accepted_recipients": [],
                 "refused_recipients": list(recipients),
                 "audit_id": audit_id,
@@ -1724,7 +1921,7 @@ async def send_failed_classes_report_email(
             extra={
                 "filename": package["filename"],
                 "csv_text": package["csv_text"],
-                "failed_count": len(failed_rows),
+                "failed_count": len(effective_failed_rows),
                 "accepted_recipients": accepted_recipients,
                 "refused_recipients": refused_recipients,
                 "audit_id": audit_id,
@@ -1747,14 +1944,15 @@ async def send_failed_classes_report_email(
         "execution_mode": resolved_exec_mode,
         "is_dry_run": resolved_is_dry_run,
         "execution_mode_badge": resolved_badge,
+        "lms_check_enabled": bool(include_lms),
         "message": (
-            f"Đã gửi email báo cáo {len(failed_rows)} buổi học lỗi tự động thành công tới {', '.join(accepted_recipients)}."
+            f"Đã gửi email báo cáo {len(effective_failed_rows)} buổi học lỗi tự động thành công tới {', '.join(accepted_recipients)}."
         ),
         "week": int(week),
         "year": int(year),
         "selected_job_id": selected_job_id,
         "total_count": len(all_rows),
-        "failed_count": len(failed_rows),
+        "failed_count": len(effective_failed_rows),
         "total_classes_count": package["total_classes_count"],
         "failed_classes_count": package["failed_classes_count"],
         "nx_failed_count": package["nx_failed_count"],

@@ -481,6 +481,7 @@ class ReportStatusSingleSourceTests(unittest.IsolatedAsyncioTestCase):
                     await db.commit()
 
                 container = FakeContainer()
+                container.settings.zalo_lms_check_enabled = True
                 from repositories.report_repository import ReportRepository
 
                 container.report_repo = ReportRepository()

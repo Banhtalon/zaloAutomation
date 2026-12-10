@@ -1,37 +1,77 @@
+from copy import deepcopy
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from api.dependencies import get_container, require_operator, require_viewer
 from api.errors import internal_error, public_error
 from core.container import AppContainer
 from repositories.job_repository import JobNotFoundError, JobStateError
 from services.report_status import (
+    LMS_CHECK_DISABLED_STATUS,
     SUBMITTED_EVIDENCE_STATES,
     categorize_row,
     is_failed,
     resolve_lms_status,
+    strip_teaching_ai_qc_notes,
 )
 from services.zalo_preflight import effective_scan_worker_count
 
 
 router = APIRouter()
 
+_LMS_DISABLED_JOB_TYPES = frozenset({"LMS_ANALYSIS", "LMS_AUTOMATION"})
+_SANITIZED_NOTE_KEYS = ("qc_issue_note", "planned_qc_issue_note", "issue_description")
 
-def _annotate_item_status(item: dict[str, Any]) -> dict[str, Any]:
-    status = resolve_lms_status(item, str(item.get("lms_status") or ""))
-    if status:
-        item["lms_status"] = status
+
+def _is_lms_check_enabled(container: AppContainer) -> bool:
+    return bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    )
+
+
+def _sanitize_item_qc_notes(item: dict[str, Any]) -> None:
+    """Strip Teaching AI QC notes (with student PII) on API JSON output without touching SQLite."""
+    for note_key in _SANITIZED_NOTE_KEYS:
+        raw_val = item.get(note_key)
+        if isinstance(raw_val, str) and raw_val:
+            item[note_key] = strip_teaching_ai_qc_notes(raw_val)
+    st = item.get("scan_target")
+    if isinstance(st, dict):
+        for note_key in _SANITIZED_NOTE_KEYS:
+            raw_st_val = st.get(note_key)
+            if isinstance(raw_st_val, str) and raw_st_val:
+                st[note_key] = strip_teaching_ai_qc_notes(raw_st_val)
+
+
+def _annotate_item_status(
+    item: dict[str, Any],
+    *,
+    include_lms: bool = True,
+) -> dict[str, Any]:
+    _sanitize_item_qc_notes(item)
+    if include_lms:
+        status = resolve_lms_status(item, str(item.get("lms_status") or ""))
+        if status:
+            item["lms_status"] = status
+    else:
+        item["lms_status"] = LMS_CHECK_DISABLED_STATUS
+        item["lms_check_disabled"] = True
     item["category"] = categorize_row(item)
-    item["is_failed"] = is_failed(item)
+    item["is_failed"] = is_failed(item, include_lms=include_lms)
     return item
 
 
-def _enrich_job_payload(job: dict[str, Any] | None) -> dict[str, Any] | None:
+def _enrich_job_payload(
+    job: dict[str, Any] | None,
+    *,
+    include_lms: bool = True,
+) -> dict[str, Any] | None:
     if not isinstance(job, dict):
         return job
-    results = job.get("results")
+    enriched = deepcopy(job)
+    results = enriched.get("results")
     parsed_from_str = False
     if isinstance(results, str) and results.strip():
         try:
@@ -42,19 +82,20 @@ def _enrich_job_payload(job: dict[str, Any] | None) -> dict[str, Any] | None:
     if isinstance(results, list):
         for item in results:
             if isinstance(item, dict):
-                _annotate_item_status(item)
+                _annotate_item_status(item, include_lms=include_lms)
     elif isinstance(results, dict):
-        items = results.get("items")
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, dict):
-                    _annotate_item_status(item)
+        for list_key in ("items", "today_items"):
+            items = results.get(list_key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        _annotate_item_status(item, include_lms=include_lms)
         updated_item = results.get("updated_item")
         if isinstance(updated_item, dict):
-            _annotate_item_status(updated_item)
+            _annotate_item_status(updated_item, include_lms=include_lms)
     if parsed_from_str:
-        job["results"] = json.dumps(results, ensure_ascii=False)
-    return job
+        enriched["results"] = json.dumps(results, ensure_ascii=False)
+    return enriched
 
 
 def _zalo_target_report(targets: list[dict]) -> tuple[dict[str, int], list[dict]]:
@@ -152,7 +193,8 @@ def _zalo_target_report(targets: list[dict]) -> tuple[dict[str, int], list[dict]
 @router.get("/api/jobs/active/latest", dependencies=[Depends(require_viewer)])
 async def get_latest_active_job(container: AppContainer = Depends(get_container)):
     return _enrich_job_payload(
-        await container.job_repo.get_latest_job(active_only=True)
+        await container.job_repo.get_latest_job(active_only=True),
+        include_lms=_is_lms_check_enabled(container),
     )
 
 
@@ -171,7 +213,7 @@ async def get_latest_job(
         if clean_type
         else await container.job_repo.get_latest_job()
     )
-    return _enrich_job_payload(job)
+    return _enrich_job_payload(job, include_lms=_is_lms_check_enabled(container))
 
 
 @router.get("/api/jobs/{job_id}", dependencies=[Depends(require_viewer)])
@@ -182,7 +224,7 @@ async def get_job_status(
     job = await container.job_repo.get_job(job_id)
     if not job:
         raise public_error(404, "JOB_NOT_FOUND", "Không tìm thấy job.")
-    return _enrich_job_payload(job)
+    return _enrich_job_payload(job, include_lms=_is_lms_check_enabled(container))
 
 
 @router.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_operator)])
@@ -206,7 +248,24 @@ async def retry_terminal_job(
     container: AppContainer = Depends(get_container),
 ):
     try:
+        if not _is_lms_check_enabled(container):
+            job_repo = getattr(container, "job_repo", None)
+            existing_job = (
+                await job_repo.get_job(job_id) if job_repo is not None else None
+            )
+            if isinstance(existing_job, dict) and (
+                str(existing_job.get("job_type") or "").strip().upper()
+                in _LMS_DISABLED_JOB_TYPES
+            ):
+                raise public_error(
+                    409,
+                    "LMS_CHECK_DISABLED",
+                    "Tính năng kiểm tra & tích LMS đang tạm tắt (chế độ chỉ kiểm tra Zalo — Phương án A). "
+                    "Đặt ZALO_LMS_CHECK_ENABLED=true để bật lại.",
+                )
         new_job_id = await container.dispatcher.retry_job(job_id)
+    except HTTPException:
+        raise
     except JobNotFoundError as exc:
         raise public_error(404, "JOB_NOT_FOUND", "Không tìm thấy job.") from exc
     except JobStateError as exc:
@@ -252,12 +311,16 @@ async def get_job_targets(
         raise public_error(404, "JOB_NOT_FOUND", "Không tìm thấy job.")
     repository = container.zalo_batch_repo
     settings = getattr(container, "settings", None)
-    targets = await repository.list_for_job(job_id)
+    lms_enabled = _is_lms_check_enabled(container)
+    raw_targets = await repository.list_for_job(job_id)
+    targets = deepcopy(raw_targets) if isinstance(raw_targets, list) else raw_targets
     for target in targets:
         if not isinstance(target, dict):
             continue
+        _sanitize_item_qc_notes(target)
         res_val = target.get("result")
         if isinstance(res_val, dict):
+            _sanitize_item_qc_notes(res_val)
             eff_write_status = str(
                 target.get("write_status") or res_val.get("write_status") or ""
             ).strip()
@@ -282,19 +345,26 @@ async def get_job_targets(
                 "error_code": target.get("error_code") or res_val.get("error_code"),
             }
             category = categorize_row(combined_row)
-            failed = is_failed(combined_row)
+            failed = is_failed(combined_row, include_lms=lms_enabled)
             if eff_bcnb_state:
                 res_val["bcnb_update_state"] = eff_bcnb_state
             res_val["category"] = category
             res_val["is_failed"] = failed
-            lms_status = resolve_lms_status(res_val, str(res_val.get("lms_status") or ""))
-            if lms_status:
-                res_val["lms_status"] = lms_status
+            if lms_enabled:
+                lms_status = resolve_lms_status(res_val, str(res_val.get("lms_status") or ""))
+                if lms_status:
+                    res_val["lms_status"] = lms_status
+            else:
+                res_val["lms_status"] = LMS_CHECK_DISABLED_STATUS
+                res_val["lms_check_disabled"] = True
+                target["lms_check_disabled"] = True
             target["category"] = category
             target["is_failed"] = failed
         else:
             target["category"] = categorize_row(target)
-            target["is_failed"] = is_failed(target)
+            target["is_failed"] = is_failed(target, include_lms=lms_enabled)
+            if not lms_enabled:
+                target["lms_check_disabled"] = True
     report, review_queue = _zalo_target_report(targets)
     execution_mode = "production" if job.get("mutates_external") else "dry-run"
     get_record = getattr(container.job_repo, "get_job_record", None)

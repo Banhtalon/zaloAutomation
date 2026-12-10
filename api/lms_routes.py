@@ -32,7 +32,20 @@ class LMSConfirmRequest(BaseModel):
     selected_classes_to_tick: list[str] | None = None
 
 
+def _ensure_lms_check_enabled(container: AppContainer) -> None:
+    if not bool(
+        getattr(getattr(container, "settings", None), "zalo_lms_check_enabled", False)
+    ):
+        raise public_error(
+            409,
+            "LMS_CHECK_DISABLED",
+            "Tính năng kiểm tra & tích LMS đang tạm tắt (chế độ chỉ kiểm tra Zalo — Phương án A). "
+            "Đặt ZALO_LMS_CHECK_ENABLED=true để bật lại.",
+        )
+
+
 async def _start_analysis(upload_id: str | None, container: AppContainer):
+    _ensure_lms_check_enabled(container)
     dry_run = container.settings.bcnb_dry_run
     execution_mode = "dry-run" if dry_run else "production"
     if not upload_id:
@@ -121,6 +134,7 @@ async def api_lms_legacy_analyze(
     container: AppContainer = Depends(get_container),
 ):
     """Compatibility alias; still analyzes only and never writes without confirmation."""
+    _ensure_lms_check_enabled(container)
     try:
         upload = await container.upload_store.save(
             req.image_base64,
@@ -141,6 +155,7 @@ async def api_lms_confirm(
     req: LMSConfirmRequest,
     container: AppContainer = Depends(get_container),
 ):
+    _ensure_lms_check_enabled(container)
     try:
         if req.selected_classes_to_tick is None:
             confirmation = await container.lms_repo.consume_confirmation(

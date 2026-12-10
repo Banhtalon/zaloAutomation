@@ -5,6 +5,7 @@ let todayActiveFilter = 'all';
 let todaySelectedDateIso = '';
 let todayActiveScope = 'current_week';
 let todaySkipCompletedBcnb = true;
+let todayLmsCheckEnabled = false;
 let todayOverviewRequestSeq = 0;
 let todayOverviewLoading = false;
 
@@ -150,7 +151,97 @@ function isTodaySpckComplete(item) {
     return statusUpper === 'COMPLETE' && Number(spckInfo.missing_comment_count || 0) === 0;
 }
 
+function isTodayLmsCheckEnabled() {
+    return Boolean(todayLmsCheckEnabled);
+}
+
+function getVisibleTodayItemIssues(item) {
+    const rawIssues = Array.isArray(item?.issues) ? item.issues : [];
+    if (isTodayLmsCheckEnabled()) return rawIssues;
+    return rawIssues.filter(issue => {
+        const code = String(issue?.code || '').toUpperCase();
+        const text = String(issue?.text || '');
+        return !code.startsWith('LMS_') && !/^(?:\[LMS\]|\[SPCK\])\s*/i.test(text);
+    });
+}
+
+function syncTodayLmsModeUi() {
+    const lmsEnabled = isTodayLmsCheckEnabled();
+    const skipWrap = getTodayEl('today-skip-completed-wrap');
+    const skipLabelEl = getTodayEl('today-skip-completed-label');
+    const skipLabelText = lmsEnabled
+        ? 'Bỏ qua lớp đã tick đủ (Zalo + LMS)'
+        : 'Bỏ qua lớp đã tick NX Zalo';
+    if (skipLabelEl) {
+        skipLabelEl.textContent = skipLabelText;
+    }
+    if (skipWrap && typeof skipWrap.querySelector === 'function') {
+        const span = skipWrap.querySelector('span');
+        if (span && span !== skipLabelEl) span.textContent = skipLabelText;
+    }
+    if (skipWrap) {
+        skipWrap.title = lmsEnabled
+            ? 'Khi bật, bỏ qua các lớp đã tick đủ cả NX Zalo và NX LMS khi quét hàng loạt (chọn riêng từng lớp vẫn quét lại)'
+            : 'Khi bật, bỏ qua các lớp đã tick NX Zalo khi quét hàng loạt (chọn riêng từng lớp vẫn quét lại)';
+    }
+
+    const checkBtn = getTodayEl('today-check-live-btn');
+    if (checkBtn) {
+        checkBtn.title = lmsEnabled
+            ? 'Kiểm tra Live tin nhắn Zalo và LMS mà không ghi BCNB'
+            : 'Kiểm tra Live tin nhắn Zalo mà không ghi BCNB (tạm tắt LMS theo Phương án A)';
+    }
+
+    const syncBtn = getTodayEl('today-sync-bcnb-btn');
+    const syncLabelEl = getTodayEl('today-sync-bcnb-label');
+    const syncLabelText = lmsEnabled ? 'Quét & Tick xanh BCNB' : 'Quét & Tick NX Zalo BCNB';
+    if (syncLabelEl) {
+        syncLabelEl.textContent = syncLabelText;
+    } else if (syncBtn) {
+        syncBtn.textContent = syncLabelText;
+    }
+    if (syncBtn) {
+        syncBtn.title = lmsEnabled
+            ? 'Quét Live Zalo + LMS các lớp đã tan ca và chỉ tick xanh (NX Zalo + NX LMS) trên BCNB; không ghi chú lỗi Teaching (dùng Dashboard để quét lỗi toàn phần)'
+            : 'Quét Live Zalo các lớp đã tan ca và chỉ tick xanh NX Zalo trên BCNB (tạm tắt LMS theo Phương án A); không ghi chú lỗi Teaching';
+    }
+
+    const selectedBtn = getTodayEl('today-sync-selected-btn');
+    if (selectedBtn) {
+        selectedBtn.title = lmsEnabled
+            ? 'Chỉ quét Live & tick xanh NX Zalo / NX LMS cho các lớp đã chọn (không bỏ qua lớp đã tick đủ, không ghi chú lỗi Teaching)'
+            : 'Chỉ quét Live & tick xanh NX Zalo cho các lớp đã chọn (không bỏ qua lớp đã tick NX Zalo, không ghi chú lỗi Teaching)';
+    }
+
+    const copyBtn = getTodayEl('today-copy-reminders-btn');
+    if (copyBtn) {
+        copyBtn.title = lmsEnabled
+            ? 'Copy danh sách lớp thiếu Zalo, LMS, hoặc SPCK theo từng giáo viên'
+            : 'Copy danh sách lớp thiếu báo cáo Zalo theo từng giáo viên';
+    }
+
+    const tableSubtitle = getTodayEl('today-table-subtitle');
+    if (tableSubtitle) {
+        tableSubtitle.textContent = lmsEnabled
+            ? 'Chỉ lớp đã tan ca & có nhóm Zalo mới được tick xanh NX Zalo / NX LMS; lỗi Teaching quét ở Dashboard'
+            : 'Chỉ lớp đã tan ca & có nhóm Zalo mới được tick xanh NX Zalo; tạm tắt LMS (Teaching theo dõi)';
+    }
+
+    const lmsChip = getTodayEl('today-chip-missing-lms');
+    if (lmsChip && lmsChip.classList) {
+        lmsChip.classList.toggle('hidden', !lmsEnabled);
+    }
+    const spckChip = getTodayEl('today-chip-spck');
+    if (spckChip && spckChip.classList) {
+        spckChip.classList.toggle('hidden', !lmsEnabled);
+    }
+    if (!lmsEnabled && (todayActiveFilter === 'missing_lms' || todayActiveFilter === 'spck')) {
+        todayActiveFilter = 'all';
+    }
+}
+
 function isTodayItemMissingLms(item) {
+    if (!isTodayLmsCheckEnabled()) return false;
     if (!item || typeof item !== 'object') return false;
     const attStatus = String(item.lms_attendance?.status || '').toUpperCase();
     const comStatus = String(item.lms_comments?.status || '').toUpperCase();
@@ -185,12 +276,17 @@ function hasPendingBcnbTick(item) {
     if (item.bcnb_completed_both === true) return false;
     const zaloReadyForTick = !item.missing_zalo_group && ['DONE', 'LATE', 'EXEMPT'].includes(String(item.zalo_category || '').toUpperCase());
     const needZalo = zaloReadyForTick && item.nx_zalo_checked !== true;
+    if (!isTodayLmsCheckEnabled()) return needZalo;
     const needLms = Boolean(item.lms_ready_for_tick) && item.nx_lms_checked !== true;
     return needZalo || needLms;
 }
 
 function isTodayItemNeedsAttention(item) {
     if (!item || typeof item !== 'object') return false;
+    if (!isTodayLmsCheckEnabled()) {
+        if (getVisibleTodayItemIssues(item).length > 0) return true;
+        return isTodayItemMissingZalo(item) || hasPendingBcnbTick(item);
+    }
     if (Number(item.fail_count || 0) > 0 || Number(item.note_count || 0) > 0) return true;
     if (isTodayItemMissingZalo(item) || isTodayItemMissingLms(item) || hasPendingBcnbTick(item)) return true;
     return false;
@@ -233,8 +329,10 @@ function todayItemMatchesSearch(item, query) {
         item?.week_label,
         item?.khoi,
         item?.zalo_status_label,
-        item?.lms_status_text,
-        item?.qc_issue_note,
+        isTodayLmsCheckEnabled() ? item?.lms_status_text : '',
+        typeof stripTeachingAiQcNotesInJs === 'function'
+            ? stripTeachingAiQcNotesInJs(item?.qc_issue_note)
+            : item?.qc_issue_note,
     ]
         .filter(Boolean)
         .join(' ')
@@ -293,13 +391,21 @@ function renderTodayHeaderAndBadges(data) {
         } else {
             parts.push(fallbackDateTag);
         }
-        parts.push('Live chỉ tick xanh NX Zalo / NX LMS (lỗi Teaching quét ở Dashboard)');
+        parts.push(
+            isTodayLmsCheckEnabled()
+                ? 'Live chỉ tick xanh NX Zalo / NX LMS (lỗi Teaching quét ở Dashboard)'
+                : 'Chế độ chỉ kiểm tra Zalo · Tạm tắt LMS (Live chỉ tick xanh NX Zalo)',
+        );
         const completedBothCount = Number(data?.kpis?.bcnb_pending?.completed_both_count || 0);
         if (completedBothCount > 0) {
             parts.push(
-                todaySkipCompletedBcnb
-                    ? `Đã tick đủ ${completedBothCount} lớp (bỏ qua khi quét hàng loạt)`
-                    : `Đã tick đủ ${completedBothCount} lớp (đang tắt bỏ qua)`,
+                isTodayLmsCheckEnabled()
+                    ? (todaySkipCompletedBcnb
+                        ? `Đã tick đủ ${completedBothCount} lớp (bỏ qua khi quét hàng loạt)`
+                        : `Đã tick đủ ${completedBothCount} lớp (đang tắt bỏ qua)`)
+                    : (todaySkipCompletedBcnb
+                        ? `Đã tick NX Zalo ${completedBothCount} lớp (bỏ qua khi quét hàng loạt)`
+                        : `Đã tick NX Zalo ${completedBothCount} lớp (đang tắt bỏ qua)`),
             );
         }
         if (!snap.snapshot_id) {
@@ -311,9 +417,11 @@ function renderTodayHeaderAndBadges(data) {
         if (job && job.job_id) {
             const kindText = job.check_only ? 'Chỉ kiểm tra Live' : `Đồng bộ (${job.execution_mode || mode})`;
             const summary = job.bcnb_summary || {};
-            const nxText = (summary.updated_count || summary.lms_updated_count)
-                ? ` · NX Zalo: ${summary.updated_count || 0}, NX LMS: ${summary.lms_updated_count || 0}`
-                : '';
+            const nxText = isTodayLmsCheckEnabled()
+                ? ((summary.updated_count || summary.lms_updated_count)
+                    ? ` · NX Zalo: ${summary.updated_count || 0}, NX LMS: ${summary.lms_updated_count || 0}`
+                    : '')
+                : (summary.updated_count ? ` · NX Zalo: ${summary.updated_count || 0}` : '');
             parts.push(`Lần chạy gần nhất #${job.job_id} [${kindText} · ${job.status || ''}]${nxText}`);
         }
         banner.textContent = parts.join(' | ');
@@ -343,6 +451,22 @@ function renderTodayKpis(kpis) {
         'today-kpi-zalo-sub',
         `Đủ ${Number(zalo.done || 0)} · Trễ ${Number(zalo.late || 0)} · Miễn ${Number(zalo.exempt || 0)} · Thiếu ${Number(zalo.missing || 0)}`,
     );
+
+    if (!isTodayLmsCheckEnabled()) {
+        setTodayText('today-kpi-lms', '—');
+        setTodayText('today-kpi-lms-sub', 'Tạm tắt (Teaching theo dõi)');
+        setTodayText('today-kpi-spck', '—');
+        setTodayText('today-kpi-spck-sub', 'Tạm tắt (Teaching theo dõi)');
+
+        setTodayText('today-kpi-bcnb', Number(bcnb.need_nx_zalo ?? bcnb.total_pending_rows ?? 0));
+        const completedBothCount = Number(bcnb.completed_both_count || 0);
+        const bcnbSubParts = [`Chờ NX Zalo ${Number(bcnb.need_nx_zalo || 0)}`];
+        if (completedBothCount > 0) {
+            bcnbSubParts.push(`Đã tick Zalo ${completedBothCount}`);
+        }
+        setTodayText('today-kpi-bcnb-sub', bcnbSubParts.join(' · '));
+        return;
+    }
 
     setTodayText('today-kpi-lms', Number(lms.ready_for_tick || 0));
     const lmsSubParts = [];
@@ -383,12 +507,18 @@ function renderTodayKpis(kpis) {
 }
 
 function renderTodayFilterChips(items) {
+    const lmsEnabled = isTodayLmsCheckEnabled();
     for (const chip of TODAY_FILTER_CHIP_CONFIG) {
         const el = getTodayEl(chip.id);
         if (!el) continue;
         const count = items.filter(item => todayItemMatchesFilter(item, chip.key)).length;
         el.textContent = `${chip.label} (${count})`;
-        el.className = chip.key === todayActiveFilter ? TODAY_FILTER_ACTIVE_CLASS : TODAY_FILTER_IDLE_CLASS;
+        const shouldHide = !lmsEnabled && (chip.key === 'missing_lms' || chip.key === 'spck');
+        const baseClass = chip.key === todayActiveFilter ? TODAY_FILTER_ACTIVE_CLASS : TODAY_FILTER_IDLE_CLASS;
+        el.className = shouldHide ? `${baseClass} hidden` : baseClass;
+        if (el.classList) {
+            el.classList.toggle('hidden', shouldHide);
+        }
     }
 }
 
@@ -397,6 +527,13 @@ function renderTodaySpckPanel(items, kpis) {
     const cardsEl = getTodayEl('today-spck-cards');
     const summaryEl = getTodayEl('today-spck-summary');
     if (!panel || !cardsEl) return;
+
+    if (!isTodayLmsCheckEnabled()) {
+        panel.classList.add('hidden');
+        cardsEl.replaceChildren();
+        if (summaryEl) summaryEl.textContent = 'Tạm tắt';
+        return;
+    }
 
     const spckItems = items.filter(item => Boolean(item?.is_spck_session));
     if (spckItems.length === 0) {
@@ -615,54 +752,69 @@ function buildTodayTableRow(item) {
 
     // Col 6: LMS · ĐD · NX · SPCK
     const tdLms = makeTodayEl('td', 'px-4 py-3 align-top space-y-1');
-    tdLms.appendChild(
-        makeTodayEl('div', item?.lms_ready_for_tick ? 'font-bold text-emerald-800' : 'font-bold text-slate-900', item?.lms_status_text || '⏳ Chưa kiểm tra LMS'),
-    );
-    const att = item?.lms_attendance || {};
-    if (att.status) {
-        const isMissingAtt = String(att.status).toUpperCase() === 'MISSING_ATTENDANCE';
+    if (!isTodayLmsCheckEnabled()) {
+        tdLms.appendChild(makeTodayEl('div', 'text-xs font-semibold text-slate-500', '⏸ Tạm tắt (Teaching theo dõi)'));
+        const visibleIssues = getVisibleTodayItemIssues(item);
+        for (const issue of visibleIssues) {
+            const sev = String(issue?.severity || 'NOTE').toUpperCase();
+            tdLms.appendChild(
+                makeTodayEl(
+                    'div',
+                    sev === 'FAIL' ? 'text-[11px] font-bold text-rose-700' : 'text-[11px] font-semibold text-amber-800',
+                    issue?.text || '',
+                ),
+            );
+        }
+    } else {
         tdLms.appendChild(
-            makeTodayEl(
-                'div',
-                isMissingAtt ? 'text-[11px] font-bold text-rose-700' : 'text-[11px] font-semibold text-slate-700',
-                isMissingAtt
-                    ? `Điểm danh: Chưa điểm danh (${Number(att.active_student_count || att.total_count || 0)} HS đăng ký)`
-                    : `Điểm danh: ${Number(att.attended_count || 0)} đi học · ${Number(att.absent_count || 0)} nghỉ (${att.status})`,
-            ),
+            makeTodayEl('div', item?.lms_ready_for_tick ? 'font-bold text-emerald-800' : 'font-bold text-slate-900', item?.lms_status_text || '⏳ Chưa kiểm tra LMS'),
         );
-    }
-    const com = item?.lms_comments || {};
-    if (com.status) {
-        tdLms.appendChild(
-            makeTodayEl(
-                'div',
-                'text-[11px] font-semibold text-slate-700',
-                `Nhận xét LMS: ${Number(com.submitted_count || 0)} đã NX · ${Number(com.exempt_count || 0)} miễn (${com.status})`,
-            ),
-        );
-    }
-    const spckUpper = String(item?.lms_spck?.status || '').toUpperCase();
-    const isCourseExemptSpck = Boolean(item?.spck_exempt_course || !item?.requires_spck);
-    const isExemptSpck = isCourseExemptSpck || spckUpper === 'EXEMPT' || spckUpper === 'NOT_REQUIRED';
-    const spckSummary = item?.lms_spck?.summary_text || (item?.is_spck_session && isCourseExemptSpck ? '⚪ Miễn SPCK (PTB/CSB)' : '');
-    if (item?.is_spck_session && spckSummary) {
-        const spckCls = isExemptSpck
-            ? 'text-[11px] font-bold text-slate-600'
-            : (item.phase === 'ENDED' && !isTodaySpckComplete(item)
-                ? 'text-[11px] font-extrabold text-rose-700'
-                : 'text-[11px] font-extrabold text-emerald-800');
-        tdLms.appendChild(makeTodayEl('div', spckCls, spckSummary));
-    }
-    const issues = Array.isArray(item?.issues) ? item.issues : [];
-    for (const issue of issues) {
-        const sev = String(issue?.severity || 'NOTE').toUpperCase();
-        tdLms.appendChild(
-            makeTodayEl(
-                'div',
-                sev === 'FAIL' ? 'text-[11px] font-bold text-rose-700' : 'text-[11px] font-semibold text-amber-800',
-                issue?.text || '',
-            ),
-        );
+        const att = item?.lms_attendance || {};
+        if (att.status) {
+            const isMissingAtt = String(att.status).toUpperCase() === 'MISSING_ATTENDANCE';
+            tdLms.appendChild(
+                makeTodayEl(
+                    'div',
+                    isMissingAtt ? 'text-[11px] font-bold text-rose-700' : 'text-[11px] font-semibold text-slate-700',
+                    isMissingAtt
+                        ? `Điểm danh: Chưa điểm danh (${Number(att.active_student_count || att.total_count || 0)} HS đăng ký)`
+                        : `Điểm danh: ${Number(att.attended_count || 0)} đi học · ${Number(att.absent_count || 0)} nghỉ (${att.status})`,
+                ),
+            );
+        }
+        const com = item?.lms_comments || {};
+        if (com.status) {
+            tdLms.appendChild(
+                makeTodayEl(
+                    'div',
+                    'text-[11px] font-semibold text-slate-700',
+                    `Nhận xét LMS: ${Number(com.submitted_count || 0)} đã NX · ${Number(com.exempt_count || 0)} miễn (${com.status})`,
+                ),
+            );
+        }
+        const spckUpper = String(item?.lms_spck?.status || '').toUpperCase();
+        const isCourseExemptSpck = Boolean(item?.spck_exempt_course || !item?.requires_spck);
+        const isExemptSpck = isCourseExemptSpck || spckUpper === 'EXEMPT' || spckUpper === 'NOT_REQUIRED';
+        const spckSummary = item?.lms_spck?.summary_text || (item?.is_spck_session && isCourseExemptSpck ? '⚪ Miễn SPCK (PTB/CSB)' : '');
+        if (item?.is_spck_session && spckSummary) {
+            const spckCls = isExemptSpck
+                ? 'text-[11px] font-bold text-slate-600'
+                : (item.phase === 'ENDED' && !isTodaySpckComplete(item)
+                    ? 'text-[11px] font-extrabold text-rose-700'
+                    : 'text-[11px] font-extrabold text-emerald-800');
+            tdLms.appendChild(makeTodayEl('div', spckCls, spckSummary));
+        }
+        const issues = Array.isArray(item?.issues) ? item.issues : [];
+        for (const issue of issues) {
+            const sev = String(issue?.severity || 'NOTE').toUpperCase();
+            tdLms.appendChild(
+                makeTodayEl(
+                    'div',
+                    sev === 'FAIL' ? 'text-[11px] font-bold text-rose-700' : 'text-[11px] font-semibold text-amber-800',
+                    issue?.text || '',
+                ),
+            );
+        }
     }
     tr.appendChild(tdLms);
 
@@ -673,14 +825,18 @@ function buildTodayTableRow(item) {
             makeTodayEl(
                 'div',
                 'inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-400 text-[10px] font-extrabold',
-                '✅ Đã tick đủ BCNB',
+                isTodayLmsCheckEnabled() ? '✅ Đã tick đủ BCNB' : '✅ Đã tick NX Zalo',
             ),
         );
     }
     tdOps.appendChild(makeTodayEl('div', 'text-[11px] font-bold text-slate-800', `NX Zalo: ${formatTodayBcnbTickText(item?.nx_zalo_checked)}`));
-    tdOps.appendChild(makeTodayEl('div', 'text-[11px] font-bold text-slate-800', `NX LMS: ${formatTodayBcnbTickText(item?.nx_lms_checked)}`));
-    if (item?.phase === 'ENDED' && !item?.lms_ready_for_tick && item?.lms_ready_reason) {
-        tdOps.appendChild(makeTodayEl('div', 'text-[10px] font-semibold text-amber-800', item.lms_ready_reason));
+    if (isTodayLmsCheckEnabled()) {
+        tdOps.appendChild(makeTodayEl('div', 'text-[11px] font-bold text-slate-800', `NX LMS: ${formatTodayBcnbTickText(item?.nx_lms_checked)}`));
+        if (item?.phase === 'ENDED' && !item?.lms_ready_for_tick && item?.lms_ready_reason) {
+            tdOps.appendChild(makeTodayEl('div', 'text-[10px] font-semibold text-amber-800', item.lms_ready_reason));
+        }
+    } else {
+        tdOps.appendChild(makeTodayEl('div', 'text-[11px] font-semibold text-slate-500', 'NX LMS: ⏸ Tạm tắt'));
     }
 
     const btnGroup = makeTodayEl('div', 'flex flex-wrap items-center justify-center gap-1 pt-1');
@@ -699,7 +855,9 @@ function buildTodayTableRow(item) {
         'Quét & Tick xanh',
     );
     rowSyncBtn.type = 'button';
-    rowSyncBtn.title = 'Chỉ quét Live & tick xanh NX Zalo / NX LMS cho lớp này (không ghi lỗi Teaching)';
+    rowSyncBtn.title = isTodayLmsCheckEnabled()
+        ? 'Chỉ quét Live & tick xanh NX Zalo / NX LMS cho lớp này (không ghi lỗi Teaching)'
+        : 'Chỉ quét Live & tick xanh NX Zalo cho lớp này (tạm tắt LMS theo Phương án A)';
     rowSyncBtn.disabled = !eligible;
     rowSyncBtn.onclick = () => triggerSingleTodayRowSync(targetKey, false);
 
@@ -831,6 +989,9 @@ async function loadTodayOverview(options = {}) {
         if (reqSeq !== todayOverviewRequestSeq) return null;
 
         const resolvedScope = data?.scope === 'date' || data?.scope === 'current_week' ? data.scope : reqScope;
+        if (typeof data?.lms_check_enabled === 'boolean') {
+            todayLmsCheckEnabled = data.lms_check_enabled;
+        }
         todayActiveScope = resolvedScope;
         todayOverviewData = data;
         todayAllItems = Array.isArray(data.items) ? data.items : [];
@@ -847,6 +1008,7 @@ async function loadTodayOverview(options = {}) {
             dateInput.value = data.target_date_iso || '';
         }
 
+        syncTodayLmsModeUi();
         syncTodayScopeUi(data, resolvedScope);
         renderTodayHeaderAndBadges(data);
         renderTodayKpis(data.kpis || {});
@@ -967,10 +1129,15 @@ async function executeTodaySyncRequest(options = {}) {
         const scopeDesc = reqScope === 'current_week'
             ? (todayOverviewData?.scope_label || 'Tuần thực tế')
             : `Ngày ${targetDateIso || 'hôm nay'}`;
-        const skipNote = skipCompleted ? ' (bỏ qua lớp đã tick đủ BCNB)' : '';
+        const skipNote = skipCompleted
+            ? (isTodayLmsCheckEnabled() ? ' (bỏ qua lớp đã tick đủ BCNB)' : ' (bỏ qua lớp đã tick NX Zalo)')
+            : '';
+        const modeNote = isTodayLmsCheckEnabled()
+            ? 'Live chỉ tick xanh NX Zalo / NX LMS, không ghi chú lỗi Teaching (dùng Dashboard để quét lỗi toàn phần).'
+            : 'Live chỉ tick xanh NX Zalo (tạm tắt LMS theo Phương án A), không ghi chú lỗi Teaching.';
         const prodWarning = selectedKeys && selectedKeys.length > 0
-            ? `Bạn sắp chạy QUÉT LIVE & TICK XANH BCNB (PRODUCTION) cho ${selectedKeys.length} lớp đã chọn (${scopeDesc}).\nLưu ý: Live chỉ tick xanh NX Zalo / NX LMS, không ghi chú lỗi Teaching (dùng Dashboard để quét lỗi toàn phần). Xác nhận tiếp tục?`
-            : `Bạn sắp chạy QUÉT LIVE & TICK XANH BCNB (PRODUCTION) cho ${scopeDesc}${skipNote}.\nLưu ý: Live chỉ tick xanh NX Zalo / NX LMS, không ghi chú lỗi Teaching (dùng Dashboard để quét lỗi toàn phần). Xác nhận tiếp tục?`;
+            ? `Bạn sắp chạy QUÉT LIVE & TICK XANH BCNB (PRODUCTION) cho ${selectedKeys.length} lớp đã chọn (${scopeDesc}).\nLưu ý: ${modeNote} Xác nhận tiếp tục?`
+            : `Bạn sắp chạy QUÉT LIVE & TICK XANH BCNB (PRODUCTION) cho ${scopeDesc}${skipNote}.\nLưu ý: ${modeNote} Xác nhận tiếp tục?`;
         if (confirmFn && !confirmFn(prodWarning)) {
             return null;
         }
@@ -981,7 +1148,7 @@ async function executeTodaySyncRequest(options = {}) {
         scope: reqScope,
         skip_completed_bcnb: skipCompleted,
         check_only: checkOnly,
-        tick_lms: !checkOnly,
+        tick_lms: isTodayLmsCheckEnabled() ? !checkOnly : false,
         refresh_discovery_if_stale: true,
         confirm_yellow: confirmYellow,
     };
@@ -1063,6 +1230,9 @@ function collectTodayMissingReasons(item) {
     if (isTodayItemMissingZalo(item)) {
         reasons.push(item?.missing_zalo_group ? 'Thiếu nhóm Zalo' : (item?.zalo_status_label || 'Thiếu báo cáo Zalo'));
     }
+    if (!isTodayLmsCheckEnabled()) {
+        return reasons;
+    }
     const attStatus = String(item?.lms_attendance?.status || '').toUpperCase();
     const comStatus = String(item?.lms_comments?.status || '').toUpperCase();
     if (attStatus === 'MISSING_ATTENDANCE' || comStatus === 'MISSING_ATTENDANCE') {
@@ -1095,7 +1265,11 @@ async function copyTodayReminders() {
     }
 
     if (byTeacher.size === 0) {
-        alert('Không có lớp nào thiếu Zalo, LMS hoặc SPCK để nhắc giáo viên.');
+        alert(
+            isTodayLmsCheckEnabled()
+                ? 'Không có lớp nào thiếu Zalo, LMS hoặc SPCK để nhắc giáo viên.'
+                : 'Không có lớp nào thiếu báo cáo Zalo để nhắc giáo viên.',
+        );
         return;
     }
 
@@ -1126,4 +1300,8 @@ async function copyTodayReminders() {
     } catch (_err) {
         alert('Không thể truy cập clipboard tự động.');
     }
+}
+
+if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+    syncTodayLmsModeUi();
 }

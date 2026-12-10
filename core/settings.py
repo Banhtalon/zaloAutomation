@@ -72,6 +72,7 @@ class AppSettings:
     teacher_ops_auto_sync_enabled: bool = False
     teacher_ops_auto_sync_times: tuple[str, ...] = ("08:00", "20:30")
     teacher_ops_score_sync_min_session: int = 7
+    zalo_lms_check_enabled: bool = False
 
     def __post_init__(self):
         if not self.database_path or not self.upload_root or not self.log_dir:
@@ -219,6 +220,7 @@ class AppSettings:
             teacher_ops_auto_sync_enabled=Config.TEACHER_OPS_AUTO_SYNC_ENABLED,
             teacher_ops_auto_sync_times=Config.TEACHER_OPS_AUTO_SYNC_TIMES,
             teacher_ops_score_sync_min_session=Config.TEACHER_OPS_SCORE_SYNC_MIN_SESSION,
+            zalo_lms_check_enabled=Config.ZALO_LMS_CHECK_ENABLED,
         )
 
     def with_overrides(self, **values) -> "AppSettings":

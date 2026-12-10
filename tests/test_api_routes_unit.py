@@ -793,7 +793,7 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
         container.group_repo.snapshot = None
         self.assertEqual(
             await get_zalo_scan_plan(container),
-            {"available": False, "plan": None},
+            {"available": False, "plan": None, "lms_check_enabled": False},
         )
 
     async def test_group_routes_fail_closed_when_repository_read_fails(self):
@@ -815,6 +815,7 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_bcnb_production_mode_unlocks_zalo_and_lms_execution(self):
         container = FakeContainer()
         container.settings.bcnb_dry_run = False
+        container.settings.zalo_lms_check_enabled = True
 
         scan = await run_scan(container)
         analysis = await api_lms_analyze(
@@ -1082,6 +1083,7 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lms_routes_cover_analysis_confirmation_and_plan_drift(self):
         container = FakeContainer()
+        container.settings.zalo_lms_check_enabled = True
         web_result = await api_lms_analyze(None, container)
         self.assertEqual(web_result["job_id"], 41)
         self.assertEqual(web_result["dry_run"], True)
@@ -1129,6 +1131,7 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lms_confirmation_error_code_is_preserved(self):
         container = FakeContainer()
+        container.settings.zalo_lms_check_enabled = True
         container.lms_repo = FakeLmsRepo(
             error=ConfirmationError(
                 "mode changed",
@@ -1730,7 +1733,10 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await db.commit()
 
-                container = SimpleNamespace(report_repo=ReportRepository())
+                container = SimpleNamespace(
+                    report_repo=ReportRepository(),
+                    settings=SimpleNamespace(zalo_lms_check_enabled=True),
+                )
 
                 # 1. Aggregated summary for W42/2026 merges Job 1 + Job 2 + LMS
                 summary = await get_weekly_summary(
@@ -2201,6 +2207,7 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
                     smtp_password="",
                     smtp_from="",
                     smtp_use_tls=True,
+                    zalo_lms_check_enabled=True,
                 )
                 email_trial_resp = await send_failed_csv_email_report(
                     week=42,
@@ -2238,6 +2245,7 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
                     smtp_password="app-password-placeholder",
                     smtp_from="sender@mindx.net.vn",
                     smtp_use_tls=True,
+                    zalo_lms_check_enabled=True,
                 )
                 import ssl
 
@@ -3587,6 +3595,7 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
                         smtp_password="",
                         smtp_from="",
                         smtp_use_tls=True,
+                        zalo_lms_check_enabled=True,
                     ),
                 )
 
@@ -3816,6 +3825,7 @@ class ApiRoutesUnitTests(unittest.IsolatedAsyncioTestCase):
                     smtp_password="app-password-placeholder",
                     smtp_from="sender@mindx.net.vn",
                     smtp_use_tls=True,
+                    zalo_lms_check_enabled=True,
                 )
 
                 class AmbiguousSmtpClient:
