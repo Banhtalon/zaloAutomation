@@ -35,10 +35,6 @@ with tempfile.TemporaryDirectory() as temp_dir:
             "zalo-review-queue-items",
             "paste-area",
             "groups-table-body",
-            "btn-today",
-            "tab-today",
-            "today-results-table",
-            "today-spck-panel",
             "full-log-terminal",
             "lmsModal",
             "image-modal",
@@ -51,7 +47,6 @@ with tempfile.TemporaryDirectory() as temp_dir:
             "/static/js/jobs.js",
             "/static/js/googleform.js",
             "/static/js/lms.js",
-            "/static/js/today.js",
         ):
             if client.get(asset).status_code != 200:
                 raise SystemExit(f"dashboard-asset-missing={asset}")
@@ -73,6 +68,10 @@ with tempfile.TemporaryDirectory() as temp_dir:
         ).status_code != 403:
             raise SystemExit("cross-site-write-protection-failed")
         paths = client.get("/openapi.json").json().get("paths", {})
+        removed_routes = {"/api/today/overview", "/api/today/sync"}
+        unexpected_removed = sorted(removed_routes & set(paths))
+        if unexpected_removed:
+            raise SystemExit(f"removed-today-routes-still-present={unexpected_removed}")
         required = {
             "/": {"get"},
             "/auto-discover": {"post"},
@@ -99,8 +98,6 @@ with tempfile.TemporaryDirectory() as temp_dir:
             "/api/auth/me": {"get"},
             "/api/auth/logout": {"post"},
             "/api/evidence/{job_id}/{filename}": {"get"},
-            "/api/today/overview": {"get"},
-            "/api/today/sync": {"post"},
             "/api/workflow/status": {"get"},
             "/api/workflow/plan-and-lms": {"post"},
             "/api/workflow/smart-scan": {"post"},

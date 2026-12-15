@@ -199,15 +199,6 @@ class JobDispatcher:
                 mode_from_job(job),
                 **lms_kwargs,
             )
-        elif job_type == "TODAY_REALTIME_SYNC":
-            from services.today_ops_service import run_today_realtime_sync
-
-            await run_today_realtime_sync(
-                job_id,
-                payload,
-                mode_from_job(job),
-                runtime=self.worker_runtime,
-            )
         elif job_type == "TEACHER_OPS_SYNC":
             from services.teacher_ops_service import run_teacher_ops_sync
 
@@ -397,6 +388,10 @@ class JobDispatcher:
         source = await self.job_repo.get_job_record(source_job_id)
         if not source:
             raise JobNotFoundError("Không tìm thấy job.")
+        if str(source.get("job_type") or "").strip().upper() == "TODAY_REALTIME_SYNC":
+            raise JobStateError(
+                "Tính năng Lớp Hôm Nay (Live) đã được gỡ bỏ; không thể chạy lại job TODAY_REALTIME_SYNC."
+            )
         if source["status"] not in TERMINAL_STATUSES:
             raise JobStateError("Chỉ retry job đã kết thúc.")
         if not source["retryable"]:

@@ -43,7 +43,6 @@ required_files = {
     "static/js/googleform.js",
     "static/js/lms.js",
     "static/js/modals.js",
-    "static/js/today.js",
     "static/js/teachers.js",
     "tests/check_template_js.js",
     "requirements-dev.txt",
@@ -72,7 +71,6 @@ partial_names = [
     "sidebar.html",
     "header.html",
     "dashboard.html",
-    "today.html",
     "teachers.html",
     "googleform.html",
     "groups.html",
@@ -123,7 +121,6 @@ invariants = {
     and 'aria-label="Đóng ảnh báo cáo"' in template_source
     and 'aria-label="Làm mới danh sách lớp tạm ẩn"' in template_source
     and 'aria-label="Làm mới lịch sử nộp Form"' in template_source
-    and 'aria-label="Làm mới dữ liệu Lớp Hôm Nay"' in template_source
     and 'aria-label="Đóng hộp thoại gửi mail nhắc giáo viên"' in template_source
     and 'aria-label="Đóng hộp thoại gửi báo cáo GV cho Quản lý"' in template_source,
     "fixed-safe-area": template_source.count("safe-area-modal") >= 2

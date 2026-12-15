@@ -30,7 +30,6 @@ from api.lms_routes import (
     api_lms_confirm,
     api_lms_legacy_analyze,
 )
-from api.today_routes import sync_today_sessions
 from api.workflow_routes import get_workflow_status, start_plan_and_lms_workflow
 from api.zalo_routes import (
     admit_zalo_scan_job,
@@ -49,16 +48,10 @@ from repositories.group_repository import GroupRepository
 from repositories.job_repository import JobRepository
 from repositories.lms_repository import LmsRepository
 from repositories.report_repository import ReportRepository
-from repositories.zalo_batch_repository import ZaloBatchRepository
 from services.external_gateways import ExternalGateways
 from services.lms_quality_service import _resolve_active_lms_ai_reviewer
 from services.report_status import LMS_CHECK_DISABLED_STATUS
 from services.runtime import WorkerRuntime
-from services.today_ops_service import (
-    _normalize_row_issues,
-    build_today_overview,
-    run_today_realtime_sync,
-)
 from services.weekly_workflow_service import (
     WORKFLOW_LMS_DISABLED_SKIP_DETAIL,
     WeeklyWorkflowCoordinator,
@@ -343,40 +336,38 @@ class ZaloOnlyOptionAConfigAndGuardsTests(unittest.IsolatedAsyncioTestCase):
     async def test_job_routes_strip_teaching_ai_qc_pii_fix_is_failed_and_block_lms_retry(
         self,
     ) -> None:
-        raw_item = {
-            "group": "VT-DONE01",
-            "class_code": "VT-DONE01",
-            "lesson": "5",
-            "status": "✅ Đã nộp – Có minh chứng",
-            "evidence_state": "SUBMITTED_VERIFIED",
-            "nx_zalo_checked": True,
-            "nx_lms_checked": False,
-            "lms_attendance": {"status": "MISSING_ATTENDANCE"},
-            "qc_issue_note": f"{TEACHING_AI_QC_NOTE} | [Zalo] Sai ngày (05/12)",
-            "planned_qc_issue_note": TEACHING_AI_QC_NOTE,
-            "scan_target": {
-                "week": 49,
-                "year": 2026,
+        def _make_raw_item() -> dict:
+            return {
+                "group": "VT-DONE01",
                 "class_code": "VT-DONE01",
                 "lesson": "5",
-                "class_date_iso": "2026-12-06",
-                "qc_issue_note": TEACHING_AI_QC_NOTE,
-            },
-        }
-        stored_job = {
-            "id": 901,
-            "job_type": "ZALO_SCAN",
-            "status": "SUCCESS",
-            "mutates_external": False,
-            "results": json.dumps(
-                {
-                    "items": [raw_item],
-                    "today_items": [dict(raw_item)],
-                    "updated_item": dict(raw_item),
+                "status": "✅ Đã nộp – Có minh chứng",
+                "evidence_state": "SUBMITTED_VERIFIED",
+                "nx_zalo_checked": True,
+                "nx_lms_checked": False,
+                "lms_attendance": {"status": "MISSING_ATTENDANCE"},
+                "qc_issue_note": f"{TEACHING_AI_QC_NOTE} | [Zalo] Sai ngày (05/12)",
+                "planned_qc_issue_note": TEACHING_AI_QC_NOTE,
+                "issue_description": f"{TEACHING_AI_QC_NOTE} | [Zalo] Sai ngày (05/12)",
+                "scan_target": {
+                    "week": 49,
+                    "year": 2026,
+                    "class_code": "VT-DONE01",
+                    "lesson": "5",
+                    "class_date_iso": "2026-12-06",
+                    "qc_issue_note": TEACHING_AI_QC_NOTE,
+                    "planned_qc_issue_note": TEACHING_AI_QC_NOTE,
+                    "issue_description": TEACHING_AI_QC_NOTE,
                 },
-                ensure_ascii=False,
-            ),
-        }
+            }
+
+        def _make_results_dict() -> dict:
+            return {
+                "items": [_make_raw_item()],
+                "today_items": [_make_raw_item()],
+                "updated_item": _make_raw_item(),
+            }
+
         stored_targets = [
             {
                 "id": 11,
@@ -386,54 +377,148 @@ class ZaloOnlyOptionAConfigAndGuardsTests(unittest.IsolatedAsyncioTestCase):
                 "scan_status": "VERIFIED",
                 "write_status": "VERIFIED",
                 "qc_issue_note": TEACHING_AI_QC_NOTE,
-                "result": dict(raw_item),
+                "result": _make_raw_item(),
             }
         ]
 
-        container = SimpleNamespace(
+        # 1. Verify ALL 4 combinations (JSON string vs parsed dict x zalo_lms_check_enabled False vs True)
+        #    on ALL 3 endpoints (get_job_status, get_latest_job, get_latest_active_job),
+        #    including historical TODAY_REALTIME_SYNC today_items & scan_target, without mutating stored data!
+        for results_as_json_str in (True, False):
+            for lms_enabled in (False, True):
+                raw_results_obj = _make_results_dict()
+                stored_job = {
+                    "id": 901,
+                    "job_type": "TODAY_REALTIME_SYNC" if not results_as_json_str else "ZALO_SCAN",
+                    "status": "SUCCESS",
+                    "mutates_external": False,
+                    "results": (
+                        json.dumps(raw_results_obj, ensure_ascii=False)
+                        if results_as_json_str
+                        else raw_results_obj
+                    ),
+                }
+                container = SimpleNamespace(
+                    settings=SimpleNamespace(
+                        bcnb_dry_run=True,
+                        zalo_lms_check_enabled=lms_enabled,
+                        zalo_scan_concurrency=2,
+                    ),
+                    job_repo=SimpleNamespace(
+                        get_job=AsyncMock(return_value=stored_job),
+                        get_latest_job=AsyncMock(return_value=stored_job),
+                        get_job_record=AsyncMock(
+                            return_value={"request_payload": {"execution_mode": "dry-run"}}
+                        ),
+                    ),
+                    zalo_batch_repo=SimpleNamespace(
+                        list_for_job=AsyncMock(return_value=stored_targets),
+                        summary=AsyncMock(
+                            return_value={"total": 1, "scan": {"VERIFIED": 1}, "write": {"VERIFIED": 1}}
+                        ),
+                    ),
+                    dispatcher=SimpleNamespace(retry_job=AsyncMock(return_value=999)),
+                )
+
+                for endpoint_name, resp in (
+                    ("get_job_status", await get_job_status(901, container)),
+                    ("get_latest_job", await get_latest_job(container)),
+                    ("get_latest_active_job", await get_latest_active_job(container)),
+                ):
+                    combo = (
+                        f"endpoint={endpoint_name} json_str={results_as_json_str} "
+                        f"lms_enabled={lms_enabled}"
+                    )
+                    assert resp is not None
+                    dumped = json.dumps(resp, ensure_ascii=False)
+                    self.assertNotIn("Nguyen Van A", dumped, msg=combo)
+                    self.assertNotIn("Tran Thi B", dumped, msg=combo)
+                    self.assertNotIn("Nhận xét Đánh giá chung", dumped, msg=combo)
+                    self.assertNotIn("Chính tả Summary", dumped, msg=combo)
+
+                    parsed = (
+                        json.loads(resp["results"])
+                        if results_as_json_str
+                        else resp["results"]
+                    )
+                    if results_as_json_str:
+                        self.assertIsInstance(resp["results"], str, msg=combo)
+                    else:
+                        self.assertIsInstance(resp["results"], dict, msg=combo)
+
+                    for bucket in (
+                        parsed["items"][0],
+                        parsed["today_items"][0],
+                        parsed["updated_item"],
+                    ):
+                        self.assertEqual(
+                            bucket["qc_issue_note"],
+                            "[Zalo] Sai ngày (05/12)",
+                            msg=combo,
+                        )
+                        self.assertEqual(bucket["planned_qc_issue_note"], "", msg=combo)
+                        self.assertEqual(
+                            bucket["issue_description"],
+                            "[Zalo] Sai ngày (05/12)",
+                            msg=combo,
+                        )
+                        self.assertEqual(bucket["scan_target"]["qc_issue_note"], "", msg=combo)
+                        self.assertEqual(
+                            bucket["scan_target"]["planned_qc_issue_note"], "", msg=combo
+                        )
+                        self.assertEqual(
+                            bucket["scan_target"]["issue_description"], "", msg=combo
+                        )
+                        if lms_enabled:
+                            self.assertTrue(bucket["is_failed"], msg=combo)
+                            self.assertNotEqual(
+                                bucket["lms_status"],
+                                LMS_CHECK_DISABLED_STATUS,
+                                msg=combo,
+                            )
+                        else:
+                            self.assertFalse(bucket["is_failed"], msg=combo)
+                            self.assertEqual(
+                                bucket["lms_status"],
+                                LMS_CHECK_DISABLED_STATUS,
+                                msg=combo,
+                            )
+                            self.assertTrue(bucket["lms_check_disabled"], msg=combo)
+
+                # Original stored_job payload (both JSON string and nested dict) was NOT mutated!
+                if results_as_json_str:
+                    self.assertIn("Nguyen Van A", stored_job["results"])
+                    self.assertIn("Tran Thi B", stored_job["results"])
+                else:
+                    self.assertIn("Nguyen Van A", raw_results_obj["today_items"][0]["qc_issue_note"])
+                    self.assertIn(
+                        "Nguyen Van A",
+                        raw_results_obj["today_items"][0]["scan_target"]["qc_issue_note"],
+                    )
+                    self.assertIn("Tran Thi B", raw_results_obj["items"][0]["planned_qc_issue_note"])
+
+        # 2. GET /api/jobs/{id}/targets strips PII & sets Zalo-only is_failed=False + paused LMS status
+        targets_container = SimpleNamespace(
             settings=SimpleNamespace(
                 bcnb_dry_run=True,
                 zalo_lms_check_enabled=False,
                 zalo_scan_concurrency=2,
             ),
             job_repo=SimpleNamespace(
-                get_job=AsyncMock(return_value=stored_job),
-                get_latest_job=AsyncMock(return_value=stored_job),
-                get_job_record=AsyncMock(return_value={"request_payload": {"execution_mode": "dry-run"}}),
+                get_job=AsyncMock(return_value={"id": 901, "job_type": "ZALO_SCAN", "status": "SUCCESS"}),
+                get_job_record=AsyncMock(
+                    return_value={"request_payload": {"execution_mode": "dry-run"}}
+                ),
             ),
             zalo_batch_repo=SimpleNamespace(
                 list_for_job=AsyncMock(return_value=stored_targets),
-                summary=AsyncMock(return_value={"total": 1, "scan": {"VERIFIED": 1}, "write": {"VERIFIED": 1}}),
+                summary=AsyncMock(
+                    return_value={"total": 1, "scan": {"VERIFIED": 1}, "write": {"VERIFIED": 1}}
+                ),
             ),
             dispatcher=SimpleNamespace(retry_job=AsyncMock(return_value=999)),
         )
-
-        # 1. GET /api/jobs/{id}, /latest, /active/latest strip PII & classify DONE Zalo as not failed
-        for resp in (
-            await get_job_status(901, container),
-            await get_latest_job(container),
-            await get_latest_active_job(container),
-        ):
-            assert resp is not None
-            dumped = json.dumps(resp, ensure_ascii=False)
-            self.assertNotIn("Nguyen Van A", dumped)
-            self.assertNotIn("Tran Thi B", dumped)
-            self.assertNotIn("Nhận xét Đánh giá chung", dumped)
-            self.assertNotIn("Chính tả Summary", dumped)
-            parsed = json.loads(resp["results"])
-            for bucket in (parsed["items"][0], parsed["today_items"][0], parsed["updated_item"]):
-                self.assertEqual(bucket["qc_issue_note"], "[Zalo] Sai ngày (05/12)")
-                self.assertEqual(bucket["planned_qc_issue_note"], "")
-                self.assertEqual(bucket["scan_target"]["qc_issue_note"], "")
-                self.assertFalse(bucket["is_failed"])
-                self.assertEqual(bucket["lms_status"], LMS_CHECK_DISABLED_STATUS)
-                self.assertTrue(bucket["lms_check_disabled"])
-
-        # Original stored_job string was NOT mutated in place!
-        self.assertIn("Nguyen Van A", stored_job["results"])
-
-        # 2. GET /api/jobs/{id}/targets strips PII & sets Zalo-only is_failed=False + paused LMS status
-        targets_resp = await get_job_targets(901, container)
+        targets_resp = await get_job_targets(901, targets_container)
         targets_dump = json.dumps(targets_resp, ensure_ascii=False)
         self.assertNotIn("Nguyen Van A", targets_dump)
         self.assertNotIn("Tran Thi B", targets_dump)
@@ -447,62 +532,66 @@ class ZaloOnlyOptionAConfigAndGuardsTests(unittest.IsolatedAsyncioTestCase):
         # Stored target dict was NOT mutated!
         self.assertIn("Nguyen Van A", stored_targets[0]["qc_issue_note"])
 
-        # 3. When zalo_lms_check_enabled=True, LMS MISSING_ATTENDANCE fails row, while PII is STILL stripped!
-        container.settings.zalo_lms_check_enabled = True
-        enabled_job = await get_job_status(901, container)
-        assert enabled_job is not None
-        self.assertNotIn("Nguyen Van A", json.dumps(enabled_job, ensure_ascii=False))
-        enabled_item = json.loads(enabled_job["results"])["items"][0]
-        self.assertTrue(enabled_item["is_failed"])
-        self.assertNotEqual(enabled_item["lms_status"], LMS_CHECK_DISABLED_STATUS)
-
-        # 4. POST /api/jobs/{id}/retry blocks LMS_ANALYSIS & LMS_AUTOMATION with 409 when disabled
-        container.settings.zalo_lms_check_enabled = False
+        # 3. POST /api/jobs/{id}/retry blocks LMS_ANALYSIS & LMS_AUTOMATION with 409 when disabled
+        targets_container.settings.zalo_lms_check_enabled = False
         for blocked_type in ("LMS_ANALYSIS", "LMS_AUTOMATION"):
-            container.job_repo.get_job = AsyncMock(
+            targets_container.job_repo.get_job = AsyncMock(
                 return_value={"id": 55, "job_type": blocked_type, "status": "FAILED"}
             )
-            container.dispatcher.retry_job.reset_mock()
+            targets_container.dispatcher.retry_job.reset_mock()
             with self.assertRaises(HTTPException) as err_retry:
-                await retry_terminal_job(55, container)
+                await retry_terminal_job(55, targets_container)
             self.assertEqual(err_retry.exception.status_code, 409)
             self.assertEqual(err_retry.exception.detail["code"], "LMS_CHECK_DISABLED")
-            container.dispatcher.retry_job.assert_not_awaited()
+            targets_container.dispatcher.retry_job.assert_not_awaited()
 
         # Retrying a ZALO_SCAN job STILL succeeds when disabled
-        container.job_repo.get_job = AsyncMock(
+        targets_container.job_repo.get_job = AsyncMock(
             return_value={"id": 56, "job_type": "ZALO_SCAN", "status": "FAILED"}
         )
-        retry_ok = await retry_terminal_job(56, container)
+        retry_ok = await retry_terminal_job(56, targets_container)
         self.assertEqual(retry_ok["job_id"], 999)
 
         # Re-enabling ZALO_LMS_CHECK_ENABLED allows retrying LMS_ANALYSIS again
-        container.settings.zalo_lms_check_enabled = True
-        container.job_repo.get_job = AsyncMock(
+        targets_container.settings.zalo_lms_check_enabled = True
+        targets_container.job_repo.get_job = AsyncMock(
             return_value={"id": 55, "job_type": "LMS_ANALYSIS", "status": "FAILED"}
         )
-        retry_lms_ok = await retry_terminal_job(55, container)
+        retry_lms_ok = await retry_terminal_job(55, targets_container)
         self.assertEqual(retry_lms_ok["job_id"], 999)
 
-    def test_today_normalize_row_issues_drops_structured_lms_codes_when_disabled(self) -> None:
-        row = {
-            "quality_issues": [
-                {"code": "LMS_QUALITY_FAIL", "text": "Thiếu nhận xét 2/5 HS", "severity": "FAIL"},
-                {"code": "LMS_SPCK_MISSING", "text": "Chưa nộp bài cuối khóa", "severity": "FAIL"},
-                {"code": "ZALO_REPORT_WRONG_DATE", "text": "[Zalo] Sai ngày (05/12)", "severity": "NOTE"},
-            ],
-            "lms_quality_issues": [
-                {"code": "LMS_SUMMARY_NOTE", "text": "Chưa ghi nội dung bài", "severity": "NOTE"},
-            ],
-            "zalo_content_issues": [],
-        }
-        zalo_only = _normalize_row_issues(row, include_lms=False)
-        self.assertEqual(len(zalo_only), 1)
-        self.assertEqual(zalo_only[0]["code"], "ZALO_REPORT_WRONG_DATE")
-        self.assertEqual(zalo_only[0]["text"], "[Zalo] Sai ngày (05/12)")
-
-        with_lms = _normalize_row_issues(row, include_lms=True)
-        self.assertEqual(len(with_lms), 4)
+    async def test_retry_terminal_job_blocks_removed_today_realtime_sync_409_feature_removed(
+        self,
+    ) -> None:
+        for lms_enabled in (False, True):
+            dispatcher = SimpleNamespace(retry_job=AsyncMock(return_value=999))
+            container = SimpleNamespace(
+                settings=SimpleNamespace(zalo_lms_check_enabled=lms_enabled),
+                job_repo=SimpleNamespace(
+                    get_job=AsyncMock(
+                        return_value={
+                            "id": 77,
+                            "job_type": "TODAY_REALTIME_SYNC",
+                            "status": "FAILED",
+                            "retryable": False,
+                        }
+                    )
+                ),
+                dispatcher=dispatcher,
+            )
+            with self.assertRaises(HTTPException) as err_removed:
+                await retry_terminal_job(77, container)
+            self.assertEqual(
+                err_removed.exception.status_code,
+                409,
+                msg=f"lms_enabled={lms_enabled}",
+            )
+            self.assertEqual(
+                err_removed.exception.detail["code"],
+                "FEATURE_REMOVED",
+                msg=f"lms_enabled={lms_enabled}",
+            )
+            dispatcher.retry_job.assert_not_awaited()
 
 
 class ZaloOnlyOptionAWorkflowTests(unittest.IsolatedAsyncioTestCase):
@@ -1076,378 +1165,6 @@ class ZaloOnlyOptionAScanAndBcnbTests(unittest.IsolatedAsyncioTestCase):
                 for x in (scanned.get("quality_issues") or [])
             )
         )
-
-
-class ZaloOnlyOptionATodayOpsTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.db_path = os.path.join(self.temp_dir.name, "today_option_a.db")
-        self.evidence_root = os.path.join(self.temp_dir.name, "evidence")
-        os.makedirs(self.evidence_root, exist_ok=True)
-        self.db_ctx = database.database_context(self.db_path)
-        self.db_ctx.__enter__()
-        database.init_db(self.db_path)
-        self.job_repo = JobRepository()
-        self.group_repo = GroupRepository()
-        self.audit_repo = AuditRepository()
-        self.evidence_repo = EvidenceRepository()
-        self.batch_repo = ZaloBatchRepository()
-
-    async def asyncTearDown(self) -> None:
-        self.db_ctx.__exit__(None, None, None)
-        self.temp_dir.cleanup()
-
-    async def test_today_sync_route_forces_tick_lms_false_and_zalo_only_copy(self) -> None:
-        created: list[dict] = []
-
-        async def _create_job(job_type, payload, **kwargs):
-            created.append({"job_type": job_type, "payload": payload, **kwargs})
-            return 777
-
-        container = SimpleNamespace(
-            settings=SimpleNamespace(
-                bcnb_dry_run=True,
-                zalo_lms_check_enabled=False,
-                zalo_plan_max_age_minutes=30,
-            ),
-            job_repo=SimpleNamespace(create_job=_create_job),
-            dispatcher=SimpleNamespace(schedule_job=MagicMock()),
-        )
-        with patch(
-            "api.today_routes.assess_zalo_scan_preflight",
-            AsyncMock(return_value={"status": "GREEN", "checks": []}),
-        ):
-            resp = await sync_today_sessions(
-                container=container,
-                target_date_iso="2026-12-07",
-                scope="current_week",
-                check_only=False,
-                tick_lms=True,  # Must be forced to False!
-            )
-
-        self.assertIs(resp["lms_check_enabled"], False)
-        self.assertIs(resp["tick_lms"], False)
-        self.assertNotIn("LMS", resp["message"])
-        self.assertIn("Zalo", resp["message"])
-        self.assertIs(created[0]["payload"]["lms_check_enabled"], False)
-        self.assertIs(created[0]["payload"]["tick_lms"], False)
-
-    async def test_today_overview_and_realtime_sync_zalo_only_end_to_end(self) -> None:
-        snap = {
-            "version": 4,
-            "reliable": True,
-            "discovered_groups": [
-                {"TenNhom": "MindX - VT-DONEZALO (08:00-10:00)", "MaLop": "VT-DONEZALO", "CohortKey": "K1"},
-                {"TenNhom": "MindX - VT-ENDED02 (08:00-10:00)", "MaLop": "VT-ENDED02", "CohortKey": "K2"},
-                {"TenNhom": "MindX - VT-UPCOMING03 (19:00-21:00)", "MaLop": "VT-UPCOMING03", "CohortKey": "K3"},
-            ],
-            "source_group_names": [
-                "MindX - VT-DONEZALO (08:00-10:00)",
-                "MindX - VT-ENDED02 (08:00-10:00)",
-                "MindX - VT-UPCOMING03 (19:00-21:00)",
-            ],
-            "expected_count": 3,
-            "bcnb_week_plan": {
-                "latest_week": {"week": 50, "year": 2026},
-                "required_week": {"week": 49, "year": 2026},
-                "selected_weeks": [{"week": 49, "year": 2026}, {"week": 50, "year": 2026}],
-                "required_data": [],
-                "latest_data": [
-                    {
-                        "ma_lop": "VT-DONEZALO",
-                        "buoi_so": "12",
-                        "ngay_hoc": "07/12/2026",
-                        "ngay_hoc_iso": "2026-12-07",
-                        "giao_vien": "GV 1",
-                        "khoi": "Coding",
-                        "bcnb_session_id": "sess-50-1",
-                        "nx_zalo_checked": True,
-                        "nx_lms_checked": False,  # LMS unchecked, but Zalo checked -> completed in Zalo-only mode!
-                    },
-                    {
-                        "ma_lop": "VT-ENDED02",
-                        "buoi_so": "12",
-                        "ngay_hoc": "07/12/2026",
-                        "ngay_hoc_iso": "2026-12-07",
-                        "giao_vien": "GV 2",
-                        "khoi": "Coding",
-                        "bcnb_session_id": "sess-50-2",
-                        "nx_zalo_checked": False,
-                        "nx_lms_checked": False,
-                    },
-                    {
-                        "ma_lop": "VT-UPCOMING03",
-                        "buoi_so": "13",
-                        "ngay_hoc": "07/12/2026",
-                        "ngay_hoc_iso": "2026-12-07",
-                        "giao_vien": "GV 3",
-                        "khoi": "Coding",
-                        "bcnb_session_id": "sess-50-3",
-                        "nx_zalo_checked": False,
-                        "nx_lms_checked": False,
-                    },
-                ],
-            },
-            "scan_targets": [
-                {
-                    "group_name": "MindX - VT-DONEZALO (08:00-10:00)",
-                    "person": "GV 1",
-                    "class_code": "VT-DONEZALO",
-                    "lesson": "12",
-                    "class_date": "07/12/2026",
-                    "class_date_iso": "2026-12-07",
-                    "week": 50,
-                    "year": 2026,
-                    "khoi": "Coding",
-                    "bcnb_session_id": "sess-50-1",
-                    "nx_zalo_checked": True,
-                    "nx_lms_checked": False,
-                },
-                {
-                    "group_name": "MindX - VT-ENDED02 (08:00-10:00)",
-                    "person": "GV 2",
-                    "class_code": "VT-ENDED02",
-                    "lesson": "12",
-                    "class_date": "07/12/2026",
-                    "class_date_iso": "2026-12-07",
-                    "week": 50,
-                    "year": 2026,
-                    "khoi": "Coding",
-                    "bcnb_session_id": "sess-50-2",
-                    "nx_zalo_checked": False,
-                    "nx_lms_checked": False,
-                },
-                {
-                    "group_name": "MindX - VT-UPCOMING03 (19:00-21:00)",
-                    "person": "GV 3",
-                    "class_code": "VT-UPCOMING03",
-                    "lesson": "13",
-                    "class_date": "07/12/2026",
-                    "class_date_iso": "2026-12-07",
-                    "week": 50,
-                    "year": 2026,
-                    "khoi": "Coding",
-                    "bcnb_session_id": "sess-50-3",
-                    "nx_zalo_checked": False,
-                    "nx_lms_checked": False,
-                },
-            ],
-            "deferred_targets": [],
-            "exempt_targets": [],
-        }
-        await self.group_repo.apply_discovery_snapshot(snap)
-        now_dt = datetime(2026, 12, 7, 15, 0, tzinfo=BUSINESS_TIMEZONE)
-
-        # 1. Overview reflects Zalo-only mode accurately
-        overview_container = SimpleNamespace(
-            settings=SimpleNamespace(
-                bcnb_dry_run=True,
-                zalo_plan_max_age_minutes=30,
-                zalo_lms_check_enabled=False,
-            ),
-            group_repo=self.group_repo,
-        )
-        overview = await build_today_overview(
-            overview_container,
-            target_date_iso="2026-12-07",
-            scope="current_week",
-            now=now_dt,
-        )
-        self.assertIs(overview["lms_check_enabled"], False)
-        by_code = {it["class_code"]: it for it in overview["items"]}
-        self.assertTrue(by_code["VT-DONEZALO"]["bcnb_completed_both"])
-        self.assertFalse(by_code["VT-ENDED02"]["bcnb_completed_both"])
-        for it in overview["items"]:
-            self.assertFalse(it["lms_ready_for_tick"])
-            self.assertEqual(it["lms_status_text"], "⏸ Tạm tắt (Teaching theo dõi)")
-        self.assertEqual(overview["kpis"]["lms"]["comment_issue_count"], 0)
-        self.assertEqual(overview["kpis"]["lms"]["missing_attendance_count"], 0)
-        self.assertEqual(overview["kpis"]["spck_b12_14"]["coding_incomplete"], 0)
-        self.assertEqual(overview["kpis"]["bcnb_pending"]["need_nx_lms"], 0)
-
-        # 2. run_today_realtime_sync skips VT-DONEZALO (by nx_zalo_checked), skips LMS prefetch,
-        #    partitions by Zalo group time range (scans VT-ENDED02, defers VT-UPCOMING03),
-        #    and passes tick_lms=False & lms_check_enabled=False to update_bcnb_reports.
-        job_id = await self.job_repo.create_job(
-            "TODAY_REALTIME_SYNC",
-            {
-                "scope": "current_week",
-                "skip_completed_bcnb": True,
-                "target_date_iso": "2026-12-07",
-                "check_only": False,
-                "tick_lms": True,
-                "lms_check_enabled": False,
-            },
-        )
-        scanned_codes: list[str] = []
-        bcnb_calls: list[dict] = []
-
-        async def _fake_scan_one(_page, *, target, **_kwargs):
-            scanned_codes.append(target["class_code"])
-            return {
-                "group": target["group_name"],
-                "class_code": target["class_code"],
-                "lesson": target["lesson"],
-                "status": "✅ Đã nộp – Có minh chứng",
-                "evidence_state": "SUBMITTED_VERIFIED",
-                "submitted_for_bcnb": True,
-                "scan_target": dict(target),
-                "evidence": {"date_context": {}, "classifier_result": {"decision": "SUBMITTED"}},
-            }
-
-        async def _fake_update_bcnb(_page, **kwargs):
-            bcnb_calls.append(kwargs)
-            return {
-                "updated_count": 1,
-                "lms_updated_count": 0,
-                "target_outcomes": [
-                    {
-                        "week": 50,
-                        "year": 2026,
-                        "class_code": "VT-ENDED02",
-                        "lesson": "12",
-                        "class_date_iso": "2026-12-07",
-                        "status": "DRY_RUN",
-                    }
-                ],
-                "failed_targets": [],
-                "lms_failed_targets": [],
-                "lms_fetch_unavailable": False,
-            }
-
-        session = _FakeSession()
-        lms_gateway = SimpleNamespace(
-            fetch_class_slots=AsyncMock(
-                side_effect=AssertionError("LMS gateway must NOT be called in Today Zalo-only mode")
-            )
-        )
-        gateways = ExternalGateways(
-            browser=_FakeBrowserGateway(session),
-            lms_ocr=MagicMock(),
-            student_ocr_factory=MagicMock,
-            lms_quality=lms_gateway,
-        )
-        runtime = WorkerRuntime(external=gateways, evidence_root=self.evidence_root)
-
-        with (
-            patch(
-                "services.today_ops_service._prefetch_lms_for_today",
-                AsyncMock(side_effect=AssertionError("_prefetch_lms_for_today must NOT be called")),
-            ),
-            patch(
-                "services.today_ops_service.inspect_and_attach_quality_issues_async",
-                AsyncMock(side_effect=AssertionError("LMS inspect must NOT be called")),
-            ),
-            patch(
-                "services.today_ops_service._setup_scan_page",
-                AsyncMock(return_value={"decision": "SYNC_VERIFIED", "verified": True}),
-            ),
-            patch("services.today_ops_service._scan_one_target", AsyncMock(side_effect=_fake_scan_one)),
-            patch("services.today_ops_service._login_bcnb_if_needed", AsyncMock()),
-            patch("services.today_ops_service.update_bcnb_reports", AsyncMock(side_effect=_fake_update_bcnb)),
-            patch("services.today_ops_service.Config.BCNB_URL", "https://bcnb.example.invalid"),
-        ):
-            await run_today_realtime_sync(
-                job_id,
-                {
-                    "scope": "current_week",
-                    "skip_completed_bcnb": True,
-                    "target_date_iso": "2026-12-07",
-                    "check_only": False,
-                    "tick_lms": True,
-                    "lms_check_enabled": False,
-                    "refresh_discovery_if_stale": False,
-                },
-                "dry-run",
-                runtime=runtime,
-                external=gateways,
-                job_repo=self.job_repo,
-                group_repo=self.group_repo,
-                audit_repo=self.audit_repo,
-                evidence_repo=self.evidence_repo,
-                batch_repo=self.batch_repo,
-                now_override=now_dt,
-            )
-
-        lms_gateway.fetch_class_slots.assert_not_awaited()
-        # Only VT-ENDED02 was scanned (VT-DONEZALO skipped by nx_zalo_checked=True; VT-UPCOMING03 deferred by 19:00-21:00)
-        self.assertEqual(scanned_codes, ["VT-ENDED02"])
-        self.assertEqual(len(bcnb_calls), 1)
-        self.assertIs(bcnb_calls[0]["tick_lms"], False)
-        self.assertIs(bcnb_calls[0]["lms_check_enabled"], False)
-        self.assertIsNone(bcnb_calls[0]["lms_quality_gateway"])
-        self.assertIsNone(bcnb_calls[0]["lms_slots_by_class"])
-        self.assertIsNone(bcnb_calls[0]["lms_ai_reviewer"])
-
-        job = await self.job_repo.get_job(job_id)
-        assert job is not None
-        self.assertEqual(job["status"], "SUCCESS")
-        self.assertNotIn("NX LMS:", job["message"])
-        self.assertIn("NX Zalo: 1", job["message"])
-        self.assertIn("Bỏ qua 1 lớp đã tick NX Zalo BCNB", job["message"])
-        envelope = json.loads(job["results"])
-        self.assertIs(envelope["lms_check_enabled"], False)
-        self.assertIs(envelope["tick_lms"], False)
-        self.assertEqual(envelope["skipped_completed_count"], 1)
-
-        # 3. When ALL classes have nx_zalo_checked=True (even with nx_lms_checked=False),
-        #    skip_completed_bcnb finishes cleanly WITHOUT opening the browser!
-        all_zalo_done_snap = {
-            **snap,
-            "bcnb_week_plan": {
-                **snap["bcnb_week_plan"],
-                "latest_data": [
-                    {**row, "nx_zalo_checked": True, "nx_lms_checked": False}
-                    for row in snap["bcnb_week_plan"]["latest_data"]
-                ],
-            },
-            "scan_targets": [
-                {**t, "nx_zalo_checked": True, "nx_lms_checked": False}
-                for t in snap["scan_targets"]
-            ],
-        }
-        await self.group_repo.apply_discovery_snapshot(all_zalo_done_snap)
-        skip_job_id = await self.job_repo.create_job(
-            "TODAY_REALTIME_SYNC",
-            {
-                "scope": "current_week",
-                "skip_completed_bcnb": True,
-                "lms_check_enabled": False,
-            },
-        )
-        no_browser_gw = MagicMock()
-        no_browser_gw.persistent_session.side_effect = AssertionError("must not open browser")
-        no_browser_gateways = ExternalGateways(
-            browser=no_browser_gw,
-            lms_ocr=MagicMock(),
-            student_ocr_factory=MagicMock,
-            lms_quality=lms_gateway,
-        )
-        await run_today_realtime_sync(
-            skip_job_id,
-            {
-                "scope": "current_week",
-                "skip_completed_bcnb": True,
-                "check_only": False,
-                "lms_check_enabled": False,
-                "refresh_discovery_if_stale": False,
-            },
-            "dry-run",
-            runtime=WorkerRuntime(external=no_browser_gateways, evidence_root=self.evidence_root),
-            external=no_browser_gateways,
-            job_repo=self.job_repo,
-            group_repo=self.group_repo,
-            audit_repo=self.audit_repo,
-            evidence_repo=self.evidence_repo,
-            batch_repo=self.batch_repo,
-            now_override=now_dt,
-        )
-        no_browser_gw.persistent_session.assert_not_called()
-        skip_job = await self.job_repo.get_job(skip_job_id)
-        assert skip_job is not None
-        self.assertEqual(skip_job["status"], "SUCCESS")
-        self.assertIn("tick NX Zalo", skip_job["message"])
-        self.assertNotIn("NX LMS", skip_job["message"])
 
 
 if __name__ == "__main__":

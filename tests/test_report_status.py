@@ -2048,7 +2048,6 @@ class ReportStatusSingleSourceTests(unittest.IsolatedAsyncioTestCase):
             ISSUE_CODE_LMS_SPCK_MISSING,
             is_spck_only_warning_row,
         )
-        from services.zalo_bcnb_service import _deferred_issue_family_keys
 
         for text in ("[LMS] Thiếu xếp hạng", "[LMS] Thiếu xếp hạng, chưa đủ họ tên"):
             coerced = coerce_structured_issue(text)
@@ -2056,7 +2055,6 @@ class ReportStatusSingleSourceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(coerced["severity"], SEVERITY_NOTE)
             self.assertEqual(issue_code(text), ISSUE_CODE_LMS_SUMMARY_NOTE)
             self.assertEqual(issue_severity(text), SEVERITY_NOTE)
-            self.assertIn("family:lms_summary", _deferred_issue_family_keys(text))
 
         row_l14_ranking_only = {
             "lesson": "14",

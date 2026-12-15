@@ -9,7 +9,6 @@ import re
 from typing import Any
 
 from core.time_utils import (
-    BUSINESS_TIMEZONE,
     business_day_start,
     now_business,
     now_utc,
@@ -36,7 +35,6 @@ from services.bcnb_safety import (
     fold_text,
     format_bcnb_date_display_from_iso,
     merge_checker_issue_note,
-    normalize_auto_issue_text,
     preserve_bcnb_note_text,
     resolve_bcnb_date_iso_for_week,
     resolve_extended_bcnb_columns,
@@ -68,8 +66,6 @@ from services.report_status import (
     ISSUE_CODE_LMS_SPCK_MISSING,
     ISSUE_CODE_LMS_SPCK_NOTE,
     ISSUE_CODE_LMS_SUMMARY_NOTE,
-    ISSUE_CODE_ZALO_REPORT_NO_DATE,
-    ISSUE_CODE_ZALO_REPORT_WRONG_DATE,
     SUBMITTED_EVIDENCE_STATES,
     VERIFIED_EVIDENCE_STATES,
     categorize_row,
@@ -124,58 +120,6 @@ def _parse_bcnb_date(value: str, *, today: datetime) -> datetime | None:
         )
     except (TypeError, ValueError):
         return None
-
-
-def _is_bcnb_deadline_expired(raw_deadline: object, *, now_dt: datetime) -> bool:
-    """Return True only when an explicit BCNB deadline timestamp/date has passed."""
-    now_biz = (
-        now_dt.astimezone(BUSINESS_TIMEZONE)
-        if now_dt.tzinfo
-        else now_dt.replace(tzinfo=BUSINESS_TIMEZONE)
-    )
-    if not isinstance(raw_deadline, str) or not raw_deadline.strip():
-        return False
-    text = raw_deadline.strip()
-    m_hm_date = re.search(
-        r"(?<!\d)(\d{1,2}):(\d{2})\s+(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})(?!\d)",
-        text,
-    )
-    if m_hm_date:
-        try:
-            hh, mm, dd, mo, yyyy = (int(g) for g in m_hm_date.groups())
-            deadline_dt = datetime(yyyy, mo, dd, hh, mm, tzinfo=BUSINESS_TIMEZONE)
-            return bool(now_biz >= deadline_dt)
-        except ValueError:
-            return False
-    m_date_hm = re.search(
-        r"(?<!\d)(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\s+(\d{1,2}):(\d{2})(?!\d)",
-        text,
-    )
-    if m_date_hm:
-        try:
-            dd, mo, yyyy, hh, mm = (int(g) for g in m_date_hm.groups())
-            deadline_dt = datetime(yyyy, mo, dd, hh, mm, tzinfo=BUSINESS_TIMEZONE)
-            return bool(now_biz >= deadline_dt)
-        except ValueError:
-            return False
-    m_iso_hm = re.search(
-        r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?!\d)",
-        text,
-    )
-    if m_iso_hm:
-        try:
-            yyyy, mo, dd, hh, mm = (int(g) for g in m_iso_hm.groups())
-            deadline_dt = datetime(yyyy, mo, dd, hh, mm, tzinfo=BUSINESS_TIMEZONE)
-            return bool(now_biz >= deadline_dt)
-        except ValueError:
-            return False
-    folded = fold_text(text)
-    parsed = _parse_bcnb_date(text, today=now_biz)
-    if parsed is not None:
-        if "het han" in folded and "con " not in folded:
-            return True
-        return bool(now_biz.date() > parsed.date())
-    return bool("het han" in folded and "con " not in folded)
 
 
 def _result_target_week(result: dict[str, Any]) -> tuple[int, int] | None:
@@ -1327,96 +1271,6 @@ def _collect_row_verifiable_auto_issues(
     return combined, should_sync
 
 
-_DEFERRED_COUNT_PAREN_RE = re.compile(r"\s*\(\s*\d+\s*/\s*\d+(?:\s*hs)?\s*\)")
-_ISSUE_TAG_BODY_RE = re.compile(r"^\s*\[(zalo|lms|spck)\]\s*(.+)$", flags=re.IGNORECASE)
-
-
-def _deferred_issue_family_keys(item: Any) -> set[str]:
-    """Return family keys for matching live auto issues against deferred BCNB notes."""
-    raw_txt = issue_text(item)
-    if not raw_txt:
-        return set()
-    norm_txt = normalize_auto_issue_text(raw_txt) or " ".join(str(raw_txt).split()).strip()
-    norm_key = norm_txt.casefold()
-    keys: set[str] = {f"exact:{norm_key}"}
-    prefix_key = " ".join(_DEFERRED_COUNT_PAREN_RE.sub("", norm_key).split())
-    if prefix_key:
-        keys.add(f"prefix:{prefix_key}")
-
-    code = issue_code(item)
-    tag_match = _ISSUE_TAG_BODY_RE.match(norm_txt)
-    if not tag_match:
-        return keys
-    tag = tag_match.group(1).lower()
-    folded_body = fold_text(tag_match.group(2))
-
-    if tag == "lms":
-        if folded_body.startswith(
-            ("chua nx", "chua nhan xet", "chua co nhan xet", "thieu nhan xet")
-        ):
-            keys.add("family:lms_missing_comment")
-        if (
-            "dien tom tat bai" in folded_body
-            or "chua co noi dung bai" in folded_body
-            or "chua ghi noi dung bai hoc" in folded_body
-            or "thieu xep hang" in folded_body
-            or code == ISSUE_CODE_LMS_SUMMARY_NOTE
-        ):
-            keys.add("family:lms_summary")
-        if (
-            "viet ky nx" in folded_body
-            or "nhan xet hs so sai" in folded_body
-            or "nhan xet so sai" in folded_body
-            or "nhan xet can xem lai" in folded_body
-            or "nhan xet buoi hoc can xem lai" in folded_body
-        ):
-            keys.add("family:lms_comment")
-        if "du khung checkpoint" in folded_body or "nhan xet checkpoint" in folded_body:
-            keys.add("family:lms_checkpoint")
-        if (
-            "kiem tra diem danh-nx" in folded_body
-            or "loi diem danh" in folded_body
-            or code == ISSUE_CODE_LMS_ATTENDANCE_CONFLICT_NOTE
-        ):
-            keys.add("family:lms_att_conflict")
-        if code == ISSUE_CODE_LMS_SPCK_MISSING:
-            keys.add("family:spck_missing")
-        elif code == ISSUE_CODE_LMS_SPCK_COMMENT_MISSING:
-            keys.add("family:spck_comment")
-        elif code == ISSUE_CODE_LMS_SPCK_NOTE:
-            keys.add("family:spck_note")
-    elif tag == "spck":
-        if code == ISSUE_CODE_LMS_SPCK_MISSING or folded_body.startswith("chua nop"):
-            keys.add("family:spck_missing")
-        elif code == ISSUE_CODE_LMS_SPCK_COMMENT_MISSING or folded_body.startswith(
-            ("chua nx", "chua co nhan xet", "chua nhan xet")
-        ):
-            keys.add("family:spck_comment")
-        elif code == ISSUE_CODE_LMS_SPCK_NOTE or folded_body.startswith("bo sung"):
-            keys.add("family:spck_note")
-    elif tag == "zalo":
-        if (
-            code == ISSUE_CODE_ZALO_REPORT_NO_DATE
-            or "thieu ngay/buoi" in folded_body
-            or "bao cao khong ghi ngay/buoi" in folded_body
-            or folded_body == "thieu ngay"
-        ):
-            keys.add("family:zalo_no_date")
-        if (
-            code == ISSUE_CODE_ZALO_REPORT_WRONG_DATE
-            or "sai ngay (" in folded_body
-            or "ghi sai ngay" in folded_body
-        ):
-            keys.add("family:zalo_wrong_date")
-        if "sai so buoi" in folded_body or "ghi sai buoi" in folded_body:
-            keys.add("family:zalo_wrong_lesson")
-        if "sai ngay/buoi" in folded_body:
-            keys.add("family:zalo_wrong_date_lesson")
-        if "lech ten bai voi lms" in folded_body:
-            keys.add("family:zalo_title_mismatch")
-    return keys
-
-
 async def update_bcnb_reports(
     page,
     *,
@@ -1438,9 +1292,6 @@ async def update_bcnb_reports(
     lms_ai_reviewer: Any = None,
     reset_ai_batch_counter: bool = True,
     tick_lms: bool = False,
-    check_only: bool = False,
-    defer_unexpired_checker_notes: bool = False,
-    defer_all_new_checker_notes: bool = False,
     lms_check_enabled: bool = True,
 ) -> dict[str, Any]:
     """Update both bounded weeks with exact-row matching and server read-back."""
@@ -1729,92 +1580,6 @@ async def update_bcnb_reports(
         )
         if not should_sync:
             return lms_used_page
-        if defer_all_new_checker_notes or defer_unexpired_checker_notes:
-            if defer_all_new_checker_notes:
-                zalo_expired = False
-                lms_expired = False
-            else:
-                zalo_expired = _is_bcnb_deadline_expired(
-                    bcnb_row.get("zalo_deadline"), now_dt=current_time
-                )
-                lms_expired = _is_bcnb_deadline_expired(
-                    bcnb_row.get("lms_deadline") or bcnb_row.get("zalo_deadline"),
-                    now_dt=current_time,
-                )
-            if not zalo_expired or not lms_expired:
-                _, existing_auto = split_checker_issue_note(
-                    existing_note,
-                    proven_auto_issues=proven_auto_issues,
-                )
-
-                def _is_deferred_issue_text(text_val: str) -> bool:
-                    norm_u = (normalize_auto_issue_text(text_val) or text_val).upper()
-                    if norm_u.startswith("[ZALO]"):
-                        return not zalo_expired
-                    if norm_u.startswith(("[LMS]", "[SPCK]")):
-                        return not lms_expired
-                    return bool(defer_all_new_checker_notes)
-
-                effective_family_keys: set[str] = set()
-                for item in effective_auto:
-                    effective_family_keys.update(_deferred_issue_family_keys(item))
-
-                non_deferred_effective = [
-                    item
-                    for item in effective_auto
-                    if not _is_deferred_issue_text(issue_text(item))
-                ]
-                non_deferred_norm_keys = {
-                    (normalize_auto_issue_text(issue_text(item)) or issue_text(item)).casefold()
-                    for item in non_deferred_effective
-                    if issue_text(item)
-                }
-
-                filtered_auto: list[Any] = []
-                seen_filtered_norm: set[str] = set()
-                for ex in existing_auto:
-                    ex_txt = issue_text(ex)
-                    if not ex_txt:
-                        continue
-                    ex_norm = (normalize_auto_issue_text(ex_txt) or ex_txt).casefold()
-                    if ex_norm in seen_filtered_norm:
-                        continue
-                    if _is_deferred_issue_text(ex_txt):
-                        if _deferred_issue_family_keys(ex) & effective_family_keys:
-                            filtered_auto.append(ex)
-                            seen_filtered_norm.add(ex_norm)
-                    elif ex_norm in non_deferred_norm_keys:
-                        filtered_auto.append(ex)
-                        seen_filtered_norm.add(ex_norm)
-
-                for item in non_deferred_effective:
-                    item_txt = issue_text(item)
-                    if not item_txt:
-                        continue
-                    item_norm = (normalize_auto_issue_text(item_txt) or item_txt).casefold()
-                    if item_norm not in seen_filtered_norm:
-                        filtered_auto.append(item)
-                        seen_filtered_norm.add(item_norm)
-
-                candidate_merged = merge_checker_issue_note(
-                    existing_note,
-                    filtered_auto,
-                    proven_auto_issues=proven_auto_issues,
-                )
-                if candidate_merged == preserve_bcnb_note_text(existing_note):
-                    effective_norm_set = {
-                        (normalize_auto_issue_text(issue_text(item)) or issue_text(item)).casefold()
-                        for item in effective_auto
-                        if issue_text(item)
-                    }
-                    if seen_filtered_norm != effective_norm_set:
-                        target_result["checker_note_outcome"] = (
-                            "DEFERRED_FOR_FULL_SCAN"
-                            if defer_all_new_checker_notes
-                            else "DEFERRED_BEFORE_DEADLINE"
-                        )
-                    return lms_used_page
-                effective_auto = filtered_auto
         if not has_readable_note:
             err_msg = (
                 "Không đọc được ô Mô tả vấn đề hiện tại trên BCNB; "
@@ -2008,7 +1773,7 @@ async def update_bcnb_reports(
         )
         _, _, report_index = (
             (0, 0, 0)
-            if (notes_only or check_only)
+            if notes_only
             else await resolve_report_columns(page)
         )
         latest_bcnb_rows = bcnb_rows
@@ -2029,7 +1794,7 @@ async def update_bcnb_reports(
                 today=today,
                 job_repo=job_repo,
             )
-            if not notes_only and not check_only:
+            if not notes_only:
                 _, _, report_index = await resolve_report_columns(page)
             latest_bcnb_rows = refreshed_rows
             dom_dirty = False
@@ -2052,17 +1817,14 @@ async def update_bcnb_reports(
                     continue
                 if row_canonical_key not in selected_target_key_set:
                     continue
-            is_ineligible_current_week = False
             if not bcnb_row.get("ngay_hoc_iso"):
-                if not check_only:
-                    log_message(
-                        f"Bỏ qua {bcnb_row['ma_lop']}/{bcnb_row['buoi_so']}: "
-                        "chưa xác định được ngày học hợp lệ trên bảng BCNB.",
-                        level="WARNING",
-                    )
-                    continue
-                is_ineligible_current_week = True
-            if is_current_week and not is_ineligible_current_week:
+                log_message(
+                    f"Bỏ qua {bcnb_row['ma_lop']}/{bcnb_row['buoi_so']}: "
+                    "chưa xác định được ngày học hợp lệ trên bảng BCNB.",
+                    level="WARNING",
+                )
+                continue
+            if is_current_week:
                 row_identity = scan_target_identity(
                     {
                         "week": selected_week,
@@ -2082,14 +1844,12 @@ async def update_bcnb_reports(
                         not bcnb_row.get("ngay_hoc_iso")
                         or str(bcnb_row["ngay_hoc_iso"]) >= current_time.date().isoformat()
                     ):
-                        if not check_only:
-                            log_message(
-                                f"Bỏ qua {bcnb_row['ma_lop']}/{bcnb_row['buoi_so']}: "
-                                "chưa có target Zalo đủ giờ học để đối chiếu.",
-                                level="INFO",
-                            )
-                            continue
-                        is_ineligible_current_week = True
+                        log_message(
+                            f"Bỏ qua {bcnb_row['ma_lop']}/{bcnb_row['buoi_so']}: "
+                            "chưa có target Zalo đủ giờ học để đối chiếu.",
+                            level="INFO",
+                        )
+                        continue
                 else:
                     effective_target = dict(scheduled_target)
                     if row_identity in lms_times_by_identity:
@@ -2104,15 +1864,13 @@ async def update_bcnb_reports(
                         now=current_time,
                     )
                     if not eligibility.eligible:
-                        if not check_only:
-                            log_message(
-                                f"Bỏ qua {bcnb_row['ma_lop']}/{bcnb_row['buoi_so']}: "
-                                f"{eligibility.reason}; chưa quét và không tick BCNB.",
-                                level="INFO",
-                            )
-                            continue
-                        is_ineligible_current_week = True
-            if execution_mode == "production" and not check_only:
+                        log_message(
+                            f"Bỏ qua {bcnb_row['ma_lop']}/{bcnb_row['buoi_so']}: "
+                            f"{eligibility.reason}; chưa quét và không tick BCNB.",
+                            level="INFO",
+                        )
+                        continue
+            if execution_mode == "production":
                 if dom_dirty:
                     refreshed = await _relocate_fresh_row(bcnb_row)
                 elif latest_bcnb_rows is not bcnb_rows:
@@ -2178,25 +1936,11 @@ async def update_bcnb_reports(
                 )
             matched_result = result_matches[0] if result_matches else None
             _sync_row_checked_flags(matched_result, bcnb_row)
-            if check_only:
-                if not is_ineligible_current_week:
-                    if row_is_lesson_14:
-                        matched_result = _apply_lesson_14_result(scan_results, bcnb_row)
-                        _attach_bcnb_row_metadata(matched_result, bcnb_row)
-                        _sync_row_checked_flags(matched_result, bcnb_row)
-                    elif matched_result is not None:
-                        _apply_bcnb_deadline_state(
-                            matched_result,
-                            bcnb_row,
-                            today=today,
-                        )
-                        _sync_row_checked_flags(matched_result, bcnb_row)
-                continue
             row_missing_zalo = (
                 _is_missing_zalo_group_result(matched_result)
                 or _is_missing_zalo_group_result(unique_meta_result)
             )
-            if not check_only and row_missing_zalo:
+            if row_missing_zalo:
                 log_message(
                     f"Bỏ qua ghi BCNB cho {class_code}/{lesson}: chưa khớp nhóm Zalo.",
                     level="INFO",

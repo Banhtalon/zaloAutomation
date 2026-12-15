@@ -225,11 +225,6 @@
             const headerTitle = document.getElementById('header-title');
             if (tabId === 'dashboard') {
                 headerTitle.innerText = "Zalo Auto";
-            } else if (tabId === 'today') {
-                headerTitle.innerText = "Lớp Hôm Nay (Live)";
-                if (typeof loadTodayOverview === 'function') {
-                    loadTodayOverview();
-                }
             } else if (tabId === 'teachers') {
                 headerTitle.innerText = "Báo cáo Công việc Giáo viên";
                 if (typeof loadTeachersOverview === 'function') {
@@ -504,9 +499,6 @@
             }
             renderLmsCheckModeUi();
             renderZaloWorkflow();
-            if (typeof syncTodayActionButtons === 'function') {
-                syncTodayActionButtons();
-            }
             if (typeof syncTeacherActionButtons === 'function') {
                 syncTeacherActionButtons();
             }

@@ -6,41 +6,39 @@
   <img src="https://img.shields.io/badge/Playwright-Chromium-2EAD33?logo=playwright&logoColor=white" alt="Playwright" />
   <img src="https://img.shields.io/badge/Database-SQLite%20%2B%20aiosqlite-003B57?logo=sqlite&logoColor=white" alt="SQLite" />
   <img src="https://img.shields.io/badge/AI-Google%20Gemini-4285F4?logo=googlegemini&logoColor=white" alt="Gemini" />
-  <img src="https://img.shields.io/badge/Tests-749%20Passing-16A34A" alt="Tests Passing" />
-  <img src="https://img.shields.io/badge/Branch%20Coverage-79.4%25-2563EB" alt="Coverage" />
+  <img src="https://img.shields.io/badge/Tests-858%20Passing-16A34A" alt="Tests Passing" />
+  <img src="https://img.shields.io/badge/Branch%20Coverage-80.9%25-2563EB" alt="Coverage" />
 </p>
 
-**MindX Auto (`zaloAutomation`)** là hệ thống vận hành cục bộ trên Windows hỗ trợ kiểm tra báo cáo giảng dạy, kiểm định chất lượng nhận xét học viên / Sản Phẩm Cuối Khóa (SPCK), đồng bộ trạng thái bảng kiểm tra nhận xét (**Teaching / BCNB**) và tự động hóa điền **Google Form** theo triết lý **Fail-Closed** (luôn xem trước, kiểm chứng bằng chứng rõ ràng, lưu vết kiểm toán và không bao giờ suy đoán khi dữ liệu mơ hồ).
+**MindX Auto (`zaloAutomation`)** là hệ thống vận hành cục bộ trên Windows hỗ trợ kiểm tra báo cáo giảng dạy, tổng hợp công việc giáo viên trên **MindX LMS & Teaching**, đồng bộ trạng thái bảng kiểm tra nhận xét (**Teaching / BCNB**) và tự động hóa điền **Google Form** theo triết lý **Fail-Closed** (luôn xem trước, kiểm chứng bằng chứng rõ ràng, lưu vết kiểm toán và không bao giờ suy đoán khi dữ liệu mơ hồ).
 
 ---
 
 ## Tính năng cốt lõi
 
-### 1. Quét Báo Cáo Zalo & Kiểm Định Chất Lượng LMS / SPCK
-- **Dò kế hoạch 2 tuần (`Auto Discovery`)**: Thu thập bảng lớp học trên Teaching (`BCNB`), đối chiếu danh sách nhóm lớp Zalo theo mã lớp chuẩn, phát hiện dòng thiếu/mơ hồ (`dropped_rows`) và đóng băng snapshot bất biến trước khi quét.
-- **Quét Zalo có bằng chứng hình ảnh**: Phân loại báo cáo buổi học theo luật kết hợp AI gợi ý có kiểm soát, chụp ảnh minh chứng độ nét cao (`2x`, hỗ trợ phóng to `100% / 185% / 260%`), tự động hoãn các buổi chưa kết thúc giờ học (`⏳ Chưa tới giờ kiểm tra`), hỗ trợ **Quét lại chọn lọc (`Selective Re-scan`)** cho các lớp nộp bù và **Duyệt tay 1-Click** gắn chữ ký `SHA-256` của ảnh bằng chứng.
-- **Kiểm định nội dung LMS & SPCK khử PII**:
-  - Truy vấn hàng loạt dữ liệu buổi học, điểm danh và bài nộp SPCK (Buổi 12–14) từ LMS; chấm chất lượng nhận xét qua **Phễu 2 tầng (Rule + Gemini AI)** với cơ chế khử thông tin định danh học viên (`[HS]`, `[URL]`, `[EMAIL]`, `[PHONE]`) ngay trên trình duyệt trước khi đưa về máy chủ.
-  - Phân biệt quy tắc Buổi thường, Buổi Checkpoint (`Coding` B5/B9, `Robotics` B4/B8), quy tắc nộp SPCK theo sĩ số đi học thực tế (`ATTENDED` / `LATE_ARRIVED`), đặc thù khối `Robotics` và các khóa được miễn SPCK (`PTB` / `CSB`).
+### 1. Quét Báo Cáo Zalo & Tích BCNB (`Zalo Auto`)
+- **Luồng hoàn thành tuần 2 nút (`DEC-060`) & Dò kế hoạch 2 tuần (`Auto Discovery`)**: Thu thập bảng lớp học trên Teaching (`BCNB` hỗ trợ song song bố cục **13 cột Teaching 2026-12** và **15 cột legacy**), đối chiếu danh sách nhóm lớp Zalo theo mã lớp chuẩn, phát hiện dòng thiếu/mơ hồ (`dropped_rows`) và đóng băng snapshot bất biến trước khi quét; Nút `2. Quét hoàn thành` tự động chạy quét đầy đủ ở Lần 1 và quét chọn lọc các lớp lỗi ở Lần 2+ xuyên snapshot.
+- **Quét Zalo có bằng chứng hình ảnh**: Phân loại báo cáo buổi học theo luật kết hợp AI gợi ý có kiểm soát, chụp ảnh minh chứng độ nét cao (`2x`, hỗ trợ phóng to `100% / 185% / 260%`), nhận diện fail-closed giới hạn lịch sử 14 ngày Zalo Web, tự động hoãn các buổi chưa kết thúc giờ học (`⏳ Chưa tới giờ kiểm tra`), hỗ trợ **Quét lại chọn lọc (`Selective Re-scan`)** và **Duyệt tay 1-Click** gắn chữ ký `SHA-256` của ảnh bằng chứng.
+- **Chế độ mặc định chỉ-Zalo (`ZALO_LMS_CHECK_ENABLED=false`, `DEC-065`) & Tùy chọn kiểm định LMS/SPCK**: Mặc định chỉ kiểm tra và tích `NX Zalo`, bảo toàn byte-for-byte ghi chú Teaching AI QC trên BCNB và lọc sạch PII tên học viên trên API/UI/CSV/Email; khi bật lại `ZALO_LMS_CHECK_ENABLED=true`, hỗ trợ đầy đủ kiểm định nội dung bài học, nhận xét từng học viên và SPCK Buổi 12–14 khử PII.
 - **Tự động cập nhật BCNB có đọc ngược (`Read-back Verification`)**: Tách biệt độc lập thao tác tích checkbox và thao tác cập nhật cột `Mô tả vấn đề (TE/TF/QC)`, bảo toàn nguyên vẹn ghi chú thủ công của QC và xác minh lại dữ liệu trên DOM sau khi lưu.
 
-### 2. Trang Riêng "Lớp Hôm Nay" (Theo Dõi Thời Gian Thực)
-- **Timeline ca học trong ngày**: Tổng hợp các lớp diễn ra hôm nay xuyên 2 tuần BCNB (`required_week` + `latest_week`), hiển thị rõ giờ học và pha thời gian thực (`Chưa diễn ra`, `Đang diễn ra`, `Đã kết thúc`).
-- **Cập nhật Live LMS, SPCK Coding B12–14 & Zalo**: Chế độ `Kiểm tra Live ngay` (chỉ đọc) hoặc `Quét & Tick BCNB đúng tuần` (`TODAY_REALTIME_SYNC`) để đối chiếu điểm danh/nhận xét LMS, spotlight tiến độ **SPCK Buổi 12–14** cho khối `Coding` (miễn `PTB`/`CSB`), quét Zalo kèm ảnh chứng cứ `2x`, copy nhanh danh sách nhắc giảng viên thiếu báo cáo sau khi tan ca và tick chuẩn dòng cho cả `NX Zalo` lẫn `NX LMS`.
+### 2. Trang Riêng "Báo Cáo GV" (LMS & Teaching + Mail Nhắc Việc SMTP)
+- **Tổng hợp 8 đầu việc chỉ-đọc (`TEACHER_OPS_SYNC`, `DEC-061`, `DEC-064`)**: Đọc trực tiếp MindX LMS GraphQL và Teaching GET chỉ-đọc (`0 /hocbu.php`, `0` PII học viên) để tổng hợp Điểm danh, Nội dung bài học & B14 Top 1–3, Nhận xét LMS, BTVN/Checkpoint chưa chấm, SPCK B12–14 theo từng buổi, Thư cuối khóa B14, Dự án SPCK / Điểm tổng kết Teaching (chống nhiễu lớp `<B7`) và NX Zalo/LMS 48h.
+- **Giao diện Theo GV / Theo Lớp & 3 luồng Mail SMTP có kiểm toán (`DEC-062`, `DEC-064`)**: Hiển thị KPI bấm lọc nhanh kèm biến động `Delta ▼/▲`, nút `Copy Zalo nhóm`, cùng 3 luồng gửi Mail SMTP có xem trước, `preview_digest` và chặn gửi trùng (`Mail` lẻ từng GV, `Gửi Mail hàng loạt` tối đa 30 GV, và `Gửi Mail Quản lý` kèm CSV), đi kèm lịch tự động quét chỉ-đọc phía server (tắt mặc định).
 
 ### 3. Tra Cứu Lịch Sử Tuần, Xuất CSV Lỗi & Gửi Email Quản Lý
-- **Tổng hợp tuần chuẩn xác**: Hợp nhất kết quả quét nền, các lượt quét lại chọn lọc cùng snapshot và lịch sử duyệt tay theo đúng khóa buổi học.
+- **Tổng hợp tuần chuẩn xác & Tương thích lịch sử (DB-B)**: Hợp nhất kết quả quét nền, các lượt quét lại chọn lọc, lịch sử duyệt tay và dữ liệu lịch sử cũ trong SQLite theo đúng khóa buổi học.
 - **Phân cấp mức độ cảnh báo trực quan**:
-  - **Mức Đỏ (`❌`)**: Chưa gửi báo cáo Zalo (`❌ Chưa nhận xét`) hoặc chưa hoàn tất nhận xét buổi học trên LMS.
-  - **Mức Cảnh báo Vàng (`⚠️`)**: Chưa nộp SPCK hoặc SPCK chưa có nhận xét trong bảng Email Quản lý, kèm danh sách nhắc nhở chi tiết từng hạng mục QC.
-- **Đa định dạng xuất bản**: Xuất file CSV chuẩn `UTF-8 BOM` mở trực tiếp bằng Excel, bảng HTML tương thích Webmail doanh nghiệp / Gmail, sao chép nhanh danh sách nhắc giảng viên 1-Click và gửi SMTP TLS có kiểm soát `allowlist` người nhận.
+  - **Mức Đỏ (`❌`)**: Chưa gửi báo cáo Zalo (`❌ Chưa nhận xét`) hoặc (khi bật kiểm tra LMS) chưa hoàn tất nhận xét buổi học trên LMS.
+  - **Mức Cảnh báo Vàng (`⚠️`)**: Cảnh báo SPCK khi bật kiểm tra LMS, kèm danh sách nhắc nhở chi tiết từng hạng mục QC (đã lọc PII Teaching AI QC).
+- **Đa định dạng xuất bản**: Xuất file CSV chuẩn `UTF-8 BOM` (**7 cột** mặc định ở chế độ chỉ-Zalo, **8 cột** khi bật lại LMS), bảng HTML tương thích Webmail doanh nghiệp / Gmail, sao chép nhanh danh sách nhắc giảng viên 1-Click và gửi SMTP TLS có kiểm soát `allowlist` người nhận.
 
-### 4. Đối Chiếu & Tích LMS Tự Động
-- Quét trực tiếp danh sách lớp quá hạn điểm danh / nhận xét trên Web LMS (hoặc từ ảnh chụp), đối chiếu với bảng BCNB tuần hiện tại để dựng bảng xem trước **Dự kiến tick** vs **Không tick**.
+### 4. Đối Chiếu & Tích LMS Tự Động (sau cờ `ZALO_LMS_CHECK_ENABLED=true`)
+- Quét trực tiếp danh sách lớp quá hạn điểm danh / nhận xét trên Web LMS (hoặc từ ảnh chụp), đối chiếu với bảng BCNB tuần hiện tại để dựng bảng xem trước **Dự kiến tick** vs **Không tick** (khi `ZALO_LMS_CHECK_ENABLED=false`, các endpoint `/api/lms/*` dừng fail-closed `409 LMS_CHECK_DISABLED`).
 - Cho phép chọn/bỏ chọn từng lớp, khóa toàn vẹn kế hoạch bằng mã băm dùng một lần (`plan_digest` + `selection_digest`) trước khi thực thi.
 
 ### 5. Trích Xuất Học Viên & Điền Google Form
-- Lấy trực tiếp danh sách học viên theo mã lớp từ LMS hoặc trích xuất qua OCR Gemini từ ảnh danh sách lớp.
+- Lấy trực tiếp danh sách học viên đang học theo mã lớp từ LMS (hỗ trợ cả lớp không quá hạn và hậu tố `-HB`) hoặc trích xuất qua OCR Gemini từ ảnh danh sách lớp.
 - Hỗ trợ cấu hình ánh xạ câu hỏi (`Q&A Mapping`), câu hỏi trắc nghiệm / dropdown, khóa chống gửi trùng (`idempotency`), giới hạn tốc độ và lưu ảnh chụp biểu mẫu đã ẩn danh tên học viên.
 
 ---
@@ -51,7 +49,7 @@
 flowchart LR
     UI["Giao diện Web Tactile 3D<br/>(Jinja2 + Vanilla JS)"] --> API["FastAPI App & Routers<br/>(Auth, CSRF, Rate/Body Guard)"]
     API --> JD["Job Dispatcher<br/>(Heartbeat, Cancel, Lease)"]
-    JD --> SVC["Core Services<br/>(Zalo, LMS/SPCK QC, BCNB, Form, Email)"]
+    JD --> SVC["Core Services<br/>(Zalo, Báo cáo GV, LMS/SPCK QC, BCNB, Form, Email)"]
     SVC --> DB[("SQLite + aiosqlite<br/>(19 bảng + External Audit)")]
     SVC --> PW["Playwright Gateways<br/>(Persistent Profile Lock)"]
     SVC --> AI["Gemini AI Gateways<br/>(OCR & PII-Scrubbed Review)"]
@@ -60,12 +58,12 @@ flowchart LR
 
 | Thành phần | Công nghệ sử dụng |
 |---|---|
-| **Backend & API** | Python `3.14`, FastAPI `0.136`, Uvicorn `0.49` (`46` paths / `49` OpenAPI operations) |
+| **Backend & API** | Python `3.14`, FastAPI `0.136`, Uvicorn `0.49` (`57` paths / `60` OpenAPI operations) |
 | **Tự động hóa trình duyệt** | Playwright `1.60` (Chromium, persistent profile + file lock độc quyền) |
 | **AI & Xử lý ngôn ngữ/ảnh** | Google Gemini (`google-genai`), kết hợp bộ phân loại luật tất định |
 | **Cơ sở dữ liệu** | SQLite (`aiosqlite`), migration có kiểm tra checksum, sao lưu nóng & diễn tập khôi phục |
 | **Giao diện người dùng** | Jinja2 Templates, Vanilla JavaScript, Tactile High-Contrast UI (WCAG AA) |
-| **Kiểm định chất lượng** | `unittest` (`749` tests), `coverage` (`79.4%` branch), `ruff`, `mypy` (`80` files), Node JS contract check |
+| **Kiểm định chất lượng** | `unittest` (`858` tests), `coverage` (`80.9%` branch), `ruff`, `mypy` (`84` files), Node JS contract check |
 
 ---
 
@@ -73,17 +71,17 @@ flowchart LR
 
 ```text
 zaloAutomation/
-├── main.py                     # Khởi tạo FastAPI app, middleware bảo mật & gắn routers
-├── api/                        # 11 module HTTP routes (Zalo, Lớp Hôm Nay, LMS, Google Form, Jobs, Auth, Health...)
+├── main.py                     # Khởi tạo FastAPI app, middleware bảo mật & gắn 12 routers
+├── api/                        # 12 module HTTP routes (Zalo, Workflow, Báo cáo GV, LMS, Google Form, Jobs, Auth, Health...)
 ├── core/                       # Cấu hình bất biến, DI Container, phân quyền RBAC & kiểm tra readiness
-├── services/                   # Nghiệp vụ cốt lõi (quét Zalo, Lớp Hôm Nay, chấm LMS/SPCK, ghi BCNB, Email, Dispatcher)
+├── services/                   # Nghiệp vụ cốt lõi (quét Zalo, Workflow, Báo cáo GV, chấm LMS/SPCK, ghi BCNB, Email, Dispatcher)
 ├── classifiers/                # Bộ phân loại tin nhắn báo cáo Zalo theo luật & trích xuất ngày/buổi
 ├── googleform_autosubmit/      # Cấu hình môi trường, OCR danh sách lớp & trình điền Google Form
 ├── repositories/               # Truy cập dữ liệu SQLite (jobs, snapshots, reports, external_action_audit)
 ├── db/                         # Quản lý schema, migrations, sao lưu nóng & kiểm tra khôi phục
-├── templates/ & static/        # Giao diện Dashboard & Lớp Hôm Nay (5 khu vực), CSS Tactile 3D & JavaScript frontend
+├── templates/ & static/        # Giao diện 5 khu vực (Zalo Auto, Báo cáo GV, Nộp Google Form, Cấu hình Nhóm, Chẩn đoán & Nhật ký)
 ├── scripts/                    # Khởi chạy local, kiểm tra bảo mật/bí mật, sao lưu & công cụ vận hành
-├── tests/                      # 749 bài kiểm thử tự động & các cổng kiểm tra hợp đồng giao diện/kiến trúc
+├── tests/                      # 858 bài kiểm thử tự động & các cổng kiểm tra hợp đồng giao diện/kiến trúc
 ├── START.bat                   # Script khởi động nhanh ứng dụng trên Windows
 ├── DANG_NHAP_ZALO.bat          # Script mở hồ sơ trình duyệt để đăng nhập sẵn Zalo Web
 └── CHECK_QUALITY.ps1           # Cổng kiểm định chất lượng toàn diện (chế độ cô lập -Isolated)

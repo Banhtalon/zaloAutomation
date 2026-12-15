@@ -747,7 +747,11 @@ class JobRepository:
             "cancel_requested": bool(row[10]),
             "attempt": row[11] or 1,
             "retry_of_job_id": row[12],
-            "retryable": bool(row[13]),
+            "retryable": (
+                False
+                if str(row[1] or "").strip().upper() == "TODAY_REALTIME_SYNC"
+                else bool(row[13])
+            ),
             "recoverable": bool(row[14]),
             "mutates_external": bool(row[15]),
             "recovery_note": row[17],
@@ -864,6 +868,37 @@ class JobRepository:
                 rows = await cursor.fetchall()
 
             for job_id, job_type, status, recoverable, mutates_external, payload in rows:
+                if str(job_type or "").strip().upper() == "TODAY_REALTIME_SYNC":
+                    note = (
+                        "TODAY_REALTIME_SYNC feature removed; external mutation may be incomplete; review audit before manual follow-up."
+                        if mutates_external
+                        else "TODAY_REALTIME_SYNC feature removed; interrupted job stopped safely without recovery."
+                    )
+                    await db.execute(
+                        """
+                        UPDATE scan_jobs SET status = 'FAILED', finished_at = ?,
+                            heartbeat_at = NULL, lease_owner = NULL,
+                            lease_expires_at = NULL, deadline_at = NULL,
+                            queue_position = NULL, recovery_note = ?, progress = 100,
+                            message = ?
+                        WHERE id = ? AND status IN ('PENDING', 'RUNNING')
+                        """,
+                        (
+                            now,
+                            note,
+                            "Tính năng Lớp Hôm Nay (Live) đã được gỡ bỏ; job cũ đã dừng an toàn.",
+                            job_id,
+                        ),
+                    )
+                    await self._insert_event(
+                        db,
+                        job_id,
+                        "RECOVERY_BLOCKED",
+                        status,
+                        "FAILED",
+                        note,
+                    )
+                    continue
                 has_payload = bool(_parse_json(payload, None))
                 durable_zalo_targets = False
                 if status == "RUNNING" and job_type == "ZALO_SCAN" and has_payload:

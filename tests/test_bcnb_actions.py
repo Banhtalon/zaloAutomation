@@ -1,10 +1,17 @@
 from datetime import datetime
+import hashlib
 import json
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from core.time_utils import BUSINESS_TIMEZONE
+from db.database import database_context, init_db
+from repositories.audit_repository import AuditRepository
+from repositories.evidence_repository import EvidenceRepository
+from repositories.job_repository import JobRepository
 from services.bcnb_actions import (
     _CLICK_CHECKBOX_FALLBACK_JS,
     _UPDATE_CHECKER_NOTE_JS,
@@ -3224,6 +3231,1129 @@ function buildDom(noteAttr, fetchPayload, opts = {{}}) {{
         self.assertEqual(out["noteConflictLink"]["error"], "SESSION_ROW_CLASS_MISMATCH")
         self.assertFalse(out["noteConflictCodeStd"]["ok"])
         self.assertEqual(out["noteConflictCodeStd"]["error"], "SESSION_ROW_CLASS_MISMATCH")
+
+
+def _make_fake_bcnb_cell():
+    checkbox = MagicMock()
+    checkbox.count = AsyncMock(return_value=1)
+    checkbox.is_checked = AsyncMock(return_value=False)
+    cell = MagicMock()
+    cell.locator.return_value.first = checkbox
+    return cell
+
+
+def _make_fake_bcnb_row(
+    *,
+    class_code: str,
+    lesson: str,
+    date_str: str,
+    date_iso: str,
+    session_id: str,
+    zalo_deadline: str = "15/11/2026",
+    lms_deadline: str = "15/11/2026",
+    nx_zalo_checked: bool = False,
+    nx_lms_checked: bool = False,
+) -> dict:
+    return {
+        "cells": [_make_fake_bcnb_cell() for _ in range(15)],
+        "ma_lop": class_code,
+        "buoi_so": lesson,
+        "ngay_hoc": date_str,
+        "ngay_hoc_iso": date_iso,
+        "bcnb_session_id": session_id,
+        "zalo_deadline": zalo_deadline,
+        "lms_deadline": lms_deadline,
+        "nx_zalo_checked": nx_zalo_checked,
+        "nx_lms_checked": nx_lms_checked,
+        "qc_issue_note": "",
+        "instructor_note": "",
+    }
+
+
+class BcnbUpdateReportsStageAndSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.tmpdir.name) / "bcnb_stage_safety.sqlite3")
+        self.evidence_root = str(Path(self.tmpdir.name) / "screenshots")
+        init_db(self.db_path)
+        self.db_ctx = database_context(self.db_path)
+        self.db_ctx.__enter__()
+        self.job_repo = JobRepository()
+        self.audit_repo = AuditRepository()
+        self.evidence_repo = EvidenceRepository()
+
+    async def asyncTearDown(self) -> None:
+        self.db_ctx.__exit__(None, None, None)
+        self.tmpdir.cleanup()
+
+    async def test_update_bcnb_reports_tick_lms_3_stage_and_skips_unready(self) -> None:
+        from services.zalo_bcnb_service import update_bcnb_reports
+
+        now_dt = datetime(2026, 11, 14, 18, 0, tzinfo=BUSINESS_TIMEZONE)
+        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        page = MagicMock()
+        audit_repo = AsyncMock()
+        job_repo = AsyncMock()
+
+        ready_res = {
+            "group": "MindX - VT-PTA01 (08:00-10:00)",
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 5},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+            "lms_spck": {"status": "COMPLETE", "submitted_count": 5, "missing_comment_count": 0},
+            "scan_target": {
+                "week": 45,
+                "year": 2026,
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "bcnb_session_id": "sess-pta-12",
+            },
+            "evidence": {
+                "date_context": {
+                    "target_week": 45,
+                    "target_year": 2026,
+                    "target_class_code": "VT-PTA01",
+                    "target_lesson": "12",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+                "images": {"proof": {"path": "/api/evidence/1/a.png", "sha256": "ABC"}},
+            },
+        }
+        unready_res = {
+            "group": "MindX - VT-JS01 (10:00-12:00)",
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 4},
+            "lms_comments": {"status": "MISSING", "submitted_count": 0},
+            "lms_spck": {"status": "COMPLETE", "submitted_count": 4, "missing_comment_count": 0},
+            "scan_target": {
+                "week": 45,
+                "year": 2026,
+                "class_code": "VT-JS01",
+                "lesson": "8",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "bcnb_session_id": "sess-js-8",
+            },
+            "evidence": {
+                "date_context": {
+                    "target_week": 45,
+                    "target_year": 2026,
+                    "target_class_code": "VT-JS01",
+                    "target_lesson": "8",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+                "images": {"proof": {"path": "/api/evidence/1/b.png", "sha256": "DEF"}},
+            },
+        }
+
+        row_pta = _make_fake_bcnb_row(
+            class_code="VT-PTA01",
+            lesson="12",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-pta-12",
+        )
+        row_js = _make_fake_bcnb_row(
+            class_code="VT-JS01",
+            lesson="8",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-js-8",
+        )
+        read_rows = AsyncMock(return_value=[row_pta, row_js])
+        tick_mock = AsyncMock(return_value="VERIFIED")
+        note_mock = AsyncMock(return_value="NO_CHANGE")
+
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", read_rows),
+            patch("services.zalo_bcnb_service.resolve_report_columns", AsyncMock(return_value=(3, 4, 5))),
+            patch("services.zalo_bcnb_service.resolve_lms_columns", AsyncMock(return_value=(0, 6))),
+            patch("services.zalo_bcnb_service.execute_verified_checkbox_action", tick_mock),
+            patch("services.zalo_bcnb_service.execute_verified_checker_note_action", note_mock),
+            patch(
+                "services.zalo_bcnb_service.fetch_and_evaluate_lms_quality",
+                AsyncMock(return_value={"VT-PTA01": [{}], "VT-JS01": [{}]}),
+            ),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+        ):
+            summary = await update_bcnb_reports(
+                page,
+                job_id=77,
+                execution_mode="production",
+                scan_results=[ready_res, unready_res],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+                job_repo=job_repo,
+                audit_repo=audit_repo,
+                tick_lms=True,
+            )
+
+        self.assertEqual(summary["updated_count"], 2)
+        self.assertEqual(summary["lms_updated_count"], 1)
+        self.assertEqual(len(summary["lms_target_outcomes"]), 1)
+        self.assertEqual(summary["lms_target_outcomes"][0]["class_code"], "VT-PTA01")
+        self.assertEqual(summary["lms_target_outcomes"][0]["status"], "VERIFIED")
+        self.assertTrue(ready_res.get("nx_zalo_checked"))
+        self.assertTrue(ready_res.get("nx_lms_checked"))
+        self.assertIs(unready_res.get("nx_lms_checked"), False)
+
+        action_types = [call.kwargs["action_type"] for call in tick_mock.await_args_list]
+        self.assertEqual(
+            action_types,
+            ["BCNB_REPORT_TICK", "BCNB_LMS_TICK", "BCNB_REPORT_TICK"],
+        )
+        lms_call_kwargs = tick_mock.await_args_list[1].kwargs
+        self.assertEqual(lms_call_kwargs["column_kind"], "lms")
+        self.assertEqual(lms_call_kwargs["session_id"], "sess-pta-12")
+        self.assertEqual(lms_call_kwargs["class_date_iso"], "2026-11-14")
+        self.assertFalse(lms_call_kwargs["require_evidence_registry"])
+
+    async def test_update_bcnb_reports_excludes_missing_zalo_group_rows_from_bcnb_ticks_and_notes(
+        self,
+    ) -> None:
+        from services.zalo_bcnb_service import update_bcnb_reports
+
+        now_dt = datetime(2026, 11, 14, 15, 0, tzinfo=BUSINESS_TIMEZONE)
+        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        page = MagicMock()
+        audit_repo = AsyncMock()
+        job_repo = AsyncMock()
+
+        ready_pta = {
+            "group": "MindX - VT-PTA01 (08:00-10:00)",
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "missing_zalo_group": False,
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 4},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 4},
+            "lms_spck": {"status": "COMPLETE", "submitted_count": 4, "missing_comment_count": 0},
+            "scan_target": {
+                "week": 45,
+                "year": 2026,
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "bcnb_session_id": "sess-45-pta",
+            },
+            "evidence": {
+                "date_context": {
+                    "target_week": 45,
+                    "target_year": 2026,
+                    "target_class_code": "VT-PTA01",
+                    "target_lesson": "12",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+                "images": {"proof": {"path": "/api/evidence/78/pta.png", "sha256": "AAA"}},
+            },
+        }
+        missing_group_res = {
+            "group": "",
+            "class_code": "VT-UNMATCHED-01",
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "missing_zalo_group": True,
+            "zalo_content_issues": ["[Zalo] Thiếu ảnh buổi học"],
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 4},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 4},
+            "lms_spck": {"status": "NOT_APPLICABLE", "submitted_count": 0, "missing_comment_count": 0},
+            "scan_target": {
+                "week": 45,
+                "year": 2026,
+                "class_code": "VT-UNMATCHED-01",
+                "lesson": "5",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "bcnb_session_id": "sess-45-unmatched",
+                "missing_zalo_group": True,
+            },
+            "evidence": {
+                "date_context": {
+                    "target_week": 45,
+                    "target_year": 2026,
+                    "target_class_code": "VT-UNMATCHED-01",
+                    "target_lesson": "5",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+                "images": {"proof": {"path": "/api/evidence/78/unmatched.png", "sha256": "BBB"}},
+            },
+        }
+        row_pta = _make_fake_bcnb_row(
+            class_code="VT-PTA01",
+            lesson="12",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-45-pta",
+        )
+        row_unmatched = _make_fake_bcnb_row(
+            class_code="VT-UNMATCHED-01",
+            lesson="5",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-45-unmatched",
+        )
+        tick_mock = AsyncMock(return_value="VERIFIED")
+        note_mock = AsyncMock(return_value="VERIFIED")
+
+        async def _read_w45_rows(*args, week=45, **kwargs):
+            return [row_pta, row_unmatched] if int(week) == 45 else []
+
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", AsyncMock(side_effect=_read_w45_rows)),
+            patch("services.zalo_bcnb_service.resolve_report_columns", AsyncMock(return_value=(3, 4, 5))),
+            patch("services.zalo_bcnb_service.resolve_lms_columns", AsyncMock(return_value=(0, 6))),
+            patch("services.zalo_bcnb_service.execute_verified_checkbox_action", tick_mock),
+            patch("services.zalo_bcnb_service.execute_verified_checker_note_action", note_mock),
+            patch(
+                "services.zalo_bcnb_service.fetch_and_evaluate_lms_quality",
+                AsyncMock(return_value={"VT-PTA01": [{}], "VT-UNMATCHED-01": [{}]}),
+            ),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+        ):
+            summary = await update_bcnb_reports(
+                page,
+                job_id=78,
+                execution_mode="production",
+                scan_results=[ready_pta, missing_group_res],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+                job_repo=job_repo,
+                audit_repo=audit_repo,
+                tick_lms=True,
+            )
+
+        self.assertEqual(summary["updated_count"], 1)
+        self.assertEqual(summary["lms_updated_count"], 1)
+        ticked_classes = [(c.kwargs["class_code"], c.kwargs["action_type"]) for c in tick_mock.await_args_list]
+        self.assertEqual(
+            ticked_classes,
+            [("VT-PTA01", "BCNB_REPORT_TICK"), ("VT-PTA01", "BCNB_LMS_TICK")],
+        )
+        self.assertTrue(all(cls != "VT-UNMATCHED-01" for cls, _ in ticked_classes))
+        noted_classes = [c.kwargs.get("class_code") for c in note_mock.await_args_list]
+        self.assertNotIn("VT-UNMATCHED-01", noted_classes)
+
+        # Stage C notes_only mode also enforces _is_missing_zalo_group_result guard
+        note_mock.reset_mock()
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", AsyncMock(side_effect=_read_w45_rows)),
+            patch("services.zalo_bcnb_service.execute_verified_checker_note_action", note_mock),
+            patch(
+                "services.zalo_bcnb_service.fetch_and_evaluate_lms_quality",
+                AsyncMock(return_value={"VT-UNMATCHED-01": [{}]}),
+            ),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+        ):
+            await update_bcnb_reports(
+                page,
+                job_id=78,
+                execution_mode="production",
+                scan_results=[missing_group_res],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+                job_repo=job_repo,
+                audit_repo=audit_repo,
+                tick_lms=False,
+                notes_only=True,
+            )
+        note_mock.assert_not_awaited()
+
+    async def test_update_bcnb_reports_rejects_stage_b_lms_tick_when_reload_loses_session_id(
+        self,
+    ) -> None:
+        from services.zalo_bcnb_service import update_bcnb_reports
+
+        now_dt = datetime(2026, 11, 14, 15, 0, tzinfo=BUSINESS_TIMEZONE)
+        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        page = MagicMock()
+        audit_repo = AsyncMock()
+        job_repo = AsyncMock()
+
+        ready_res = {
+            "group": "MindX - VT-PTA01 (08:00-10:00)",
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 5},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+            "lms_spck": {"status": "COMPLETE", "submitted_count": 5, "missing_comment_count": 0},
+            "scan_target": {
+                "week": 45,
+                "year": 2026,
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "bcnb_session_id": "sess-A",
+            },
+            "evidence": {
+                "date_context": {
+                    "target_week": 45,
+                    "target_year": 2026,
+                    "target_class_code": "VT-PTA01",
+                    "target_lesson": "12",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+                "images": {"proof": {"path": "/api/evidence/1/a.png", "sha256": "ABC"}},
+            },
+        }
+        initial_row = _make_fake_bcnb_row(
+            class_code="VT-PTA01",
+            lesson="12",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-A",
+        )
+        reloaded_missing_sid = _make_fake_bcnb_row(
+            class_code="VT-PTA01",
+            lesson="12",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="",
+        )
+        w45_reads = 0
+
+        async def _read_side_effect(*args, week=45, **kwargs):
+            nonlocal w45_reads
+            if int(week) != 45:
+                return []
+            w45_reads += 1
+            return [initial_row] if w45_reads == 1 else [reloaded_missing_sid]
+
+        read_rows = AsyncMock(side_effect=_read_side_effect)
+        tick_mock = AsyncMock(return_value="VERIFIED")
+
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", read_rows),
+            patch("services.zalo_bcnb_service.resolve_report_columns", AsyncMock(return_value=(3, 4, 5))),
+            patch("services.zalo_bcnb_service.resolve_lms_columns", AsyncMock(return_value=(0, 6))),
+            patch("services.zalo_bcnb_service.execute_verified_checkbox_action", tick_mock),
+            patch("services.zalo_bcnb_service.execute_verified_checker_note_action", AsyncMock(return_value="NO_CHANGE")),
+            patch("services.zalo_bcnb_service.fetch_and_evaluate_lms_quality", AsyncMock(return_value={"VT-PTA01": [{}]})),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+        ):
+            summary = await update_bcnb_reports(
+                page,
+                job_id=88,
+                execution_mode="production",
+                scan_results=[ready_res],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+                job_repo=job_repo,
+                audit_repo=audit_repo,
+                tick_lms=True,
+            )
+
+        self.assertEqual([c.kwargs["action_type"] for c in tick_mock.await_args_list], ["BCNB_REPORT_TICK"])
+        self.assertEqual(summary["lms_updated_count"], 0)
+        self.assertEqual(len(summary["lms_failed_targets"]), 1)
+
+    async def test_update_bcnb_reports_sanitizes_raw_exceptions(self) -> None:
+        from services.zalo_bcnb_service import update_bcnb_reports
+
+        now_dt = datetime(2026, 11, 14, 15, 0, tzinfo=BUSINESS_TIMEZONE)
+        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        page = MagicMock()
+        audit_repo = AsyncMock()
+        job_repo = AsyncMock()
+
+        ready_res = {
+            "group": "MindX - VT-PTA01 (08:00-10:00)",
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 5},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+            "lms_spck": {"status": "COMPLETE", "submitted_count": 5, "missing_comment_count": 0},
+            "scan_target": {
+                "week": 45,
+                "year": 2026,
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "bcnb_session_id": "sess-pta-12",
+            },
+            "evidence": {
+                "date_context": {
+                    "target_week": 45,
+                    "target_year": 2026,
+                    "target_class_code": "VT-PTA01",
+                    "target_lesson": "12",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+                "images": {"proof": {"path": "/api/evidence/1/a.png", "sha256": "ABC"}},
+            },
+        }
+        row_pta = _make_fake_bcnb_row(
+            class_code="VT-PTA01",
+            lesson="12",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-pta-12",
+        )
+        read_rows = AsyncMock(return_value=[row_pta])
+        tick_mock = AsyncMock(side_effect=["VERIFIED", RuntimeError("SECRET_INTERNAL_RAW_ERR")])
+
+        bcnb_logs: list[str] = []
+
+        def _capture_bcnb_log(msg: str, *args, **kwargs):
+            bcnb_logs.append(str(msg))
+
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", read_rows),
+            patch("services.zalo_bcnb_service.resolve_report_columns", AsyncMock(return_value=(3, 4, 5))),
+            patch("services.zalo_bcnb_service.resolve_lms_columns", AsyncMock(return_value=(0, 6))),
+            patch("services.zalo_bcnb_service.execute_verified_checkbox_action", tick_mock),
+            patch("services.zalo_bcnb_service.execute_verified_checker_note_action", AsyncMock(return_value="NO_CHANGE")),
+            patch("services.zalo_bcnb_service.fetch_and_evaluate_lms_quality", AsyncMock(return_value={"VT-PTA01": [{}]})),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+            patch("services.zalo_bcnb_service.log_message", side_effect=_capture_bcnb_log),
+        ):
+            summary = await update_bcnb_reports(
+                page,
+                job_id=89,
+                execution_mode="production",
+                scan_results=[ready_res],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+                job_repo=job_repo,
+                audit_repo=audit_repo,
+                tick_lms=True,
+            )
+
+        self.assertNotIn("SECRET_INTERNAL_RAW_ERR", json.dumps(summary, ensure_ascii=False))
+        self.assertNotIn("SECRET_INTERNAL_RAW_ERR", "\n".join(bcnb_logs))
+        self.assertEqual(summary["lms_failed_targets"][0]["error_code"], "BCNB_LMS_TICK_FAILED")
+
+    async def test_update_bcnb_reports_lesson_14_exempt_row_ticks_report_and_lms(self) -> None:
+        from services.zalo_bcnb_service import update_bcnb_reports
+
+        now_dt = datetime(2026, 11, 14, 15, 0, tzinfo=BUSINESS_TIMEZONE)
+        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        page = MagicMock()
+        audit_repo = AsyncMock()
+        job_repo = AsyncMock()
+
+        row_b14 = _make_fake_bcnb_row(
+            class_code="VT-B14",
+            lesson="14",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-45-b14",
+        )
+        row_b14["week"] = 45
+        row_b14["year"] = 2026
+        tick_mock = AsyncMock(return_value="VERIFIED")
+
+        async def _attach_ready_lms(items, **_kwargs):
+            for it in items:
+                it["lms_attendance"] = {"status": "VERIFIED", "unverified_count": 0, "attended_count": 4}
+                it["lms_comments"] = {"status": "COMPLETE", "submitted_count": 4}
+                it["lms_spck"] = {"status": "COMPLETE", "submitted_count": 4, "missing_comment_count": 0}
+
+        async def _read_w45_only(*args, week=45, **kwargs):
+            return [row_b14] if int(week) == 45 else []
+
+        scan_results: list[dict] = []
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", AsyncMock(side_effect=_read_w45_only)),
+            patch("services.zalo_bcnb_service.resolve_report_columns", AsyncMock(return_value=(3, 4, 5))),
+            patch("services.zalo_bcnb_service.resolve_lms_columns", AsyncMock(return_value=(0, 6))),
+            patch("services.zalo_bcnb_service.execute_verified_checkbox_action", tick_mock),
+            patch("services.zalo_bcnb_service.execute_verified_checker_note_action", AsyncMock(return_value="NO_CHANGE")),
+            patch("services.zalo_bcnb_service.fetch_and_evaluate_lms_quality", AsyncMock(return_value={"VT-B14": [{}]})),
+            patch(
+                "services.zalo_bcnb_service.inspect_and_attach_quality_issues_async",
+                AsyncMock(side_effect=_attach_ready_lms),
+            ),
+        ):
+            summary = await update_bcnb_reports(
+                page,
+                job_id=91,
+                execution_mode="production",
+                scan_results=scan_results,
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                    "exempt_targets": [
+                        {
+                            "group_name": "MindX - VT-B14 (08:00-10:00)",
+                            "person": "GV B14",
+                            "class_code": "VT-B14",
+                            "lesson": "14",
+                            "class_date": "14/11/2026",
+                            "class_date_iso": "2026-11-14",
+                            "week": 45,
+                            "year": 2026,
+                            "khoi": "Coding",
+                            "bcnb_session_id": "sess-45-b14",
+                            "missing_zalo_group": False,
+                        }
+                    ],
+                },
+                job_repo=job_repo,
+                audit_repo=audit_repo,
+                tick_lms=True,
+            )
+
+        self.assertEqual(summary["updated_count"], 1)
+        self.assertEqual(summary["lms_updated_count"], 1)
+        self.assertEqual(len(scan_results), 1)
+        self.assertEqual(scan_results[0]["evidence_state"], "LESSON_14_EXEMPTION")
+        self.assertTrue(scan_results[0].get("nx_zalo_checked"))
+        self.assertTrue(scan_results[0].get("nx_lms_checked"))
+        ticked = [(c.kwargs["class_code"], c.kwargs["action_type"]) for c in tick_mock.await_args_list]
+        self.assertEqual(
+            ticked,
+            [("VT-B14", "BCNB_REPORT_TICK"), ("VT-B14", "BCNB_LMS_TICK")],
+        )
+
+    async def test_update_bcnb_reports_selected_target_keys_matches_zero_padded_lesson_08(
+        self,
+    ) -> None:
+        from services.zalo_bcnb_service import update_bcnb_reports
+
+        now_dt = datetime(2026, 11, 14, 15, 0, tzinfo=BUSINESS_TIMEZONE)
+        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        page = MagicMock()
+        audit_repo = AsyncMock()
+        job_repo = AsyncMock()
+
+        target_js08 = {
+            "group_name": "MindX - VT-JS01 (08:00-10:00)",
+            "person": "GV JS01",
+            "class_code": "VT-JS01",
+            "lesson": "08",
+            "class_date": "14/11/2026",
+            "class_date_iso": "2026-11-14",
+            "week": 46,
+            "year": 2026,
+            "khoi": "Coding",
+            "bcnb_session_id": "sess-46-js08",
+        }
+        target_other = {
+            "group_name": "MindX - VT-OTHER01 (08:00-10:00)",
+            "person": "GV Other",
+            "class_code": "VT-OTHER01",
+            "lesson": "09",
+            "class_date": "14/11/2026",
+            "class_date_iso": "2026-11-14",
+            "week": 46,
+            "year": 2026,
+            "khoi": "Coding",
+            "bcnb_session_id": "sess-46-other",
+        }
+        res_js08 = {
+            "group": target_js08["group_name"],
+            "person": target_js08["person"],
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 5},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+            "scan_target": dict(target_js08),
+            "evidence": {
+                "images": {"proof": {"path": "/api/evidence/92/js08.png", "sha256": "CCC"}},
+                "date_context": {
+                    "target_week": 46,
+                    "target_year": 2026,
+                    "target_class_code": "VT-JS01",
+                    "target_lesson": "08",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+            },
+        }
+        res_other = {
+            "group": target_other["group_name"],
+            "person": target_other["person"],
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 5},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+            "scan_target": dict(target_other),
+            "evidence": {
+                "images": {"proof": {"path": "/api/evidence/92/other.png", "sha256": "DDD"}},
+                "date_context": {
+                    "target_week": 46,
+                    "target_year": 2026,
+                    "target_class_code": "VT-OTHER01",
+                    "target_lesson": "09",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+            },
+        }
+        row_js08 = _make_fake_bcnb_row(
+            class_code="VT-JS01",
+            lesson="08",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-46-js08",
+        )
+        row_other = _make_fake_bcnb_row(
+            class_code="VT-OTHER01",
+            lesson="09",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-46-other",
+        )
+        tick_mock = AsyncMock(return_value="VERIFIED")
+
+        async def _read_w46_only(*args, week=46, **kwargs):
+            return [row_js08, row_other] if int(week) == 46 else []
+
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", AsyncMock(side_effect=_read_w46_only)),
+            patch("services.zalo_bcnb_service.resolve_report_columns", AsyncMock(return_value=(3, 4, 5))),
+            patch("services.zalo_bcnb_service.resolve_lms_columns", AsyncMock(return_value=(0, 6))),
+            patch("services.zalo_bcnb_service.execute_verified_checkbox_action", tick_mock),
+            patch("services.zalo_bcnb_service.execute_verified_checker_note_action", AsyncMock(return_value="NO_CHANGE")),
+            patch("services.zalo_bcnb_service.fetch_and_evaluate_lms_quality", AsyncMock(return_value={"VT-JS01": [{}]})),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+        ):
+            summary = await update_bcnb_reports(
+                page,
+                job_id=92,
+                execution_mode="production",
+                scan_results=[res_js08, res_other],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                    "targets": [target_js08, target_other],
+                    "selected_target_keys": ["2026-W46|VT-JS01|8|2026-11-14"],
+                },
+                job_repo=job_repo,
+                audit_repo=audit_repo,
+                tick_lms=True,
+            )
+
+        self.assertEqual(summary["updated_count"], 1)
+        self.assertEqual(summary["lms_updated_count"], 1)
+        ticked = [(c.kwargs["class_code"], c.kwargs["action_type"]) for c in tick_mock.await_args_list]
+        self.assertEqual(
+            ticked,
+            [("VT-JS01", "BCNB_REPORT_TICK"), ("VT-JS01", "BCNB_LMS_TICK")],
+        )
+
+    async def test_stage_a_report_tick_rejects_session_id_or_date_mismatch_on_reload(
+        self,
+    ) -> None:
+        from services.zalo_bcnb_service import update_bcnb_reports
+
+        now_dt = datetime(2026, 11, 14, 15, 0, tzinfo=BUSINESS_TIMEZONE)
+        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        job_id = await self.job_repo.create_job(
+            "ZALO_SCAN",
+            {"execution_mode": "production"},
+            mutates_external=True,
+        )
+        shot_bytes = b"\x89PNG\r\n\x1a\nstagea_proof"
+        shot_sha = hashlib.sha256(shot_bytes).hexdigest().upper()
+        shot_file = Path(self.evidence_root) / f"job-{job_id}" / "stagea.png"
+        shot_file.parent.mkdir(parents=True, exist_ok=True)
+        shot_file.write_bytes(shot_bytes)
+        public_path = f"/api/evidence/{job_id}/stagea.png"
+        await self.evidence_repo.register_artifact(
+            job_id=job_id,
+            public_path=public_path,
+            stored_path=str(shot_file),
+            capture_type="proof",
+            expected_sha256=shot_sha,
+        )
+
+        ready_res = {
+            "group": "MindX - VT-PTA01 (08:00-10:00)",
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "scan_target": {
+                "week": 45,
+                "year": 2026,
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "bcnb_session_id": "sess-A",
+            },
+            "evidence": {
+                "date_context": {
+                    "target_week": 45,
+                    "target_year": 2026,
+                    "target_class_code": "VT-PTA01",
+                    "target_lesson": "12",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+                "images": {"proof": {"path": public_path, "sha256": shot_sha}},
+            },
+        }
+        initial_row = _make_fake_bcnb_row(
+            class_code="VT-PTA01",
+            lesson="12",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-A",
+        )
+
+        class _FakeCell:
+            def __init__(self, text: str = "", checkbox=None) -> None:
+                self._text = text
+                self._checkbox = checkbox
+
+            async def inner_text(self) -> str:
+                return self._text
+
+            def locator(self, selector: str):
+                cb = self._checkbox
+
+                class _BoxLoc:
+                    @property
+                    def first(self):
+                        return cb
+
+                return _BoxLoc()
+
+        class _FakeReloadCheckbox:
+            async def count(self) -> int:
+                return 1
+
+            async def is_checked(self) -> bool:
+                return True
+
+        class _FakeRow:
+            def __init__(self, cells: list[_FakeCell], sid: str, is_header: bool = False) -> None:
+                self._cells = cells
+                self._sid = sid
+                self._is_header = is_header
+
+            async def get_attribute(self, name: str) -> str:
+                return self._sid if name == "data-session-id" else ""
+
+            def locator(self, selector: str):
+                row_ref = self
+
+                class _CellLoc:
+                    async def all(self):
+                        if row_ref._is_header:
+                            return row_ref._cells if selector == "th, td" else []
+                        return [] if selector == "th, td" else row_ref._cells
+
+                return _CellLoc()
+
+        class _EmptyLoc:
+            @property
+            def first(self):
+                return self
+
+            async def count(self) -> int:
+                return 0
+
+            async def all(self):
+                return []
+
+        class _FakeReloadPage:
+            async def reload(self, **kwargs) -> None:
+                return None
+
+            def locator(self, selector: str):
+                if selector != "table tr":
+                    return _EmptyLoc()
+                header = _FakeRow(
+                    [_FakeCell(h) for h in ("Mã lớp", "Buổi", "Ngày học", "NX Zalo", "NX LMS")],
+                    sid="",
+                    is_header=True,
+                )
+                # Same class_code & lesson, same date, checked=True, BUT wrong session_id after reload!
+                reloaded_wrong_sid = _FakeRow(
+                    [
+                        _FakeCell("VT-PTA01"),
+                        _FakeCell("12"),
+                        _FakeCell("14/11/2026"),
+                        _FakeCell("", checkbox=_FakeReloadCheckbox()),
+                        _FakeCell(""),
+                    ],
+                    sid="sess-OTHER",
+                )
+
+                class _TableLoc:
+                    @property
+                    def first(self):
+                        return header
+
+                    async def all(self):
+                        return [header, reloaded_wrong_sid]
+
+                return _TableLoc()
+
+        fake_page = _FakeReloadPage()
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", AsyncMock(return_value=[initial_row])),
+            patch("services.zalo_bcnb_service.resolve_report_columns", AsyncMock(return_value=(0, 1, 3))),
+            patch("services.zalo_bcnb_service.execute_verified_checker_note_action", AsyncMock(return_value="NO_CHANGE")),
+            patch("services.zalo_bcnb_service.fetch_and_evaluate_lms_quality", AsyncMock(return_value={"VT-PTA01": [{}]})),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+            patch("services.bcnb_safety.select_week_checked", AsyncMock(return_value=(45, 2026))),
+            patch("services.bcnb_safety.resolve_report_columns", AsyncMock(return_value=(0, 1, 3))),
+            patch("services.bcnb_actions.asyncio.sleep", AsyncMock()),
+        ):
+            summary = await update_bcnb_reports(
+                fake_page,
+                job_id=job_id,
+                execution_mode="production",
+                scan_results=[ready_res],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+                job_repo=self.job_repo,
+                audit_repo=self.audit_repo,
+                tick_lms=False,
+            )
+
+        self.assertEqual(summary["updated_count"], 0)
+        self.assertEqual(len(summary["failed_targets"]), 1)
+        self.assertEqual(summary["failed_targets"][0]["error_code"], "BCNB_REPORT_OUTCOME_UNKNOWN")
+        self.assertIsNot(ready_res.get("nx_zalo_checked"), True)
+        audits = await self.audit_repo.list_for_job(job_id)
+        self.assertEqual(audits[0]["outcome"], "UNKNOWN")
+
+    async def test_real_bcnb_actions_redact_exception_pii_from_logs_and_audit(self) -> None:
+        from services.zalo_bcnb_service import update_bcnb_reports
+
+        now_dt = datetime(2026, 11, 14, 15, 0, tzinfo=BUSINESS_TIMEZONE)
+        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        job_id = await self.job_repo.create_job(
+            "ZALO_SCAN",
+            {"execution_mode": "production"},
+            mutates_external=True,
+        )
+        shot_bytes = b"\x89PNG\r\n\x1a\npii_proof"
+        shot_sha = hashlib.sha256(shot_bytes).hexdigest().upper()
+        shot_file = Path(self.evidence_root) / f"job-{job_id}" / "pii.png"
+        shot_file.parent.mkdir(parents=True, exist_ok=True)
+        shot_file.write_bytes(shot_bytes)
+        public_path = f"/api/evidence/{job_id}/pii.png"
+        await self.evidence_repo.register_artifact(
+            job_id=job_id,
+            public_path=public_path,
+            stored_path=str(shot_file),
+            capture_type="proof",
+            expected_sha256=shot_sha,
+        )
+
+        ready_res = {
+            "group": "MindX - VT-PTA01 (08:00-10:00)",
+            "status": "✅ Đã báo cáo",
+            "evidence_state": "SUBMITTED_VERIFIED",
+            "submitted_for_bcnb": True,
+            "delay_days": 0,
+            "lms_attendance": {"status": "VERIFIED", "unverified_count": 0, "attended_count": 5},
+            "lms_comments": {"status": "COMPLETE", "submitted_count": 5},
+            "lms_spck": {"status": "COMPLETE", "submitted_count": 5, "missing_comment_count": 0},
+            "zalo_content_issues": ["[Zalo] Thiếu ảnh buổi học"],
+            "scan_target": {
+                "week": 45,
+                "year": 2026,
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "bcnb_session_id": "sess-pii-12",
+            },
+            "evidence": {
+                "date_context": {
+                    "target_week": 45,
+                    "target_year": 2026,
+                    "target_class_code": "VT-PTA01",
+                    "target_lesson": "12",
+                    "target_class_date": "2026-11-14",
+                },
+                "classifier_result": {"matched_ui_sent_at": "14/11/2026"},
+                "images": {"proof": {"path": public_path, "sha256": shot_sha}},
+            },
+        }
+        failing_row = _make_fake_bcnb_row(
+            class_code="VT-PTA01",
+            lesson="12",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-pii-12",
+        )
+        # Stage A NX Zalo checkbox click fails with PII exception text before write completes
+        failing_row["cells"][3].locator('input[type="checkbox"]').first.check = AsyncMock(
+            side_effect=RuntimeError("PII teacher.zalo@mindx.example phone=0912345678")
+        )
+        # Stage B NX LMS checkbox fails with PII exception text too
+        failing_row["cells"][5].locator('input[type="checkbox"]').first.check = AsyncMock(
+            side_effect=RuntimeError("PII teacher.lms@mindx.example phone=0987654321")
+        )
+
+        # Also test notes_only=True so real execute_verified_checker_note_action runs and fails with PII
+        note_row = _make_fake_bcnb_row(
+            class_code="VT-PTA01",
+            lesson="12",
+            date_str="14/11/2026",
+            date_iso="2026-11-14",
+            session_id="sess-pii-12",
+        )
+        note_page = MagicMock()
+        note_page.locator = MagicMock(return_value=MagicMock())
+
+        captured_logs: list[str] = []
+
+        def _capture_any_log(msg: str, *args, **kwargs) -> None:
+            captured_logs.append(str(msg))
+
+        dummy_page = MagicMock()
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", AsyncMock(return_value=[failing_row])),
+            patch("services.zalo_bcnb_service.resolve_report_columns", AsyncMock(return_value=(0, 1, 3))),
+            patch("services.zalo_bcnb_service.resolve_lms_columns", AsyncMock(return_value=(0, 5))),
+            patch(
+                "services.bcnb_actions.verify_checkbox_persisted",
+                AsyncMock(side_effect=RuntimeError("PII verify.secret@mindx.example 0900001111")),
+            ),
+            patch("services.zalo_bcnb_service.fetch_and_evaluate_lms_quality", AsyncMock(return_value={"VT-PTA01": [{}]})),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+            patch("services.bcnb_actions.asyncio.sleep", AsyncMock()),
+            patch("services.bcnb_actions.log_message", side_effect=_capture_any_log),
+            patch("services.zalo_bcnb_service.log_message", side_effect=_capture_any_log),
+        ):
+            summary_ticks = await update_bcnb_reports(
+                dummy_page,
+                job_id=job_id,
+                execution_mode="production",
+                scan_results=[ready_res],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+                job_repo=self.job_repo,
+                audit_repo=self.audit_repo,
+                tick_lms=True,
+            )
+
+        with (
+            patch("services.zalo_bcnb_service._read_bcnb_schedule_rows", AsyncMock(return_value=[note_row])),
+            patch("services.bcnb_actions.read_checker_note_by_session", AsyncMock(return_value=(True, ""))),
+            patch(
+                "services.bcnb_actions._post_checker_note_update",
+                AsyncMock(side_effect=RuntimeError("PII teacher.note@mindx.example phone=0977778888")),
+            ),
+            patch(
+                "services.bcnb_actions.verify_checker_note_persisted",
+                AsyncMock(side_effect=RuntimeError("PII note.verify@mindx.example 0966665555")),
+            ),
+            patch("services.zalo_bcnb_service.fetch_and_evaluate_lms_quality", AsyncMock(return_value={"VT-PTA01": [{}]})),
+            patch("services.zalo_bcnb_service.inspect_and_attach_quality_issues_async", AsyncMock()),
+            patch("services.bcnb_actions.asyncio.sleep", AsyncMock()),
+            patch("services.bcnb_actions.log_message", side_effect=_capture_any_log),
+            patch("services.zalo_bcnb_service.log_message", side_effect=_capture_any_log),
+        ):
+            summary_notes = await update_bcnb_reports(
+                note_page,
+                job_id=job_id,
+                execution_mode="production",
+                scan_results=[ready_res],
+                today=today,
+                now=now_dt,
+                scan_plan={
+                    "latest_week": {"week": 46, "year": 2026},
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+                job_repo=self.job_repo,
+                audit_repo=self.audit_repo,
+                tick_lms=False,
+                notes_only=True,
+            )
+
+        audits = await self.audit_repo.list_for_job(job_id)
+        joined_all = "\n".join(
+            [
+                "\n".join(captured_logs),
+                json.dumps(summary_ticks, ensure_ascii=False),
+                json.dumps(summary_notes, ensure_ascii=False),
+                json.dumps(audits, ensure_ascii=False),
+            ]
+        )
+        for pii in (
+            "teacher.zalo@mindx.example",
+            "0912345678",
+            "teacher.lms@mindx.example",
+            "0987654321",
+            "verify.secret@mindx.example",
+            "0900001111",
+            "teacher.note@mindx.example",
+            "0977778888",
+            "note.verify@mindx.example",
+            "0966665555",
+        ):
+            self.assertNotIn(pii, joined_all)
+        self.assertGreaterEqual(len(audits), 3)
 
 
 if __name__ == "__main__":

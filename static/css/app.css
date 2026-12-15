@@ -757,7 +757,6 @@ input::placeholder {
     overflow-y: visible !important;
 }
 
-#tab-today .table-scroll,
 #tab-teachers .table-scroll {
     flex: 1 0 auto !important;
     overflow-y: visible !important;

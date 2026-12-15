@@ -22,6 +22,7 @@ from services.zalo_preflight import effective_scan_worker_count
 router = APIRouter()
 
 _LMS_DISABLED_JOB_TYPES = frozenset({"LMS_ANALYSIS", "LMS_AUTOMATION"})
+_REMOVED_JOB_TYPES = frozenset({"TODAY_REALTIME_SYNC"})
 _SANITIZED_NOTE_KEYS = ("qc_issue_note", "planned_qc_issue_note", "issue_description")
 
 
@@ -248,21 +249,31 @@ async def retry_terminal_job(
     container: AppContainer = Depends(get_container),
 ):
     try:
-        if not _is_lms_check_enabled(container):
-            job_repo = getattr(container, "job_repo", None)
-            existing_job = (
-                await job_repo.get_job(job_id) if job_repo is not None else None
+        job_repo = getattr(container, "job_repo", None)
+        existing_job = (
+            await job_repo.get_job(job_id) if job_repo is not None else None
+        )
+        existing_job_type = (
+            str(existing_job.get("job_type") or "").strip().upper()
+            if isinstance(existing_job, dict)
+            else ""
+        )
+        if existing_job_type in _REMOVED_JOB_TYPES:
+            raise public_error(
+                409,
+                "FEATURE_REMOVED",
+                "Tính năng Lớp Hôm Nay (Live) đã được gỡ bỏ; không thể chạy lại job TODAY_REALTIME_SYNC.",
             )
-            if isinstance(existing_job, dict) and (
-                str(existing_job.get("job_type") or "").strip().upper()
-                in _LMS_DISABLED_JOB_TYPES
-            ):
-                raise public_error(
-                    409,
-                    "LMS_CHECK_DISABLED",
-                    "Tính năng kiểm tra & tích LMS đang tạm tắt (chế độ chỉ kiểm tra Zalo — Phương án A). "
-                    "Đặt ZALO_LMS_CHECK_ENABLED=true để bật lại.",
-                )
+        if (
+            not _is_lms_check_enabled(container)
+            and existing_job_type in _LMS_DISABLED_JOB_TYPES
+        ):
+            raise public_error(
+                409,
+                "LMS_CHECK_DISABLED",
+                "Tính năng kiểm tra & tích LMS đang tạm tắt (chế độ chỉ kiểm tra Zalo — Phương án A). "
+                "Đặt ZALO_LMS_CHECK_ENABLED=true để bật lại.",
+            )
         new_job_id = await container.dispatcher.retry_job(job_id)
     except HTTPException:
         raise

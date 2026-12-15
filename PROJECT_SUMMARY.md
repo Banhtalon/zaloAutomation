@@ -1,7 +1,7 @@
 # PROJECT SUMMARY — Zalo Automation
 
 > Nguồn tham chiếu tổng quan cho AI và người phát triển. Nội dung này mô tả mã
-> nguồn tại ngày 2026-10-31; dữ liệu và trạng thái chạy phải kiểm tra lại trong
+> nguồn tại ngày 2026-12-15; dữ liệu và trạng thái chạy phải kiểm tra lại trong
 > `PROJECT_STATE.md` và runtime trước mỗi task.
 
 ## 1. Mục tiêu sản phẩm
@@ -10,13 +10,14 @@ Zalo Automation, tên giao diện MindX Auto, hỗ trợ một người vận h�
 báo cáo giảng dạy. Hệ thống không coi AI hoặc một lần quét trình duyệt là nguồn
 sự thật duy nhất. Mọi trường hợp thiếu, trùng hoặc mơ hồ phải dừng để kiểm tra.
 
-Ba luồng nghiệp vụ chính:
+Bốn luồng nghiệp vụ chính:
 
 | Luồng | Đầu vào | Kết quả |
 |---|---|---|
-| Zalo + BCNB + LMS Quality | Hai tuần BCNB (`check_nhanxet.php`), các nhóm Zalo và nội dung bài học/nhận xét học viên trên LMS | Bằng chứng báo cáo theo lớp, đồng bộ trạng thái nộp LMS & `Tình trạng đánh giá`, kiểm định chất lượng nội dung bài học/nhận xét học viên (Buổi thường 3 ý vs Checkpoint), tự động ghi `Mô tả vấn đề (TE/TF/QC)` có kiểm chứng đọc ngược và xuất Bảng Email Quản lý 9 cột |
+| Zalo Auto + BCNB (mặc định chỉ-Zalo `DEC-065`, tùy chọn bật lại LMS/SPCK) | Hai tuần BCNB (`check_nhanxet.php` 13 cột Teaching 2026-12 & 15 cột legacy) và các nhóm Zalo (thêm dữ liệu LMS khi `ZALO_LMS_CHECK_ENABLED=true`) | Luồng 2 nút (`1. Kế hoạch & Tick LMS` / `2. Quét hoàn thành`), bằng chứng báo cáo Zalo theo lớp, tự động tích `NX Zalo` & ghi chú QC có đọc ngược, lọc PII Teaching AI QC và xuất CSV / Email Quản lý **7 cột** (hoặc **8 cột** khi bật lại LMS) |
+| Báo cáo GV (`#tab-teachers`) | MindX LMS GraphQL và Teaching GET chỉ-đọc (`0 /hocbu.php`, `0` PII học viên) | Tổng hợp 8 đầu việc Theo GV / Theo Lớp kèm Delta, Copy Zalo nhóm, 3 luồng gửi Mail SMTP có xem trước & kiểm toán (lẻ, hàng loạt ≤30 GV, Quản lý + CSV) và lịch tự động chỉ-đọc phía server (tắt mặc định) |
 | Google Form | Danh sách học viên lấy trực tiếp từ LMS theo Mã lớp hoặc ảnh danh sách học viên OCR | Danh sách học viên để duyệt; điền form ở dry-run hoặc production có chống gửi trùng |
-| LMS + BCNB | Trang `admin/class-sessions` trên LMS (hoặc ảnh danh sách lớp chưa hoàn thành LMS) | Kế hoạch có mã xác nhận dùng một lần (`selection_digest`); dry-run hoặc cập nhật BCNB có đọc lại |
+| LMS + BCNB (sau cờ `ZALO_LMS_CHECK_ENABLED=true`) | Trang `admin/class-sessions` trên LMS (hoặc ảnh danh sách lớp chưa hoàn thành LMS) | Kế hoạch có mã xác nhận dùng một lần (`selection_digest`); dry-run hoặc cập nhật BCNB có đọc lại (fail-closed `409 LMS_CHECK_DISABLED` khi cờ tắt) |
 
 ## 2. Công nghệ và cách chạy
 
@@ -27,28 +28,29 @@ Ba luồng nghiệp vụ chính:
 | AI đọc ảnh | Google Gemini qua `google-genai 2.8.0` |
 | Dữ liệu | SQLite và `aiosqlite` |
 | Giao diện | Jinja2, JavaScript thường, CSS/Tailwind CDN |
-| Python | Cấu hình kiểm tra cho Python 3.14; máy hiện tại dùng Python 3.14.7 |
+| Python | Cấu hình kiểm tra cho Python 3.14; máy vận hành dùng Python 3.14 |
 | Kiểm tra | `unittest`, Coverage, Ruff, mypy và các cổng bất biến theo giai đoạn |
 | Khởi động | `START.bat` → `python -m scripts.run_local` → `main:app` |
 
 `main.create_app()` tạo ứng dụng. `AppContainer` sở hữu cấu hình, repository,
-kho upload, kho bằng chứng, gateway bên ngoài, dispatcher và vòng đời start/stop.
-Không dùng nhiều Uvicorn worker với kiến trúc hiện tại.
+kho upload, kho bằng chứng, gateway bên ngoài, dispatcher, workflow coordinator,
+lịch `TeacherOpsScheduler` và vòng đời start/stop. Không dùng nhiều Uvicorn
+worker với kiến trúc hiện tại.
 
 ## 3. Cấu trúc mã nguồn
 
 | Khu vực | Trách nhiệm |
 |---|---|
-| `main.py` | Tạo FastAPI app, middleware bảo mật/ghi log và gắn router |
-| `api/` | 10 router: giao diện, đăng nhập, Zalo, Form, LMS, job, upload, health, bằng chứng và probe đã nghỉ |
+| `main.py` | Tạo FastAPI app, middleware bảo mật/ghi log và gắn 12 router |
+| `api/` | 12 router: giao diện, đăng nhập, bằng chứng, Zalo, workflow 2 nút, Báo cáo GV, Form, LMS, job, upload, health và probe đã nghỉ (router `Lớp Hôm Nay` đã gỡ theo `DEC-066`) |
 | `core/` | Cấu hình bất biến, container, phân quyền và kiểm tra sẵn sàng production |
-| `services/` | Luồng nghiệp vụ, một nguồn sự thật trạng thái/phân loại báo cáo (`report_status.py`), Playwright/Gemini gateway, dispatcher, bằng chứng và kiểm tra an toàn |
-| `repositories/` | Đọc/ghi SQLite cho job, lớp, báo cáo, audit, LMS, upload và bằng chứng |
-| `db/` | Tạo/nâng schema, transaction, backup và thử khôi phục |
+| `services/` | Luồng nghiệp vụ, một nguồn sự thật trạng thái/phân loại báo cáo (`report_status.py`), Playwright/Gemini gateway, dispatcher, workflow, Báo cáo GV, bằng chứng và kiểm tra an toàn |
+| `repositories/` | Đọc/ghi SQLite cho job, lớp, báo cáo (giữ tương thích đọc lịch sử DB-B), audit, LMS, upload và bằng chứng |
+| `db/` | Tạo/nâng schema (`19` bảng, `migrations=[1, 2, 3, 4]`), transaction, backup và thử khôi phục |
 | `googleform_autosubmit/` | Cấu hình, OCR và thao tác Google Form |
 | `classifiers/` | Bộ phân loại báo cáo Zalo theo luật và trích ngày |
-| `templates/`, `static/` | Dashboard năm khu vực và mã giao diện |
-| `tests/` | 56 file `test_*.py` cùng các cổng kiểm tra riêng |
+| `templates/`, `static/` | Dashboard 5 khu vực hiển thị (`Zalo Auto`, `Báo cáo GV`, `Nộp Google Form`, `Cấu hình Nhóm`, `Chẩn đoán & Nhật ký`; đã gỡ tab `Lớp Hôm Nay` theo `DEC-066`) và mã giao diện |
+| `tests/` | `75` file `test_*.py` (`858` regression tests) cùng các cổng kiểm tra riêng |
 | `scripts/` | Khởi động local, backup/restore, smoke test và runner chẩn đoán giới hạn |
 | `deploy/staging/` | Mẫu cấu hình staging; không tự triển khai |
 
@@ -58,15 +60,15 @@ khi có yêu cầu chức năng hoặc lỗi cụ thể và phải kiểm tra t�
 
 ## 4. API và quyền
 
-Mã nguồn hiện có 43 route. Các nhóm chính:
+Mã nguồn hiện có `57` đường dẫn OpenAPI (`60` thao tác). Các nhóm chính:
 
-  - `/auto-discover`, `/run-scan`, `/api/zalo-scan-plan`,
-    `/api/zalo-scan-preflight`, `/api/groups`:
-  discovery, kế hoạch và quét Zalo/BCNB.
-- `/api/uploads`, `/api/googleform/*`: upload, OCR, mapping, lịch sử, ảnh bằng
-  chứng và submit Google Form.
-- `/api/lms/analyze`, `/api/lms/confirm`: phân tích và xác nhận LMS.
-- `/api/jobs/*`: trạng thái, hủy, retry, timeline, audit và target.
+- `/auto-discover`, `/run-scan`, `/api/zalo-scan-plan`,
+  `/api/zalo-scan-preflight`, `/api/groups`, `/api/workflow/*`:
+  discovery, kế hoạch, luồng 2 nút và quét Zalo/BCNB.
+- `/api/teachers/*`: tổng hợp công việc giáo viên chỉ-đọc, lịch tự động và xem trước/gửi Mail SMTP có kiểm toán.
+- `/api/uploads`, `/api/googleform/*`: upload, OCR, lấy danh sách học viên LMS, mapping, lịch sử, ảnh bằng chứng và submit Google Form.
+- `/api/lms/analyze`, `/api/lms/confirm`: phân tích và xác nhận LMS (fail-closed `409 LMS_CHECK_DISABLED` khi `ZALO_LMS_CHECK_ENABLED=false`).
+- `/api/jobs/*`: trạng thái, hủy, retry (chặn `409 FEATURE_REMOVED` cho `TODAY_REALTIME_SYNC` và lọc PII payload lịch sử), timeline, audit và target.
 - `/api/evidence/*`: phục vụ ảnh bằng chứng qua kiểm tra đường dẫn và quyền.
 - `/api/auth/*`: đăng nhập, phiên hiện tại và đăng xuất khi chạy web mode.
 - `/api/health/*`, `/api/metrics/jobs`: liveness, readiness và số liệu job.
@@ -75,21 +77,31 @@ Ba vai trò web là `Viewer`, `Operator` và `Admin`. Chế độ local chỉ ch
 host loopback. Chế độ web yêu cầu đăng nhập, cookie an toàn, CSRF, host/origin
 allowlist và HTTPS theo kiểm tra production readiness.
 
-Hai route landing probe còn tồn tại để tương thích nhưng trả trạng thái nghỉ;
-chẩn đoán tương ứng chỉ được chạy qua CLI giới hạn.
+Các route `/api/today/*` đã được gỡ bỏ hoàn toàn theo `DEC-066`. Hai route
+landing probe còn tồn tại để tương thích nhưng trả trạng thái nghỉ; chẩn đoán
+tương ứng chỉ được chạy qua CLI giới hạn.
 
 ## 5. Job nền
 
-SQLite là nguồn trạng thái bền vững. `JobDispatcher` hỗ trợ sáu loại job:
+SQLite là nguồn trạng thái bền vững. `JobDispatcher` hỗ trợ **9 loại job đang hoạt động**:
 
 | Job | Chức năng | Retry/recovery |
 |---|---|---|
 | `ZALO_DISCOVERY` | Đọc BCNB/Zalo và tạo snapshot | Có |
 | `ZALO_SCAN` | Quét target và lập/thực hiện kế hoạch BCNB | Chỉ khi dry-run |
+| `ZALO_MANUAL_APPROVE` | Duyệt tay 1-Click gắn chữ ký SHA-256 ảnh bằng chứng | Không tự retry khi production |
 | `GOOGLEFORM_OCR` | OCR ảnh học viên | Có |
+| `GOOGLEFORM_LMS_STUDENTS` | Lấy trực tiếp học viên đang học từ LMS cho Google Form | Có |
 | `GOOGLEFORM_SUBMIT` | Điền hoặc gửi form | Production không tự retry |
-| `LMS_ANALYSIS` | OCR và tạo kế hoạch LMS | Có |
-| `LMS_AUTOMATION` | Thực hiện kế hoạch đã xác nhận | Không retry mù |
+| `LMS_ANALYSIS` | Quét LMS / OCR và tạo kế hoạch LMS | Chỉ khi bật `ZALO_LMS_CHECK_ENABLED=true` |
+| `LMS_AUTOMATION` | Thực hiện kế hoạch LMS đã xác nhận | Không retry mù; khóa khi tắt `ZALO_LMS_CHECK_ENABLED` |
+| `TEACHER_OPS_SYNC` | Quét chỉ-đọc 8 đầu việc LMS & Teaching cho trang `Báo cáo GV` | Có (chỉ-đọc) |
+
+Loại job lịch sử `TODAY_REALTIME_SYNC` (`Lớp Hôm Nay`) đã được gỡ bỏ theo
+`DEC-066`: mọi bản ghi tồn dư bị chặn recovery/retry qua 4 lớp (`FAILED` /
+`RECOVERY_BLOCKED`, `retryable=False`, `409 FEATURE_REMOVED`, ẩn nút retry trên
+UI), trong khi dữ liệu đã hoàn tất trong SQLite vẫn được đọc tương thích ngược
+(DB-B) kèm lọc PII trên API đầu ra.
 
 `/run-scan` phải qua preflight GREEN hoặc xác nhận YELLOW; bước tạo job Zalo
 kiểm tra job đang hoạt động trong cùng giao dịch SQLite để không nhận hai lần

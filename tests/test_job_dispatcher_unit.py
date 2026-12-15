@@ -1,11 +1,16 @@
 import asyncio
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from db.database import database_context, get_db_connection, init_db
+from repositories.audit_repository import AuditRepository
 from repositories.job_repository import (
     JobCancelledError,
     JobNotFoundError,
+    JobRepository,
     JobStateError,
 )
 from services.job_dispatcher import JobDispatcher
@@ -609,6 +614,242 @@ class JobDispatcherLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await dispatcher.shutdown_jobs()
         self.assertTrue(dispatcher.status()["shutting_down"])
         self.assertTrue(first.cancelled())
+
+
+class RemovedTodayRealtimeSyncSafeguardTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.tmpdir.name) / "removed_today_safeguards.sqlite3")
+        init_db(self.db_path)
+        self.db_ctx = database_context(self.db_path)
+        self.db_ctx.__enter__()
+        self.job_repo = JobRepository()
+        self.audit_repo = AuditRepository()
+
+    async def asyncTearDown(self) -> None:
+        self.db_ctx.__exit__(None, None, None)
+        self.tmpdir.cleanup()
+
+    async def test_prepare_recovery_blocks_pending_today_realtime_sync_with_payload(
+        self,
+    ) -> None:
+        job_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "dry-run", "target_date_iso": "2026-11-14"},
+            retryable=True,
+            recoverable=True,
+            mutates_external=False,
+        )
+        await self.job_repo.set_queue_metadata(job_id, 2)
+
+        to_schedule = await self.job_repo.prepare_recovery()
+        self.assertEqual(to_schedule, [])
+
+        job_row = await self.job_repo.get_job(job_id)
+        self.assertIsNotNone(job_row)
+        assert job_row is not None
+        self.assertEqual(job_row["status"], "FAILED")
+        self.assertEqual(job_row["progress"], 100)
+        self.assertIsNotNone(job_row["finished_at"])
+        self.assertIsNone(job_row["heartbeat_at"])
+        self.assertIsNone(job_row["lease_owner"])
+        self.assertIsNone(job_row["lease_expires_at"])
+        self.assertIsNone(job_row["deadline_at"])
+        self.assertIsNone(job_row["queue_position"])
+        self.assertFalse(job_row["retryable"])
+
+        events = await self.job_repo.list_events(job_id)
+        blocked_events = [ev for ev in events if ev["event_type"] == "RECOVERY_BLOCKED"]
+        self.assertEqual(len(blocked_events), 1)
+        self.assertEqual(blocked_events[0]["old_status"], "PENDING")
+        self.assertEqual(blocked_events[0]["new_status"], "FAILED")
+
+    async def test_prepare_recovery_blocks_running_readonly_today_realtime_sync(
+        self,
+    ) -> None:
+        job_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "dry-run", "check_only": True, "target_date_iso": "2026-11-14"},
+            retryable=True,
+            recoverable=True,
+            mutates_external=False,
+        )
+        claimed = await self.job_repo.claim_lease(
+            job_id, "worker-readonly", 60, deadline_seconds=300
+        )
+        self.assertTrue(claimed)
+
+        to_schedule = await self.job_repo.prepare_recovery()
+        self.assertEqual(to_schedule, [])
+
+        job_row = await self.job_repo.get_job(job_id)
+        self.assertIsNotNone(job_row)
+        assert job_row is not None
+        self.assertEqual(job_row["status"], "FAILED")
+        self.assertEqual(job_row["progress"], 100)
+        self.assertIsNotNone(job_row["finished_at"])
+        self.assertIsNone(job_row["heartbeat_at"])
+        self.assertIsNone(job_row["lease_owner"])
+        self.assertIsNone(job_row["lease_expires_at"])
+        self.assertIsNone(job_row["deadline_at"])
+        self.assertIsNone(job_row["queue_position"])
+        self.assertFalse(job_row["retryable"])
+
+        events = await self.job_repo.list_events(job_id)
+        blocked_events = [ev for ev in events if ev["event_type"] == "RECOVERY_BLOCKED"]
+        self.assertEqual(len(blocked_events), 1)
+        self.assertEqual(blocked_events[0]["old_status"], "RUNNING")
+        self.assertEqual(blocked_events[0]["new_status"], "FAILED")
+
+    async def test_prepare_recovery_blocks_running_mutating_today_sync_and_preserves_audits(
+        self,
+    ) -> None:
+        job_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "production", "check_only": False, "target_date_iso": "2026-11-14"},
+            retryable=False,
+            recoverable=False,
+            mutates_external=True,
+        )
+        claimed = await self.job_repo.claim_lease(
+            job_id, "worker-mutating", 60, deadline_seconds=300
+        )
+        self.assertTrue(claimed)
+        audit_row, created = await self.audit_repo.record_intent(
+            action_key=f"today-mut-{job_id}-vt-pta01",
+            job_id=job_id,
+            action_type="BCNB_REPORT_TICK",
+            target_type="bcnb_row",
+            target_id="VT-PTA01|12|2026-11-14",
+            mode="production",
+            before_state={"checked": False},
+            intended_state={"checked": True},
+            reason={"source": "historical_today_live"},
+        )
+        self.assertTrue(created)
+
+        to_schedule = await self.job_repo.prepare_recovery()
+        self.assertEqual(to_schedule, [])
+
+        job_row = await self.job_repo.get_job(job_id)
+        self.assertIsNotNone(job_row)
+        assert job_row is not None
+        self.assertEqual(job_row["status"], "FAILED")
+        self.assertEqual(job_row["progress"], 100)
+        self.assertIsNotNone(job_row["finished_at"])
+        self.assertIsNone(job_row["heartbeat_at"])
+        self.assertIsNone(job_row["lease_owner"])
+        self.assertIsNone(job_row["lease_expires_at"])
+        self.assertIsNone(job_row["deadline_at"])
+        self.assertIsNone(job_row["queue_position"])
+        self.assertIn("audit", str(job_row.get("recovery_note") or "").lower())
+
+        events = await self.job_repo.list_events(job_id)
+        blocked_events = [ev for ev in events if ev["event_type"] == "RECOVERY_BLOCKED"]
+        self.assertEqual(len(blocked_events), 1)
+        self.assertEqual(blocked_events[0]["old_status"], "RUNNING")
+        self.assertEqual(blocked_events[0]["new_status"], "FAILED")
+
+        # Existing external_action_audit rows MUST remain intact for manual review
+        audits = await self.audit_repo.list_for_job(job_id)
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["id"], audit_row["id"])
+        self.assertEqual(audits[0]["action_key"], f"today-mut-{job_id}-vt-pta01")
+        self.assertEqual(audits[0]["outcome"], "INTENT_RECORDED")
+
+    async def test_row_to_job_forces_retryable_false_on_today_realtime_sync(
+        self,
+    ) -> None:
+        today_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "dry-run", "target_date_iso": "2026-11-14"},
+            retryable=True,
+        )
+        zalo_id = await self.job_repo.create_job(
+            "ZALO_SCAN",
+            {"execution_mode": "dry-run"},
+            retryable=True,
+        )
+
+        # Confirm the raw SQLite column actually stores retryable=1 for the historical row
+        async with get_db_connection() as db:
+            async with db.execute(
+                "SELECT retryable FROM scan_jobs WHERE id = ?",
+                (today_id,),
+            ) as cursor:
+                raw_row = await cursor.fetchone()
+        self.assertIsNotNone(raw_row)
+        assert raw_row is not None
+        self.assertEqual(int(raw_row[0]), 1)
+
+        # Every read path through _row_to_job forces retryable=False for TODAY_REALTIME_SYNC
+        today_job = await self.job_repo.get_job(today_id)
+        today_record = await self.job_repo.get_job_record(today_id)
+        today_latest = await self.job_repo.get_latest_job(job_type="TODAY_REALTIME_SYNC")
+        self.assertIsNotNone(today_job)
+        self.assertIsNotNone(today_record)
+        self.assertIsNotNone(today_latest)
+        assert today_job is not None and today_record is not None and today_latest is not None
+        self.assertIs(today_job["retryable"], False)
+        self.assertIs(today_record["retryable"], False)
+        self.assertIs(today_latest["retryable"], False)
+
+        # Active job types like ZALO_SCAN still honor retryable=True
+        zalo_job = await self.job_repo.get_job(zalo_id)
+        self.assertIsNotNone(zalo_job)
+        assert zalo_job is not None
+        self.assertIs(zalo_job["retryable"], True)
+
+    async def test_dispatcher_retry_job_rejects_today_realtime_sync_before_creating_row(
+        self,
+    ) -> None:
+        # 1. With FakeJobRepository (even if retryable=True was returned directly)
+        fake_repo = FakeJobRepository()
+        fake_repo.record = {
+            "id": 501,
+            "job_type": "TODAY_REALTIME_SYNC",
+            "status": "FAILED",
+            "retryable": True,
+            "recoverable": True,
+            "mutates_external": False,
+            "attempt": 1,
+            "request_payload": {"target_date_iso": "2026-11-14"},
+        }
+        fake_dispatcher = JobDispatcher(
+            job_repo=fake_repo,
+            upload_store=FakeUploadStore(),
+            worker_runtime=FakeRuntime(),
+        )
+        with self.assertRaises(JobStateError):
+            await fake_dispatcher.retry_job(501)
+        self.assertEqual(fake_repo.created, [])
+
+        # Dispatching a removed TODAY_REALTIME_SYNC directly also fails closed
+        with self.assertRaises(ValueError):
+            await fake_dispatcher._dispatch(job(501, "TODAY_REALTIME_SYNC"))
+
+        # 2. Against real SQLite JobRepository (DB column retryable=1) -> 0 new rows inserted
+        source_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "dry-run", "target_date_iso": "2026-11-14"},
+            retryable=True,
+        )
+        await self.job_repo.update_job(source_id, status="FAILED", progress=100)
+        real_dispatcher = JobDispatcher(
+            job_repo=self.job_repo,
+            upload_store=FakeUploadStore(),
+            worker_runtime=FakeRuntime(),
+            audit_repo=self.audit_repo,
+        )
+        with self.assertRaises(JobStateError):
+            await real_dispatcher.retry_job(source_id)
+
+        async with get_db_connection() as db:
+            async with db.execute("SELECT COUNT(*) FROM scan_jobs") as cursor:
+                count_row = await cursor.fetchone()
+        self.assertIsNotNone(count_row)
+        assert count_row is not None
+        self.assertEqual(int(count_row[0]), 1)
 
 
 if __name__ == "__main__":

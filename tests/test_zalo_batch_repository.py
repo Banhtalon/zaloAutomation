@@ -133,6 +133,91 @@ class ZaloBatchRepositoryTests(unittest.IsolatedAsyncioTestCase):
         item = (await self.targets.list_for_job(job_id))[0]
         self.assertEqual(item["write_status"], "OUTCOME_UNKNOWN")
 
+    async def test_complete_write_rejects_invalid_statuses_and_persists_valid_terminal_statuses(
+        self,
+    ):
+        job_id = await self._job()
+        terminal_statuses = (
+            "DRY_RUN",
+            "VERIFIED",
+            "ALREADY_DONE",
+            "FAILED_BEFORE_WRITE",
+            "OUTCOME_UNKNOWN",
+            "BLOCKED_BATCH_HALT",
+        )
+        await self.targets.seed_targets(
+            job_id,
+            [target(i) for i in range(1, len(terminal_statuses) + 1)],
+        )
+
+        claimed_writes: list[dict] = []
+        for idx in range(1, len(terminal_statuses) + 1):
+            scan = await self.targets.claim_scan(job_id, "scan-worker")
+            self.assertIsNotNone(scan)
+            await self.targets.complete_scan(
+                scan["id"],
+                status="VERIFIED",
+                result={"scan_target": target(idx), "evidence_state": "SUBMITTED_VERIFIED"},
+                write_ready=True,
+            )
+            write = await self.targets.claim_write(job_id, "write-worker")
+            self.assertIsNotNone(write)
+            claimed_writes.append(write)
+
+        # Invalid or non-terminal write statuses must raise ValueError and leave row RUNNING
+        first_write = claimed_writes[0]
+        for bad_status in ("SKIPPED", "PENDING", "RUNNING", "NOT_READY", "INVALID_STATUS"):
+            with self.assertRaises(ValueError, msg=f"bad_status={bad_status}"):
+                await self.targets.complete_write(
+                    first_write["id"],
+                    status=bad_status,
+                    result={"should_not_persist": True},
+                )
+        still_running = next(
+            row
+            for row in await self.targets.list_for_job(job_id)
+            if row["id"] == first_write["id"]
+        )
+        self.assertEqual(still_running["write_status"], "RUNNING")
+        self.assertEqual(still_running["claim_owner"], "write-worker")
+
+        # Valid terminal write statuses persist cleanly with updated result and metadata
+        for write_row, valid_status in zip(claimed_writes, terminal_statuses, strict=True):
+            err_code = "TARGET_NOT_UPDATED" if valid_status == "FAILED_BEFORE_WRITE" else None
+            err_msg = "Skipped before BCNB write" if valid_status == "FAILED_BEFORE_WRITE" else None
+            await self.targets.complete_write(
+                write_row["id"],
+                status=valid_status,
+                result={
+                    "class_code": write_row["class_code"],
+                    "persisted_write_status": valid_status,
+                },
+                error_code=err_code,
+                error_message=err_msg,
+            )
+
+        rows_by_id = {row["id"]: row for row in await self.targets.list_for_job(job_id)}
+        for write_row, valid_status in zip(claimed_writes, terminal_statuses, strict=True):
+            persisted = rows_by_id[write_row["id"]]
+            self.assertEqual(persisted["write_status"], valid_status)
+            self.assertEqual(
+                persisted["result"]["persisted_write_status"],
+                valid_status,
+            )
+            self.assertIsNone(persisted["claim_owner"])
+            self.assertIsNone(persisted["claim_phase"])
+            if valid_status == "FAILED_BEFORE_WRITE":
+                self.assertEqual(persisted["error_code"], "TARGET_NOT_UPDATED")
+                self.assertEqual(persisted["error_message"], "Skipped before BCNB write")
+
+        # Calling complete_write again on an already-terminal row fails closed
+        with self.assertRaises(RuntimeError):
+            await self.targets.complete_write(
+                first_write["id"],
+                status="VERIFIED",
+                result={"duplicate": True},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

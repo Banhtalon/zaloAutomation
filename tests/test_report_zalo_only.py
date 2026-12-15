@@ -16,10 +16,13 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from db.database import database_context, init_db
+from repositories.group_repository import GroupRepository
+from repositories.job_repository import JobRepository
 from repositories.report_repository import (
     CSV_HEADERS,
     CSV_HEADERS_ZALO_ONLY,
     ReportRepository,
+    WeeklySummaryError,
     _resolve_row_issue_description,
     build_weekly_summary_csv,
     filter_failed_weekly_summary_rows,
@@ -968,6 +971,932 @@ class ReportEmailZaloOnlyTests(unittest.IsolatedAsyncioTestCase):
         for student in SYNTHETIC_STUDENTS:
             self.assertNotIn(student, fields["issue_description"])
             self.assertNotIn(student, csv_text)
+
+
+def _make_two_week_snapshot() -> dict[str, Any]:
+    discovered = [
+        {"TenNhom": "MindX - VT-PTA01 (08:00-10:00)", "MaLop": "VT-PTA01", "CohortKey": "VT-PTA01|K1"},
+        {"TenNhom": "MindX - VT-PTB01 (10:00-12:00)", "MaLop": "VT-PTB01", "CohortKey": "VT-PTB01|K1"},
+        {"TenNhom": "MindX - VT-ROBO01 (14:00-16:00)", "MaLop": "VT-ROBO01", "CohortKey": "VT-ROBO01|K1"},
+        {"TenNhom": "MindX - VT-JS01 (18:00-20:00)", "MaLop": "VT-JS01", "CohortKey": "VT-JS01|K1"},
+        {"TenNhom": "MindX - VT-CS02", "MaLop": "VT-CS02", "CohortKey": "VT-CS02|K1"},
+    ]
+    return {
+        "version": 4,
+        "reliable": True,
+        "discovered_groups": discovered,
+        "source_group_names": [d["TenNhom"] for d in discovered],
+        "expected_count": len(discovered),
+        "bcnb_week_plan": {
+            "latest_week": {"week": 46, "year": 2026},
+            "required_week": {"week": 45, "year": 2026},
+            "selected_weeks": [
+                {"week": 45, "year": 2026},
+                {"week": 46, "year": 2026},
+            ],
+            "required_data": [
+                {
+                    "ma_lop": "VT-PTA01",
+                    "buoi_so": "12",
+                    "ngay_hoc": "14/11/2026",
+                    "ngay_hoc_iso": "2026-11-14",
+                    "giao_vien": "GV A",
+                    "khoi": "Coding",
+                    "bcnb_session_id": "sess-45-pta",
+                },
+                {
+                    "ma_lop": "VT-UNMATCHED-01",
+                    "buoi_so": "5",
+                    "ngay_hoc": "14/11/2026",
+                    "ngay_hoc_iso": "2026-11-14",
+                    "giao_vien": "GV Unmatched",
+                    "khoi": "Robotics",
+                    "bcnb_session_id": "sess-45-unmatched",
+                },
+            ],
+            "latest_data": [
+                {
+                    "ma_lop": "VT-PTB01",
+                    "buoi_so": "13",
+                    "ngay_hoc": "14/11/2026",
+                    "ngay_hoc_iso": "2026-11-14",
+                    "giao_vien": "GV B",
+                    "khoi": "Coding",
+                    "bcnb_session_id": "sess-46-ptb",
+                },
+                {
+                    "ma_lop": "VT-ROBO01",
+                    "buoi_so": "12",
+                    "ngay_hoc": "14/11/2026",
+                    "ngay_hoc_iso": "2026-11-14",
+                    "giao_vien": "GV R",
+                    "khoi": "Robotics",
+                    "bcnb_session_id": "sess-46-robo",
+                },
+                {
+                    "ma_lop": "VT-JS01",
+                    "buoi_so": "08",
+                    "ngay_hoc": "14/11/2026",
+                    "ngay_hoc_iso": "2026-11-14",
+                    "giao_vien": "GV Late",
+                    "khoi": "Coding",
+                    "bcnb_session_id": "sess-46-js",
+                },
+                {
+                    "ma_lop": "VT-CS02",
+                    "buoi_so": "04",
+                    "ngay_hoc": "14/11/2026",
+                    "ngay_hoc_iso": "2026-11-14",
+                    "giao_vien": "GV Night",
+                    "khoi": "Coding",
+                    "bcnb_session_id": "sess-46-cs",
+                },
+            ],
+        },
+        "scan_targets": [
+            {
+                "group_name": "MindX - VT-PTA01 (08:00-10:00)",
+                "person": "GV A",
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "week": 45,
+                "year": 2026,
+                "khoi": "Coding",
+                "bcnb_session_id": "sess-45-pta",
+            },
+            {
+                "group_name": "MindX - VT-PTB01 (10:00-12:00)",
+                "person": "GV B",
+                "class_code": "VT-PTB01",
+                "lesson": "13",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "week": 46,
+                "year": 2026,
+                "khoi": "Coding",
+                "bcnb_session_id": "sess-46-ptb",
+            },
+        ],
+        "deferred_targets": [
+            {
+                "group_name": "MindX - VT-ROBO01 (14:00-16:00)",
+                "person": "GV R",
+                "class_code": "VT-ROBO01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "week": 46,
+                "year": 2026,
+                "khoi": "Robotics",
+                "bcnb_session_id": "sess-46-robo",
+            },
+            {
+                "group_name": "MindX - VT-JS01 (18:00-20:00)",
+                "person": "GV Late",
+                "class_code": "VT-JS01",
+                "lesson": "08",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "week": 46,
+                "year": 2026,
+                "khoi": "Coding",
+                "bcnb_session_id": "sess-46-js",
+            },
+            {
+                "group_name": "MindX - VT-CS02",
+                "person": "GV Night",
+                "class_code": "VT-CS02",
+                "lesson": "04",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "week": 46,
+                "year": 2026,
+                "khoi": "Coding",
+                "bcnb_session_id": "sess-46-cs",
+            },
+        ],
+        "exempt_targets": [],
+        "dropped_rows": {
+            "missing_zalo": [
+                {
+                    "class_code": "VT-UNMATCHED-01",
+                    "lesson": "5",
+                    "class_date": "14/11/2026",
+                    "class_date_iso": "2026-11-14",
+                    "week": 45,
+                    "year": 2026,
+                    "reason": "MISSING_ZALO_GROUP",
+                    "candidate_group_names": ["MindX - VT-UNMATCHED"],
+                }
+            ],
+            "counts": {"total": 1, "missing_zalo": 1},
+        },
+    }
+
+
+class WeeklySummaryHistoricalTodayCompatTests(unittest.IsolatedAsyncioTestCase):
+    """DB-B compatibility tests for historical TODAY_REALTIME_SYNC rows in ReportRepository."""
+
+    async def asyncSetUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.tmpdir.name) / "weekly_hist_compat.sqlite3")
+        init_db(self.db_path)
+        self.db_ctx = database_context(self.db_path)
+        self.db_ctx.__enter__()
+        self.job_repo = JobRepository()
+        self.group_repo = GroupRepository()
+        self.report_repo = ReportRepository()
+
+    async def asyncTearDown(self) -> None:
+        self.db_ctx.__exit__(None, None, None)
+        self.tmpdir.cleanup()
+
+    async def test_weekly_summary_merges_today_sync_and_ignores_check_only(self) -> None:
+        snap = await self.group_repo.apply_discovery_snapshot(_make_two_week_snapshot())
+        snap_id = snap["snapshot_id"]
+
+        # Full-week baseline ZALO_SCAN on Monday W46/2026
+        mon_job_id = await self.job_repo.create_job(
+            "ZALO_SCAN",
+            {
+                "execution_mode": "dry-run",
+                "scan_plan": {
+                    "snapshot_id": snap_id,
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                },
+            },
+        )
+        await self.job_repo.update_job(mon_job_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            mon_job_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "snapshot_id": snap_id,
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                    "items": [
+                        {
+                            "group": "MindX - VT-MON01 (08:00-10:00)",
+                            "person": "GV Mon",
+                            "status": "✅ Đã báo cáo",
+                            "evidence_state": "SUBMITTED_VERIFIED",
+                            "scan_target": {
+                                "week": 46,
+                                "year": 2026,
+                                "class_code": "VT-MON01",
+                                "lesson": "3",
+                                "class_date": "10/11/2026",
+                                "class_date_iso": "2026-11-10",
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        # Mutating (non-check-only) TODAY_REALTIME_SYNC on Saturday W46/2026
+        today_sync_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "dry-run", "check_only": False, "target_date_iso": "2026-11-14"},
+        )
+        await self.job_repo.update_job(today_sync_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            today_sync_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "kind": "today_realtime_sync",
+                    "selective_rescan": True,
+                    "check_only": False,
+                    "snapshot_id": snap_id,
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                    "items": [
+                        {
+                            "group": "MindX - VT-PTB01 (10:00-12:00)",
+                            "person": "GV B",
+                            "status": "✅ Đã báo cáo",
+                            "evidence_state": "SUBMITTED_VERIFIED",
+                            "scan_target": {
+                                "week": 46,
+                                "year": 2026,
+                                "class_code": "VT-PTB01",
+                                "lesson": "13",
+                                "class_date": "14/11/2026",
+                                "class_date_iso": "2026-11-14",
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        # Read-only check_only=True job (both active and completed) must NEVER appear or block Weekly Summary
+        check_done_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "dry-run", "check_only": True, "target_date_iso": "2026-11-14"},
+        )
+        await self.job_repo.update_job(check_done_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            check_done_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "kind": "today_realtime_sync",
+                    "selective_rescan": True,
+                    "check_only": True,
+                    "snapshot_id": snap_id,
+                    "items": [
+                        {
+                            "group": "MindX - SHOULD-NOT-APPEAR",
+                            "status": "❌ Chưa báo cáo",
+                            "evidence_state": "NOT_FOUND_VERIFIED",
+                            "scan_target": {
+                                "week": 46,
+                                "year": 2026,
+                                "class_code": "VT-SHOULD-NOT-APPEAR",
+                                "lesson": "1",
+                                "class_date_iso": "2026-11-14",
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        check_active_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {
+                "execution_mode": "dry-run",
+                "check_only": True,
+                "target_date_iso": "2026-11-14",
+                "week": 46,
+                "year": 2026,
+            },
+        )
+        await self.job_repo.update_job(check_active_id, status="RUNNING", progress=20)
+
+        active_blocking = await self.report_repo.get_active_mutation_jobs_for_week(
+            week=46, year=2026
+        )
+        self.assertEqual(active_blocking, [])
+
+        # Non-check-only active sync SHOULD appear in get_active_mutation_jobs_for_week
+        sync_active_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {
+                "execution_mode": "dry-run",
+                "check_only": False,
+                "target_date_iso": "2026-11-14",
+                "week": 46,
+                "year": 2026,
+            },
+        )
+        await self.job_repo.update_job(sync_active_id, status="RUNNING", progress=30)
+        active_with_sync = await self.report_repo.get_active_mutation_jobs_for_week(
+            week=46, year=2026
+        )
+        self.assertEqual([j["job_id"] for j in active_with_sync], [sync_active_id])
+        await self.job_repo.update_job(sync_active_id, status="CANCELLED", progress=100)
+
+        summary = await self.report_repo.get_weekly_summary(
+            week=46,
+            year=2026,
+            execution_mode="dry-run",
+        )
+        row_codes = {row["class_code"] for row in summary["rows"]}
+        self.assertIn("VT-MON01", row_codes)
+        self.assertIn("VT-PTB01", row_codes)
+        self.assertNotIn("VT-SHOULD-NOT-APPEAR", row_codes)
+
+    async def test_weekly_summary_preserves_compatible_baseline_across_refreshed_snapshot(
+        self,
+    ) -> None:
+        base_rows = [
+            {
+                "ma_lop": f"VT-BASE0{idx}",
+                "buoi_so": str(idx),
+                "ngay_hoc": f"1{idx}/11/2026",
+                "ngay_hoc_iso": f"2026-11-1{idx}",
+                "giao_vien": f"GV {idx}",
+                "khoi": "Coding",
+                "bcnb_session_id": f"sess-b-{idx}",
+            }
+            for idx in range(1, 6)
+        ]
+        snap1_payload = {
+            "version": 4,
+            "reliable": True,
+            "discovered_groups": [
+                {
+                    "TenNhom": f"MindX - VT-BASE0{idx} (18:00-20:00)",
+                    "MaLop": f"VT-BASE0{idx}",
+                    "CohortKey": f"K{idx}",
+                }
+                for idx in range(1, 6)
+            ],
+            "source_group_names": [
+                f"MindX - VT-BASE0{idx} (18:00-20:00)" for idx in range(1, 6)
+            ],
+            "expected_count": 5,
+            "bcnb_week_plan": {
+                "latest_week": {"week": 46, "year": 2026},
+                "required_week": {"week": 45, "year": 2026},
+                "selected_weeks": [{"week": 46, "year": 2026}],
+                "latest_data": base_rows,
+                "required_data": [],
+            },
+            "scan_targets": [
+                {
+                    "class_code": r["ma_lop"],
+                    "group_name": f"MindX - {r['ma_lop']} (18:00-20:00)",
+                    "person": r["giao_vien"],
+                    "week": 46,
+                    "year": 2026,
+                    "lesson": r["buoi_so"],
+                    "class_date": r["ngay_hoc"],
+                    "class_date_iso": r["ngay_hoc_iso"],
+                    "bcnb_session_id": r["bcnb_session_id"],
+                }
+                for r in base_rows
+            ],
+            "deferred_targets": [],
+            "exempt_targets": [],
+        }
+        snap1 = await self.group_repo.apply_discovery_snapshot(snap1_payload)
+        snap1_id = snap1["snapshot_id"]
+
+        mon_job_id = await self.job_repo.create_job(
+            "ZALO_SCAN",
+            {
+                "execution_mode": "production",
+                "scan_plan": {
+                    "snapshot_id": snap1_id,
+                    "required_week": {"week": 45, "year": 2026},
+                    "selected_weeks": [{"week": 46, "year": 2026}],
+                },
+            },
+            mutates_external=True,
+        )
+        await self.job_repo.update_job(mon_job_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            mon_job_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "snapshot_id": snap1_id,
+                    "selected_weeks": [{"week": 46, "year": 2026}],
+                    "items": [
+                        {
+                            "group": f"MindX - {r['ma_lop']} (18:00-20:00)",
+                            "person": r["giao_vien"],
+                            "status": "✅ Đã báo cáo",
+                            "evidence_state": "SUBMITTED_VERIFIED",
+                            "bcnb_session_id": r["bcnb_session_id"],
+                            "scan_target": {
+                                "week": 46,
+                                "year": 2026,
+                                "class_code": r["ma_lop"],
+                                "lesson": r["buoi_so"],
+                                "class_date": r["ngay_hoc"],
+                                "class_date_iso": r["ngay_hoc_iso"],
+                                "bcnb_session_id": r["bcnb_session_id"],
+                            },
+                        }
+                        for r in base_rows
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        # Snapshot 2 refreshes W46 keeping BASE01..04 and removing BASE05
+        snap2_payload = {
+            **snap1_payload,
+            "discovered_groups": snap1_payload["discovered_groups"][:4],
+            "source_group_names": snap1_payload["source_group_names"][:4],
+            "expected_count": 4,
+            "bcnb_week_plan": {
+                **snap1_payload["bcnb_week_plan"],
+                "latest_data": base_rows[:4],
+            },
+            "scan_targets": snap1_payload["scan_targets"][:4],
+        }
+        snap2 = await self.group_repo.apply_discovery_snapshot(snap2_payload)
+        snap2_id = snap2["snapshot_id"]
+
+        today_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "production", "check_only": False, "target_date_iso": "2026-11-12"},
+            mutates_external=True,
+        )
+        await self.job_repo.update_job(today_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            today_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "kind": "today_realtime_sync",
+                    "selective_rescan": True,
+                    "check_only": False,
+                    "snapshot_id": snap2_id,
+                    "selected_weeks": [{"week": 46, "year": 2026}],
+                    "items": [
+                        {
+                            "group": "MindX - VT-BASE02 (18:00-20:00)",
+                            "person": "GV 2",
+                            "status": "🟡 Đã báo cáo trễ",
+                            "evidence_state": "SUBMITTED_LATE_VERIFIED",
+                            "bcnb_session_id": "sess-b-2",
+                            "scan_target": {
+                                "week": 46,
+                                "year": 2026,
+                                "class_code": "VT-BASE02",
+                                "lesson": "2",
+                                "class_date": "12/11/2026",
+                                "class_date_iso": "2026-11-12",
+                                "bcnb_session_id": "sess-b-2",
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        summary = await self.report_repo.get_weekly_summary(
+            week=46,
+            year=2026,
+            execution_mode="production",
+        )
+        row_by_code = {row["class_code"]: row for row in summary["rows"]}
+        self.assertEqual(set(row_by_code), {"VT-BASE01", "VT-BASE02", "VT-BASE03", "VT-BASE04"})
+        self.assertEqual(row_by_code["VT-BASE02"]["zalo_status"], "🟡 Đã báo cáo trễ")
+        self.assertIsNone(summary["snapshot_id"])
+
+    async def test_weekly_summary_rejects_cross_snapshot_result_missing_session_id(
+        self,
+    ) -> None:
+        snap1 = _make_two_week_snapshot()
+        snap1["bcnb_week_plan"]["required_data"] = [
+            {
+                "ma_lop": "VT-PTA01",
+                "buoi_so": "12",
+                "ngay_hoc": "14/11/2026",
+                "ngay_hoc_iso": "2026-11-14",
+                "giao_vien": "GV A",
+                "khoi": "Coding",
+                "bcnb_session_id": "",
+            }
+        ]
+        snap1["scan_targets"] = [
+            {
+                "group_name": "MindX - VT-PTA01 (08:00-10:00)",
+                "person": "GV A",
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "week": 45,
+                "year": 2026,
+                "khoi": "Coding",
+            }
+        ]
+        snap1_applied = await self.group_repo.apply_discovery_snapshot(snap1)
+        old_scan_id = await self.job_repo.create_job(
+            "ZALO_SCAN",
+            {"execution_mode": "production", "snapshot_id": snap1_applied["snapshot_id"]},
+            mutates_external=True,
+        )
+        await self.job_repo.update_job(old_scan_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            old_scan_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "kind": "zalo_scan",
+                    "snapshot_id": snap1_applied["snapshot_id"],
+                    "required_week": {"week": 45, "year": 2026},
+                    "latest_week": {"week": 46, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                    "items": [
+                        {
+                            "group": "MindX - VT-PTA01 (08:00-10:00)",
+                            "person": "GV A",
+                            "status": "✅ Đã báo cáo",
+                            "evidence_state": "SUBMITTED_VERIFIED",
+                            "submitted_for_bcnb": True,
+                            "scan_target": {
+                                "week": 45,
+                                "year": 2026,
+                                "class_code": "VT-PTA01",
+                                "lesson": "12",
+                                "class_date_iso": "2026-11-14",
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        # Snap 2 introduces single unique row for VT-PTA01 with NEW-SESSION, plus VT-OTHER01
+        snap2 = _make_two_week_snapshot()
+        snap2["bcnb_week_plan"]["required_data"] = [
+            {
+                "ma_lop": "VT-PTA01",
+                "buoi_so": "12",
+                "ngay_hoc": "14/11/2026",
+                "ngay_hoc_iso": "2026-11-14",
+                "giao_vien": "GV A",
+                "khoi": "Coding",
+                "bcnb_session_id": "NEW-SESSION",
+                "nx_zalo_checked": False,
+            },
+            {
+                "ma_lop": "VT-OTHER01",
+                "buoi_so": "12",
+                "ngay_hoc": "14/11/2026",
+                "ngay_hoc_iso": "2026-11-14",
+                "giao_vien": "GV O",
+                "khoi": "Coding",
+                "bcnb_session_id": "S-OTHER",
+            },
+        ]
+        snap2["scan_targets"] = [
+            {
+                "group_name": "MindX - VT-PTA01 (08:00-10:00)",
+                "person": "GV A",
+                "class_code": "VT-PTA01",
+                "lesson": "12",
+                "class_date": "14/11/2026",
+                "class_date_iso": "2026-11-14",
+                "week": 45,
+                "year": 2026,
+                "khoi": "Coding",
+                "bcnb_session_id": "NEW-SESSION",
+            }
+        ]
+        snap2_applied = await self.group_repo.apply_discovery_snapshot(snap2)
+
+        sync_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {"execution_mode": "production", "check_only": False, "target_date_iso": "2026-11-14"},
+            mutates_external=True,
+        )
+        await self.job_repo.update_job(sync_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            sync_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "kind": "today_realtime_sync",
+                    "selective_rescan": True,
+                    "check_only": False,
+                    "snapshot_id": snap2_applied["snapshot_id"],
+                    "required_week": {"week": 45, "year": 2026},
+                    "latest_week": {"week": 46, "year": 2026},
+                    "selected_weeks": [{"week": 45, "year": 2026}, {"week": 46, "year": 2026}],
+                    "items": [
+                        {
+                            "group": "MindX - VT-OTHER01",
+                            "person": "GV O",
+                            "status": "✅ Đã báo cáo",
+                            "evidence_state": "SUBMITTED_VERIFIED",
+                            "bcnb_session_id": "S-OTHER",
+                            "scan_target": {
+                                "week": 45,
+                                "year": 2026,
+                                "class_code": "VT-OTHER01",
+                                "lesson": "12",
+                                "class_date_iso": "2026-11-14",
+                                "bcnb_session_id": "S-OTHER",
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        summary = await self.report_repo.get_weekly_summary(week=45, year=2026)
+        by_code = {r["class_code"]: r for r in summary["rows"]}
+        self.assertEqual(by_code["VT-PTA01"]["bcnb_session_id"], "NEW-SESSION")
+        self.assertNotEqual(by_code["VT-PTA01"].get("zalo_category"), "DONE")
+        self.assertNotIn("✅", str(by_code["VT-PTA01"].get("zalo_status") or ""))
+
+    async def test_historical_live_only_week_summary_csv_explicit_job_id_and_check_only_rejection(
+        self,
+    ) -> None:
+        w47_rows = [
+            {
+                "ma_lop": "VT-HIST-ZMISS",
+                "buoi_so": "5",
+                "ngay_hoc": "18/11/2026",
+                "ngay_hoc_iso": "2026-11-18",
+                "giao_vien": "GV ZMiss",
+                "khoi": "Coding",
+                "bcnb_session_id": "sess-47-zmiss",
+                "nx_zalo_checked": False,
+                "nx_lms_checked": True,
+                "qc_issue_note": f"{TEACHING_AI_QC_MULTILINE} | [Zalo] Sai ngày (18/11)",
+            },
+            {
+                "ma_lop": "VT-HIST-LMSONLY",
+                "buoi_so": "6",
+                "ngay_hoc": "19/11/2026",
+                "ngay_hoc_iso": "2026-11-19",
+                "giao_vien": "GV LmsOnly",
+                "khoi": "Coding",
+                "bcnb_session_id": "sess-47-lmsonly",
+                "nx_zalo_checked": True,
+                "nx_lms_checked": False,
+                "qc_issue_note": f"GV xin đổi lịch | {TEACHING_AI_QC_INLINE}",
+            },
+            {
+                "ma_lop": "VT-HIST-OK",
+                "buoi_so": "7",
+                "ngay_hoc": "20/11/2026",
+                "ngay_hoc_iso": "2026-11-20",
+                "giao_vien": "GV Ok",
+                "khoi": "Coding",
+                "bcnb_session_id": "sess-47-ok",
+                "nx_zalo_checked": True,
+                "nx_lms_checked": True,
+                "qc_issue_note": "",
+            },
+        ]
+        snap_payload = {
+            "version": 4,
+            "reliable": True,
+            "discovered_groups": [
+                {
+                    "TenNhom": f"MindX - {r['ma_lop']} (18:00-20:00)",
+                    "MaLop": r["ma_lop"],
+                    "CohortKey": f"{r['ma_lop']}|K1",
+                }
+                for r in w47_rows
+            ],
+            "source_group_names": [
+                f"MindX - {r['ma_lop']} (18:00-20:00)" for r in w47_rows
+            ],
+            "expected_count": len(w47_rows),
+            "bcnb_week_plan": {
+                "latest_week": {"week": 47, "year": 2026},
+                "required_week": {"week": 46, "year": 2026},
+                "selected_weeks": [{"week": 46, "year": 2026}, {"week": 47, "year": 2026}],
+                "required_data": [],
+                "latest_data": w47_rows,
+            },
+            "scan_targets": [
+                {
+                    "class_code": r["ma_lop"],
+                    "group_name": f"MindX - {r['ma_lop']} (18:00-20:00)",
+                    "person": r["giao_vien"],
+                    "week": 47,
+                    "year": 2026,
+                    "lesson": r["buoi_so"],
+                    "class_date": r["ngay_hoc"],
+                    "class_date_iso": r["ngay_hoc_iso"],
+                    "bcnb_session_id": r["bcnb_session_id"],
+                    "nx_zalo_checked": r["nx_zalo_checked"],
+                    "nx_lms_checked": r["nx_lms_checked"],
+                    "qc_issue_note": r["qc_issue_note"],
+                }
+                for r in w47_rows
+            ],
+            "deferred_targets": [],
+            "exempt_targets": [],
+        }
+        snap = await self.group_repo.apply_discovery_snapshot(snap_payload)
+        snap_id = snap["snapshot_id"]
+
+        # Historical week W47 has ONLY TODAY_REALTIME_SYNC (no ZALO_SCAN job at all)
+        live_job_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {
+                "execution_mode": "production",
+                "check_only": False,
+                "target_date_iso": "2026-11-20",
+            },
+            mutates_external=True,
+        )
+        await self.job_repo.update_job(live_job_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            live_job_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "kind": "today_realtime_sync",
+                    "selective_rescan": True,
+                    "check_only": False,
+                    "snapshot_id": snap_id,
+                    "required_week": {"week": 46, "year": 2026},
+                    "latest_week": {"week": 47, "year": 2026},
+                    "selected_weeks": [{"week": 46, "year": 2026}, {"week": 47, "year": 2026}],
+                    "items": [
+                        {
+                            "group": "MindX - VT-HIST-ZMISS (18:00-20:00)",
+                            "person": "GV ZMiss",
+                            "status": NOT_FOUND_STATUS,
+                            "evidence_state": NOT_FOUND_VERIFIED,
+                            "nx_zalo_checked": False,
+                            "nx_lms_checked": True,
+                            "qc_issue_note": f"{TEACHING_AI_QC_MULTILINE} | [Zalo] Sai ngày (18/11)",
+                            "bcnb_session_id": "sess-47-zmiss",
+                            "scan_target": {
+                                "week": 47,
+                                "year": 2026,
+                                "class_code": "VT-HIST-ZMISS",
+                                "lesson": "5",
+                                "class_date": "18/11/2026",
+                                "class_date_iso": "2026-11-18",
+                                "bcnb_session_id": "sess-47-zmiss",
+                            },
+                        },
+                        {
+                            "group": "MindX - VT-HIST-LMSONLY (18:00-20:00)",
+                            "person": "GV LmsOnly",
+                            "status": SUBMITTED_STATUS,
+                            "evidence_state": SUBMITTED_VERIFIED,
+                            "nx_zalo_checked": True,
+                            "nx_lms_checked": False,
+                            "lms_attendance": {"status": "MISSING_ATTENDANCE", "attended_count": 0},
+                            "lms_comments": {"status": "MISSING_ATTENDANCE", "submitted_count": 0},
+                            "lms_quality_issues": [
+                                {"code": "LMS_QUALITY_FAIL", "severity": "FAIL", "text": "[LMS] Chưa điểm danh"}
+                            ],
+                            "qc_issue_note": f"GV xin đổi lịch | {TEACHING_AI_QC_INLINE}",
+                            "bcnb_session_id": "sess-47-lmsonly",
+                            "scan_target": {
+                                "week": 47,
+                                "year": 2026,
+                                "class_code": "VT-HIST-LMSONLY",
+                                "lesson": "6",
+                                "class_date": "19/11/2026",
+                                "class_date_iso": "2026-11-19",
+                                "bcnb_session_id": "sess-47-lmsonly",
+                            },
+                        },
+                        {
+                            "group": "MindX - VT-HIST-OK (18:00-20:00)",
+                            "person": "GV Ok",
+                            "status": SUBMITTED_STATUS,
+                            "evidence_state": SUBMITTED_VERIFIED,
+                            "nx_zalo_checked": True,
+                            "nx_lms_checked": True,
+                            "bcnb_session_id": "sess-47-ok",
+                            "scan_target": {
+                                "week": 47,
+                                "year": 2026,
+                                "class_code": "VT-HIST-OK",
+                                "lesson": "7",
+                                "class_date": "20/11/2026",
+                                "class_date_iso": "2026-11-20",
+                                "bcnb_session_id": "sess-47-ok",
+                            },
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        # Historical check_only=True Live job in the same week
+        check_only_job_id = await self.job_repo.create_job(
+            "TODAY_REALTIME_SYNC",
+            {
+                "execution_mode": "production",
+                "check_only": True,
+                "target_date_iso": "2026-11-20",
+            },
+            mutates_external=False,
+        )
+        await self.job_repo.update_job(check_only_job_id, status="RUNNING", progress=10)
+        await self.job_repo.update_job(
+            check_only_job_id,
+            status="SUCCESS",
+            progress=100,
+            results=json.dumps(
+                {
+                    "kind": "today_realtime_sync",
+                    "check_only": True,
+                    "snapshot_id": snap_id,
+                    "selected_weeks": [{"week": 47, "year": 2026}],
+                    "items": [],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        # (a) Live-only historical week lookup -> summary + 7-col CSV + failed row filter
+        summary = await self.report_repo.get_weekly_summary(
+            week=47,
+            year=2026,
+            execution_mode="production",
+            include_lms=False,
+        )
+        self.assertEqual(summary["selected_job_id"], live_job_id)
+        self.assertFalse(summary["lms_check_enabled"])
+        self.assertEqual(
+            {row["class_code"] for row in summary["rows"]},
+            {"VT-HIST-ZMISS", "VT-HIST-LMSONLY", "VT-HIST-OK"},
+        )
+        failed_zalo = filter_failed_weekly_summary_rows(summary["rows"], include_lms=False)
+        self.assertEqual([row["class_code"] for row in failed_zalo], ["VT-HIST-ZMISS"])
+
+        csv_text = build_weekly_summary_csv(summary["rows"], include_lms=False)
+        parsed_csv = list(csv.reader(io.StringIO(csv_text.lstrip("\ufeff"))))
+        self.assertEqual(parsed_csv[0], list(CSV_HEADERS_ZALO_ONLY))
+        self.assertEqual(len(parsed_csv[0]), 7)
+        self.assertEqual(len(parsed_csv), 4)  # header + 3 rows
+        for row_vals in parsed_csv[1:]:
+            self.assertEqual(len(row_vals), 7)
+        for student in SYNTHETIC_STUDENTS:
+            self.assertNotIn(student, csv_text)
+            self.assertNotIn(student, json.dumps(summary, ensure_ascii=False))
+
+        # (b) Direct explicit job_id lookup for historical Live job matches week lookup
+        by_job = await self.report_repo.get_weekly_summary(
+            week=47,
+            year=2026,
+            job_id=live_job_id,
+            execution_mode="production",
+            include_lms=False,
+        )
+        self.assertEqual(by_job["selected_job_id"], live_job_id)
+        self.assertEqual(
+            [r["class_code"] for r in by_job["rows"]],
+            [r["class_code"] for r in summary["rows"]],
+        )
+        failed_by_job = filter_failed_weekly_summary_rows(by_job["rows"], include_lms=False)
+        self.assertEqual([row["class_code"] for row in failed_by_job], ["VT-HIST-ZMISS"])
+
+        # (c) Explicit check_only Live job_id is rejected fail-closed with 409 INVALID_SCAN_JOB
+        with self.assertRaises(WeeklySummaryError) as err_check_only:
+            await self.report_repo.get_weekly_summary(
+                week=47,
+                year=2026,
+                job_id=check_only_job_id,
+                execution_mode="production",
+                include_lms=False,
+            )
+        self.assertEqual(err_check_only.exception.status_code, 409)
+        self.assertEqual(err_check_only.exception.code, "INVALID_SCAN_JOB")
 
 
 if __name__ == "__main__":

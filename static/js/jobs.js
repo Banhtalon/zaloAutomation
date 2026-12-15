@@ -233,6 +233,7 @@
             meta.classList.toggle('text-rose-400', Boolean(job.heartbeat_stale));
             cancelButton.classList.toggle('hidden', !job.cancel_allowed);
             cancelButton.disabled = Boolean(job.cancel_requested);
+            const removedJobRetryBlocked = String(job.job_type || '').trim().toUpperCase() === 'TODAY_REALTIME_SYNC';
             const googleFormRetryAllowed = (
                 job.job_type !== 'GOOGLEFORM_SUBMIT' ||
                 job.status === 'FAILED' ||
@@ -240,7 +241,12 @@
             );
             retryButton.classList.toggle(
                 'hidden',
-                !(terminalStatuses.has(job.status) && job.retryable && googleFormRetryAllowed)
+                !(
+                    terminalStatuses.has(job.status)
+                    && job.retryable
+                    && !removedJobRetryBlocked
+                    && googleFormRetryAllowed
+                )
             );
             retryButton.disabled = false;
         }
@@ -726,12 +732,6 @@
                 if (typeof refreshWorkflowStatus === 'function') {
                     await refreshWorkflowStatus({ silent: true });
                 }
-            } else if (job.job_type === 'TODAY_REALTIME_SYNC') {
-                if (typeof handleTodayJobTerminal === 'function') {
-                    await handleTodayJobTerminal(job, payload);
-                } else if (typeof loadTodayOverview === 'function') {
-                    await loadTodayOverview({ silent: true });
-                }
             } else if (job.job_type === 'TEACHER_OPS_SYNC') {
                 if (typeof handleTeacherOpsJobTerminal === 'function') {
                     await handleTeacherOpsJobTerminal(job, payload);
@@ -746,12 +746,6 @@
                 const terminalMessage = formatGoogleFormTerminalMessage(job, payload);
                 document.getElementById('status-text').textContent = terminalMessage;
                 alert(terminalMessage);
-            }
-            if (job.job_type !== 'TODAY_REALTIME_SYNC'
-                && typeof todayTabIsActive === 'function'
-                && todayTabIsActive()
-                && typeof loadTodayOverview === 'function') {
-                await loadTodayOverview({ silent: true });
             }
         }
 
