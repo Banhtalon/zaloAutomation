@@ -4,6 +4,12 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-15] — Lưu trữ 3 tài liệu bàn giao & nhật ký nâng cấp đã đóng sang `docs/archive/` (`Gói 2C`)
+
+- **Phân loại & Phạm vi (`[FAST-TRACK]` tài liệu)**: Di chuyển 3 tệp lịch sử đã đóng vào `docs/archive/` (`HANDOFF_ZALO_SEARCH_TIMEOUT.md`, `HANDOFF_ZALO_BATCH_HALT_POLICY.md`, `UPGRADE_PROGRESS.md`), cập nhật liên kết hiện hành tại `GEMINI.md` sang `docs/archive/UPGRADE_PROGRESS.md`, giữ nguyên `PROJECT_COMPLETION_PLAN.md` ở thư mục gốc (`git diff --check`, `scripts/phase9a_audit.py` `secrets=0`, Phase 3–9B gates `PASS`).
+
+---
+
 ## [2026-12-15] — Gỡ bỏ phần Quét Live (`Lớp Hôm Nay` / `TODAY_REALTIME_SYNC`) theo Phương án B v2 (`Gói 1 + DB-B`), bảo toàn lịch sử, lọc PII & 4 lớp chặn recovery/retry (`DEC-066`)
 
 - **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only **`Neon XHigh`** (`gemini-4-neon-xhigh`, `@verifier`, `#21`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]` sau khi xử lý phát hiện `[P2]` chuẩn hóa `.trim().toUpperCase()` ở Lớp 4 UI `#20`). Đã tạo mốc sao lưu trước thay đổi tại nhánh `backup/pre-remove-today-live-20261215` và annotated tag `backup/pre-remove-today-live-20261215` (`b680a4a`).
