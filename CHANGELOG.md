@@ -4,6 +4,23 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-20] — Sửa lỗi nhận diện tuần hiện tại Teaching 2026-12 v2 (`check_nhanxet.php` bỏ `#currentWeekNotice`, bảng 14 cột có checkbox cột 0) (`DEC-067`)
+
+- **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only **`Neon XHigh`** (`@verifier`, `#10`: **`VERDICT: PASS`**, `0` `[P0]`/`[P1]`/`[P2]` sau khi xử lý trọn vẹn 2 phát hiện `[P2]` ở `#7`: chặn lọt text con `display:none` trong `.cs-brand-sub`, siết kiểm tra khoảng ngày trong `#currentWeekNotice` và bổ sung `re.ASCII` đồng bộ `\d` Python/JS).
+- **Lõi an toàn BCNB (`services/bcnb_safety.py`)**:
+  - **`_READ_CURRENT_WEEK_STATE_JS`**: Trích xuất `topbarWeekText` từ các phần tử hiển thị khớp `header.cs-topbar .cs-brand-sub, header .cs-brand-sub` (cùng bộ lọc hiển thị `isElementVisible` như `#currentWeekNotice`, đọc `typeof el.innerText === 'string' ? el.innerText : (el.textContent || '')` để bỏ qua con `display:none`/`<script>`), chỉ trích đúng mẫu `Tuần <W> (<D/M/YYYY> - <D/M/YYYY>)` ngay trong trình duyệt nên tên nhân viên vận hành / PII không bao giờ rời khỏi trình duyệt; ghép nhiều khung xung đột bằng `' | '` để Python fail-closed; giữ nguyên toàn bộ 10 khóa đầu ra hiện hành.
+  - **`_matches_topbar_week_proof` & `_verify_2026_12_current_week`**: Giữ `100%` tương thích ngược với legacy (`currentWeek`/`currentYear`) và Teaching 2026-12 v1 (`#currentWeekNotice`); áp dụng `re.ASCII` trên văn bản chuẩn hóa khoảng trắng (vẫn hỗ trợ NBSP, từ chối chữ số phi-ASCII như `٥١`); khi `#currentWeekNotice` vắng mặt, chỉ chấp nhận khi `topbarWeekText` khớp chính xác cả `Tuần <server_week>` lẫn ngày Thứ Hai–Chủ Nhật ISO thực tế `(iso_monday, iso_sunday)` (hỗ trợ chuẩn tuần chuyển năm ISO `W01`/`W53`); khi cả `#currentWeekNotice` và `topbarWeekText` cùng tồn tại hoặc `#currentWeekNotice` chứa khoảng ngày `D/M/YYYY - D/M/YYYY`, mọi khoảng ngày phải hợp lệ và trùng khớp `(iso_monday, iso_sunday)` (mọi xung đột/thiếu/sai ngày/`hasCurrentWeekLink`/`hasWeekQuery` đều fail-closed trả `None`).
+- **Kiểm thử đơn vị & Hợp đồng DOM Playwright (`tests/test_bcnb_week_selector.py`, `tests/test_bcnb_dom_contract.py`)**:
+  - Bổ sung bộ test TDD RED → GREEN cho Teaching 2026-12 v2 (`topbarWeekText`, reset `W50 -> W51` qua `"Tuần này"` và `?week=51&year=2026` về URL sạch, tuần chuyển năm ISO `W01/2026`, `W53/2026`, dấu `–`, NBSP, notice v1 không khoảng ngày, cùng toàn bộ ma trận fail-closed xung đột/ngày bất khả thi/chữ số phi-ASCII).
+  - Bổ sung test hợp đồng DOM Playwright thực cho bảng **14 cột** Teaching 2026-12 v2 (cột 0 `.email-class-checkbox` bật/tắt xen kẽ, không `#currentWeekNotice`, kiểm chứng `0` rò rỉ PII tên người vận hành, ẩn/con `display:none`/xung đột 2 header, toàn bộ resolver cột và đọc ngược `verify_checkbox_persisted` / `verify_checker_note_persisted`).
+- **Bằng chứng kiểm chứng (`[FULL GATE]`)**:
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`861/861 OK`** trong `276.185s`, branch coverage **`81.0%`**, `services/bcnb_safety.py` **`83.9%`**, Ruff `0`, Mypy `0` trên `84` source files, `PHASE 9A QUALITY PASS` `lock_entries=73` `secrets=0` `critical_modules=12`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=8 handlers=61 behavior=16`, `compileall` `exit 0`).
+  - Targeted unittest (`6` module): `105/105 OK` (`26.852s`; `@verifier` chạy độc lập `105/105 OK` trong `22.300s` + adversarial Python/Chromium ReDoS & DOM probes `PASS`).
+  - Thăm dò chỉ-đọc live tạm thời trên `https://teachingmindx.top/check_nhanxet.php` (headless `browser.new_context()`, `0` ghi, `non_get_check_requests=0`, không chạm `zalo_session/` hay `database.db`): URL mặc định `(51, 2026)`, reset từ `?week=50&year=2026` → `(51, 2026)`, reset từ `?week=51&year=2026` → `(51, 2026)`, `topbar_strict_clean_no_pii=true`, resolver 14 cột khớp tuyệt đối (`schedule=(2, 3, 3, 6)`, `report=(2, 3, 7)`, `lms=(2, 9)`, `instructor=4`).
+  - Offline Graphify AST sync (`GRAPHIFY_BACKEND=none`): `4959 nodes, 14947 edges, 199 communities` (`exit 0`, `.graphifyignore` nguyên vẹn). Nghiệm thu ghi production live vẫn là human gate riêng.
+
+---
+
 ## [2026-12-15] — Lưu trữ 3 tài liệu bàn giao & nhật ký nâng cấp đã đóng sang `docs/archive/` (`Gói 2C`)
 
 - **Phân loại & Phạm vi (`[FAST-TRACK]` tài liệu)**: Di chuyển 3 tệp lịch sử đã đóng vào `docs/archive/` (`HANDOFF_ZALO_SEARCH_TIMEOUT.md`, `HANDOFF_ZALO_BATCH_HALT_POLICY.md`, `UPGRADE_PROGRESS.md`), cập nhật liên kết hiện hành tại `GEMINI.md` sang `docs/archive/UPGRADE_PROGRESS.md`, giữ nguyên `PROJECT_COMPLETION_PLAN.md` ở thư mục gốc (`git diff --check`, `scripts/phase9a_audit.py` `secrets=0`, Phase 3–9B gates `PASS`).

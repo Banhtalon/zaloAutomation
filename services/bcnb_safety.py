@@ -638,18 +638,18 @@ _READ_CURRENT_WEEK_STATE_JS = """
                 const match = source.match(new RegExp(String.raw`(?:const|let|var)\\s+${name}\\s*=\\s*(\\d+)`));
                 return match ? Number.parseInt(match[1], 10) : null;
             };
-            const noticeEl = document.getElementById('currentWeekNotice');
-            let noticeVisible = false;
-            if (noticeEl && !noticeEl.hidden) {
+            const isElementVisible = el => {
+                if (!el || el.hidden) return false;
                 const cs = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-                    ? window.getComputedStyle(noticeEl)
+                    ? window.getComputedStyle(el)
                     : null;
-                noticeVisible = (
+                return (
                     (!cs || (cs.display !== 'none' && cs.visibility !== 'hidden')) &&
-                    noticeEl.offsetParent !== null
+                    el.offsetParent !== null
                 );
-            }
-            const currentWeekNoticeText = noticeVisible
+            };
+            const noticeEl = document.getElementById('currentWeekNotice');
+            const currentWeekNoticeText = isElementVisible(noticeEl)
                 ? String(noticeEl.innerText || '').replace(/\\s+/g, ' ').trim()
                 : '';
             const fold = s => String(s || '')
@@ -659,6 +659,24 @@ _READ_CURRENT_WEEK_STATE_JS = """
                 .toLowerCase()
                 .replace(/\\s+/g, ' ')
                 .trim();
+            const topbarCandidates = Array.from(
+                document.querySelectorAll('header.cs-topbar .cs-brand-sub, header .cs-brand-sub')
+            ).filter(isElementVisible);
+            const topbarPattern = /\\btuan\\s*(\\d{1,2})\\s*\\(\\s*(\\d{1,2}\\/\\d{1,2}\\/\\d{4})\\s*[-\\u2013\\u2014]\\s*(\\d{1,2}\\/\\d{1,2}\\/\\d{4})\\s*\\)/g;
+            const topbarMatches = [];
+            for (const el of topbarCandidates) {
+                const rawSub = typeof el.innerText === 'string'
+                    ? el.innerText
+                    : (el.textContent || '');
+                const foldedSub = fold(rawSub);
+                for (const m of foldedSub.matchAll(topbarPattern)) {
+                    const extracted = `Tuần ${m[1]} (${m[2]} - ${m[3]})`;
+                    if (!topbarMatches.includes(extracted)) {
+                        topbarMatches.push(extracted);
+                    }
+                }
+            }
+            const topbarWeekText = topbarMatches.join(' | ');
             const links = Array.from(document.querySelectorAll('a[href]'));
             const currentWeekLink = links.find(a => {
                 if (a.offsetParent === null) return false;
@@ -683,12 +701,54 @@ _READ_CURRENT_WEEK_STATE_JS = """
                 currentWeek: readScriptNumber('currentWeek'),
                 currentYear: readScriptNumber('currentYear'),
                 currentWeekNoticeText,
+                topbarWeekText,
                 hasCurrentWeekLink: Boolean(currentWeekLink),
                 hasWeekQuery: Boolean(hasWeekQuery),
                 cleanBaseUrl,
             };
         }
         """
+
+_TOPBAR_WEEK_PROOF_RE = re.compile(
+    r"^tuan\s*(\d{1,2})\s*\(\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*[-–—]\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*\)$",
+    re.ASCII,
+)
+_NOTICE_DATE_RANGE_RE = re.compile(
+    r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})\s*[-–—]\s*(\d{1,2})/(\d{1,2})/(\d{4})(?!\d)",
+    re.ASCII,
+)
+
+
+def _parse_dmy_date_range(
+    d1: str, m1: str, y1: str, d2: str, m2: str, y2: str
+) -> tuple[date, date] | None:
+    try:
+        return date(int(y1), int(m1), int(d1)), date(int(y2), int(m2), int(d2))
+    except ValueError:
+        return None
+
+
+def _matches_topbar_week_proof(
+    topbar_text: str,
+    *,
+    server_week: int,
+    iso_monday: date,
+    iso_sunday: date,
+) -> bool:
+    folded = re.sub(r"\s+", " ", fold_text(topbar_text)).strip()
+    match = _TOPBAR_WEEK_PROOF_RE.fullmatch(folded)
+    if not match:
+        return False
+    parsed_week = int(match.group(1))
+    parsed_range = _parse_dmy_date_range(
+        match.group(2),
+        match.group(3),
+        match.group(4),
+        match.group(5),
+        match.group(6),
+        match.group(7),
+    )
+    return parsed_week == server_week and parsed_range == (iso_monday, iso_sunday)
 
 
 def _verify_2026_12_current_week(values: Mapping[str, Any]) -> tuple[int, int] | None:
@@ -719,14 +779,44 @@ def _verify_2026_12_current_week(values: Mapping[str, Any]) -> tuple[int, int] |
         return None
     if values.get("hasCurrentWeekLink") or values.get("hasWeekQuery"):
         return None
-    notice_text = str(values.get("currentWeekNoticeText") or "").strip()
-    if not notice_text:
+    raw_notice = values.get("currentWeekNoticeText")
+    raw_topbar = values.get("topbarWeekText")
+    if raw_notice is not None and not isinstance(raw_notice, str):
         return None
-    folded_notice = fold_text(notice_text)
-    if not re.search(rf"\btuan\s*{server_week}(?!\d)", folded_notice):
+    if raw_topbar is not None and not isinstance(raw_topbar, str):
         return None
-    expected_years = {str(server_year), str(iso_monday.year), str(iso_sunday.year)}
-    if not any(re.search(rf"(?<!\d){re.escape(y)}(?!\d)", notice_text) for y in expected_years):
+    notice_text = (raw_notice or "").strip()
+    topbar_text = (raw_topbar or "").strip()
+    if not notice_text and not topbar_text:
+        return None
+    if notice_text:
+        normalized_notice = re.sub(r"\s+", " ", notice_text).strip()
+        folded_notice = re.sub(r"\s+", " ", fold_text(notice_text)).strip()
+        if not re.search(rf"\btuan\s*{server_week}(?!\d)", folded_notice, re.ASCII):
+            return None
+        expected_years = {str(server_year), str(iso_monday.year), str(iso_sunday.year)}
+        if not any(
+            re.search(rf"(?<!\d){re.escape(y)}(?!\d)", normalized_notice, re.ASCII)
+            for y in expected_years
+        ):
+            return None
+        for range_match in _NOTICE_DATE_RANGE_RE.finditer(normalized_notice):
+            parsed_range = _parse_dmy_date_range(
+                range_match.group(1),
+                range_match.group(2),
+                range_match.group(3),
+                range_match.group(4),
+                range_match.group(5),
+                range_match.group(6),
+            )
+            if parsed_range != (iso_monday, iso_sunday):
+                return None
+    if topbar_text and not _matches_topbar_week_proof(
+        topbar_text,
+        server_week=server_week,
+        iso_monday=iso_monday,
+        iso_sunday=iso_sunday,
+    ):
         return None
     return int(server_week), int(server_year)
 
@@ -736,8 +826,9 @@ async def read_current_week_checked(page) -> tuple[int, int]:
 
     The BCNB page exposes both the selected filter and its current calendar
     week in the inline page script (legacy) or via ``selectedWeek``/``selectedYear``
-    paired with ``#currentWeekNotice`` and absence of the ``Tuần này`` reset link
-    (Teaching 2026-12).  Prefer that server value so a stale workstation clock
+    paired with ``#currentWeekNotice`` and/or the visible topbar ``.cs-brand-sub``
+    week+ISO-date range and absence of the ``Tuần này`` reset link
+    (Teaching 2026-12 v1/v2).  Prefer that server value so a stale workstation clock
     cannot move discovery to the wrong week.  If a persistent session is
     filtered to another week, switch it to the server current period and verify
     the selection before returning.

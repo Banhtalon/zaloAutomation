@@ -347,6 +347,277 @@ class BcnbDomContractTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await ctx.close()
 
+    async def test_teaching_2026_12_v2_dom_contract_14_cols_topbar_no_notice_and_readback(self):
+        # Synthetic Teaching 2026-12 v2 14-col HTML:
+        # - No #currentWeekNotice and no currentWeek/currentYear JS vars
+        # - Topbar <header class="cs-topbar"><div class="cs-brand-sub">Tuần W (DD/MM/YYYY - DD/MM/YYYY) · Operator</div>
+        # - Col 0 has bulk-email checkbox (.email-class-checkbox)
+        mode = {"topbar": "ok"}
+
+        def _render_2026_12_v2(week: int, year: int) -> str:
+            is_cur = (week, year) == (51, 2026)
+            date_range = "14/12/2026 - 20/12/2026" if is_cur else "07/12/2026 - 13/12/2026"
+            topbar_html = (
+                f'<header class="cs-topbar">'
+                f'<div class="cs-brand-sub">Tuần {week} ({date_range}) · Nguyễn Văn Operator SecretPII</div>'
+                f"</header>"
+            )
+            if mode["topbar"] == "hidden":
+                topbar_html = (
+                    f'<header class="cs-topbar" style="display:none">'
+                    f'<div class="cs-brand-sub">Tuần {week} ({date_range}) · SecretPII</div>'
+                    f"</header>"
+                )
+            elif mode["topbar"] == "hidden_child":
+                topbar_html = (
+                    '<header class="cs-topbar">'
+                    '<div class="cs-brand-sub" style="padding:4px">'
+                    '<span style="display:none">Tuần 51 (14/12/2026 - 20/12/2026)</span>'
+                    "</div>"
+                    "</header>"
+                )
+            elif mode["topbar"] == "wrong_date":
+                topbar_html = (
+                    '<header class="cs-topbar">'
+                    '<div class="cs-brand-sub">Tuần 51 (13/12/2026 - 20/12/2026) · SecretPII</div>'
+                    "</header>"
+                )
+            elif mode["topbar"] == "conflict_two_headers":
+                topbar_html = (
+                    '<header class="cs-topbar">'
+                    '<div class="cs-brand-sub">Tuần 51 (14/12/2026 - 20/12/2026) · SecretPII</div>'
+                    "</header>"
+                    '<header class="cs-topbar">'
+                    '<div class="cs-brand-sub">Tuần 50 (07/12/2026 - 13/12/2026) · SecretPII</div>'
+                    "</header>"
+                )
+            hidden_decoy_header = (
+                '<header style="display:none">'
+                '<div class="cs-brand-sub">Tuần 40 (28/09/2026 - 04/10/2026) · HiddenDecoy</div>'
+                "</header>"
+            )
+            reset_link = (
+                ""
+                if is_cur
+                else '<a href="check_nhanxet.php" class="btn-clean">Tuần này</a>'
+            )
+            date_cell_1 = "B14<br>14/12" if is_cur else "B13<br>07/12"
+            date_cell_2 = "B5<br>15/12" if is_cur else "B4<br>08/12"
+            sess_num_1 = "14" if is_cur else "13"
+            sess_num_2 = "5" if is_cur else "4"
+            note_json = json.dumps("[Auto QC: [Zalo] Chưa gửi nhận xét]", ensure_ascii=False).replace(
+                '"', "&quot;"
+            )
+            return f"""<!doctype html><html><body>
+{hidden_decoy_header}
+{topbar_html}
+<form method="GET" class="cnx-week-nav m-0">
+  <a href="?week={week - 1}&amp;year={year}" class="btn-clean">&lt;</a>
+  <input id="week-input" type="number" name="week" value="{week}">
+  <input id="year-input" type="number" name="year" value="{year}">
+  <button type="submit" class="btn-clean-brand">Xem</button>
+  <a href="?week={week + 1}&amp;year={year}" class="btn-clean">&gt;</a>
+  {reset_link}
+</form>
+<table>
+  <thead><tr>
+    <th><input type="checkbox" id="selectAllClasses" class="form-check-input"></th>
+    <th>#</th>
+    <th>MÃ LỚP / KHỐI</th>
+    <th>BUỔI</th>
+    <th>GIẢNG VIÊN &amp; TRỢ GIẢNG</th>
+    <th>ĐD LMS</th>
+    <th>DEADLINE ZALO</th>
+    <th>NX ZALO</th>
+    <th>DEADLINE LMS</th>
+    <th>NX LMS</th>
+    <th>MÔ TẢ VẤN ĐỀ (QC)</th>
+    <th>GHI CHÚ GIẢNG VIÊN</th>
+    <th>TÌNH TRẠNG</th>
+    <th>THAO TÁC</th>
+  </tr></thead>
+  <tbody>
+    <tr data-session-id="9101" data-class-code="vt-rob-arma15" data-main-instructor="Nguyễn Văn A"
+        data-ast-instructor="Trần Văn B" data-session-num="{sess_num_1}" data-block="Robotics">
+      <td><input type="checkbox" class="email-class-checkbox form-check-input" value="9101"></td>
+      <td>1</td>
+      <td><a class="cnx-class-link" href="hocsinh.php?class_code=VT-ROB-ARMA15">VT-ROB-ARMA15</a>
+          <div><span class="cs-badge blk-robotics">Robotics</span> <span class="cnx-sub-meta">4 HS</span></div></td>
+      <td><div class="fw-bold">{date_cell_1}</div></td>
+      <td><span class="role-pill role-lec">LEC</span> <span>Nguyễn Văn A</span>
+          <span class="role-pill role-ta">TA</span> <span>Trần Văn B</span></td>
+      <td>4/4</td>
+      <td>20:00 17/12/2026</td>
+      <td><input type="checkbox" class="zalo-checkbox" checked></td>
+      <td>20:00 17/12/2026</td>
+      <td><input type="checkbox" class="lms-checkbox"></td>
+      <td class="cnx-note-cell note-cell is-editable" data-note-type="checker" data-current-note="{note_json}">[Auto QC: [Zalo] Chưa gửi nhận xét]</td>
+      <td class="cnx-note-cell note-cell is-editable" data-note-type="teacher" data-current-note="&quot;&quot;"><span class="cnx-note-placeholder">+ GV giải trình</span></td>
+      <td>Đã hoàn tất nhận xét Zalo, chưa nhận xét LMS</td>
+      <td></td>
+    </tr>
+    <tr data-session-id="9102" data-class-code="vt-c4k-si25" data-main-instructor="Lê Thị C"
+        data-ast-instructor="" data-session-num="{sess_num_2}" data-block="Coding">
+      <td><input type="checkbox" class="email-class-checkbox form-check-input" value="9102" checked></td>
+      <td>2</td>
+      <td><a class="cnx-class-link" href="hocsinh.php?class_code=VT-C4K-SI25">VT-C4K-SI25</a>
+          <div><span class="cs-badge blk-coding">Coding</span> <span class="cnx-sub-meta">6 HS</span></div></td>
+      <td><div class="fw-bold">{date_cell_2}</div></td>
+      <td><span class="role-pill role-lec">LEC</span> <span>Lê Thị C</span></td>
+      <td>6/6</td>
+      <td>20:00 18/12/2026</td>
+      <td><input type="checkbox" class="zalo-checkbox"></td>
+      <td>20:00 18/12/2026</td>
+      <td><input type="checkbox" class="lms-checkbox" checked></td>
+      <td class="cnx-note-cell note-cell is-editable" data-note-type="checker" data-current-note="&quot;&quot;"><span class="cnx-note-placeholder">+ Ghi chú QC</span></td>
+      <td class="cnx-note-cell note-cell is-editable" data-note-type="teacher" data-current-note="&quot;&quot;"><span class="cnx-note-placeholder">+ GV giải trình</span></td>
+      <td>Chưa nhận xét Zalo, đã nhận xét LMS</td>
+      <td></td>
+    </tr>
+  </tbody>
+</table>
+<script>
+  const selectedWeek = {week};
+  const selectedYear = {year};
+</script>
+</body></html>"""
+
+        async def _route_2026_12_v2(route):
+            req = route.request
+            parts = urlsplit(req.url)
+            if not req.url.startswith(BASE):
+                await route.abort()
+                return
+            query = parse_qs(parts.query)
+            if parts.path == "/check_nhanxet.php" and req.method == "GET":
+                w = int(query.get("week", ["51"])[0])
+                y = int(query.get("year", ["2026"])[0])
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body=_render_2026_12_v2(w, y),
+                )
+                return
+            await route.fulfill(status=405, body="blocked")
+
+        ctx = await self.browser.new_context()
+        try:
+            await ctx.route("**/*", _route_2026_12_v2)
+            page = await ctx.new_page()
+
+            # 1. Start on W50 -> read_current_week_checked clicks "Tuần này" and verifies W51 via topbar
+            await page.goto(f"{BASE}/check_nhanxet.php?week=50&year=2026")
+            self.assertEqual(await bcnb_safety.read_current_week_checked(page), (51, 2026))
+
+            # 2. Verify JS extraction strips operator PII and ignores hidden decoy headers
+            raw_state = await page.evaluate(bcnb_safety._READ_CURRENT_WEEK_STATE_JS)
+            self.assertEqual(raw_state.get("currentWeekNoticeText"), "")
+            self.assertEqual(raw_state.get("topbarWeekText"), "Tuần 51 (14/12/2026 - 20/12/2026)")
+            serialized = json.dumps(raw_state, ensure_ascii=False)
+            self.assertNotIn("SecretPII", serialized)
+            self.assertNotIn("Operator", serialized)
+            self.assertNotIn("Nguyễn", serialized)
+            self.assertNotIn("HiddenDecoy", serialized)
+
+            # 3. Start on ?week=51&year=2026 (no "Tuần này" link, hasWeekQuery=true) -> resets to clean URL
+            await page.goto(f"{BASE}/check_nhanxet.php?week=51&year=2026")
+            self.assertEqual(await bcnb_safety.read_current_week_checked(page), (51, 2026))
+
+            # 4. Verify all 14-column semantic resolvers (shifted by col 0 email-class-checkbox)
+            self.assertEqual(await bcnb_safety.resolve_schedule_columns(page), (2, 3, 3, 6))
+            self.assertEqual(await bcnb_safety.resolve_report_columns(page), (2, 3, 7))
+            self.assertEqual(await bcnb_safety.resolve_lms_columns(page), (2, 9))
+            self.assertEqual(await bcnb_safety.resolve_instructor_column(page), 4)
+            self.assertEqual(
+                await bcnb_safety.resolve_extended_bcnb_columns(page),
+                {
+                    "block_index": 2,
+                    "zalo_checkbox_index": 7,
+                    "lms_deadline_index": 8,
+                    "lms_checkbox_index": 9,
+                    "checker_note_index": 10,
+                    "instructor_note_index": 11,
+                    "evaluation_status_index": 12,
+                },
+            )
+
+            # 5. Verify checkbox readback ignores col 0 .email-class-checkbox (both unchecked and checked rows)
+            self.assertTrue(
+                await bcnb_safety.verify_checkbox_persisted(
+                    page,
+                    class_code="VT-ROB-ARMA15",
+                    column_kind="report",
+                    week=51,
+                    year=2026,
+                    lesson="14",
+                    class_date_iso="2026-12-14",
+                    session_id="9101",
+                )
+            )
+            self.assertFalse(
+                await bcnb_safety.verify_checkbox_persisted(
+                    page,
+                    class_code="VT-ROB-ARMA15",
+                    column_kind="lms",
+                    week=51,
+                    year=2026,
+                    lesson="14",
+                    class_date_iso="2026-12-14",
+                    session_id="9101",
+                )
+            )
+            self.assertFalse(
+                await bcnb_safety.verify_checkbox_persisted(
+                    page,
+                    class_code="VT-C4K-SI25",
+                    column_kind="report",
+                    week=51,
+                    year=2026,
+                    lesson="5",
+                    class_date_iso="2026-12-15",
+                    session_id="9102",
+                )
+            )
+            self.assertTrue(
+                await bcnb_safety.verify_checkbox_persisted(
+                    page,
+                    class_code="VT-C4K-SI25",
+                    column_kind="lms",
+                    week=51,
+                    year=2026,
+                    lesson="5",
+                    class_date_iso="2026-12-15",
+                    session_id="9102",
+                )
+            )
+
+            # 6. Verify checker note readback on 14-column layout
+            ok, obs = await bcnb_safety.verify_checker_note_persisted(
+                page,
+                class_code="VT-ROB-ARMA15",
+                week=51,
+                year=2026,
+                expected_note="[Auto QC: [Zalo] Chưa gửi nhận xét]",
+                lesson="14",
+                class_date_iso="2026-12-14",
+                session_id="9101",
+            )
+            self.assertTrue(ok)
+            self.assertEqual(obs, "[Auto QC: [Zalo] Chưa gửi nhận xét]")
+
+            # 7. Fail-closed DOM cases: hidden topbar, hidden display:none child, wrong date range, conflicting two visible topbars
+            for bad_mode in ("hidden", "hidden_child", "wrong_date", "conflict_two_headers"):
+                with self.subTest(bad_mode=bad_mode):
+                    mode["topbar"] = bad_mode
+                    await page.goto(f"{BASE}/check_nhanxet.php")
+                    if bad_mode == "hidden_child":
+                        bad_state = await page.evaluate(bcnb_safety._READ_CURRENT_WEEK_STATE_JS)
+                        self.assertEqual(bad_state.get("topbarWeekText"), "")
+                    with self.assertRaisesRegex(RuntimeError, "không cung cấp"):
+                        await bcnb_safety.read_current_week_checked(page)
+        finally:
+            await ctx.close()
+
     async def test_collector_supports_grouped_pagination_html_fallback_and_fail_closed(self):
         # 3-page grouped endpoint with student PII fields that must NEVER appear in output
         pages = {
