@@ -5,7 +5,12 @@ from contextlib import asynccontextmanager
 from typing import List, Dict
 
 from googleform_autosubmit.config import Config
-from googleform_autosubmit.form_submitter import SubmissionOutcomeUnknownError
+from googleform_autosubmit.form_submitter import (
+    SubmissionOutcomeUnknownError,
+    compact_sanitized_message,
+    format_sanitized_error_detail,
+    sanitize_student_pii,
+)
 from googleform_autosubmit.ocr_processor import OCRProcessor
 from logger_utils import log_message
 from repositories.audit_repository import AuditRepository
@@ -71,6 +76,47 @@ async def background_submit_forms(
         )
 
 
+def _format_submission_error(
+    exc: BaseException,
+    student_name: str,
+    *,
+    max_length: int = 500,
+) -> str:
+    sensitive_values = (student_name,) if student_name else ()
+    primary = compact_sanitized_message(
+        str(exc),
+        sensitive_values=sensitive_values,
+        max_length=max_length,
+    )
+    if not primary:
+        primary = format_sanitized_error_detail(
+            exc,
+            sensitive_values=sensitive_values,
+            max_length=max_length,
+        )
+    if exc.__cause__ is not None:
+        cause_detail = format_sanitized_error_detail(
+            exc.__cause__,
+            sensitive_values=sensitive_values,
+            max_length=220,
+        )
+        if cause_detail:
+            cause_body = (
+                cause_detail.split(": ", 1)[1]
+                if ": " in cause_detail
+                else cause_detail
+            )
+            primary_folded = primary.casefold()
+            if cause_detail.casefold() not in primary_folded and (
+                not cause_body or cause_body.casefold() not in primary_folded
+            ):
+                primary = f"{primary} ({cause_detail})"
+    primary = sanitize_student_pii(primary, sensitive_values)
+    if len(primary) > max_length:
+        return primary[: max(1, max_length - 3)].rstrip() + "..."
+    return primary
+
+
 async def _background_submit_forms(
     job_id: int,
     students: List[Dict[str, str]],
@@ -86,8 +132,13 @@ async def _background_submit_forms(
         # The worker may be called directly by a legacy integration; normalize
         # again so no raw client token reaches audit or report persistence.
         batch_digest = persisted_key_digest(idempotency_key)
-        sem = asyncio.Semaphore(Config.CONCURRENCY_LIMIT)
-        log_message(f"Khởi chạy tiến trình nộp {len(students)} form...")
+        concurrency_limit = max(1, int(Config.CONCURRENCY_LIMIT))
+        sem = asyncio.Semaphore(concurrency_limit)
+        total_students = len(students)
+        acquired_count = 0
+        active_slots = 0
+        skipped_before_sem = 0
+        log_message(f"Khởi chạy tiến trình nộp {total_students} form...")
 
         async with external.browser.form_batch(
             mapping_dict,
@@ -96,11 +147,47 @@ async def _background_submit_forms(
         ) as submitter:
 
             async def submit_student(idx, student):
+                nonlocal acquired_count, active_slots, skipped_before_sem
+                student_name = str(student.get("name", "")).strip()
+                class_code = str(student.get("class_code", "")).strip()
+
+                try:
+                    if idx > 0 and concurrency_limit > 1:
+                        await _ensure_not_cancelled(job_id)
+                        stagger_seconds = min(idx, concurrency_limit - 1) * 1.0
+                        await asyncio.sleep(stagger_seconds)
+                    await _ensure_not_cancelled(job_id)
+                except Exception as exc:
+                    skipped_before_sem += 1
+                    error = _format_submission_error(exc, student_name)
+                    cancelled = await _is_cancel_requested(job_id)
+                    failure_outcome = (
+                        "CANCELLED_BEFORE_WRITE" if cancelled else "FAILED"
+                    )
+                    log_message(
+                        f"❌ Nộp thất bại cho học viên #{idx + 1} ({class_code}): {error}"
+                    )
+                    await report_repo.add_form_submission(
+                        student_name,
+                        class_code,
+                        "Thất bại",
+                        error,
+                        job_id=job_id,
+                        action_key=None,
+                    )
+                    return {
+                        "name": student_name,
+                        "class_code": class_code,
+                        "success": False,
+                        "outcome": failure_outcome,
+                        "error": error,
+                    }
+
                 async with sem:
-                    await asyncio.sleep(idx * 1.5)
-                    student_name = str(student.get("name", "")).strip()
-                    class_code = str(student.get("class_code", "")).strip()
+                    acquired_count += 1
+                    active_slots += 1
                     audit_id = None
+                    attempted_submission = False
                     try:
                         await _ensure_not_cancelled(job_id)
                         if not student_name or not class_code:
@@ -140,6 +227,7 @@ async def _background_submit_forms(
                         log_message(
                             f"🚀 Nộp form cho học viên #{idx + 1} ({class_code})"
                         )
+                        attempted_submission = True
                         screenshot_path = await submitter.submit_form(student_name, class_code)
                         status_text = "Thành công (DryRun)" if execution_mode != "production" else "Thành công"
                         await audit_repo.complete_action(
@@ -167,13 +255,7 @@ async def _background_submit_forms(
                             ),
                         }
                     except Exception as exc:
-                        error = str(exc)
-                        if student_name and student_name.strip():
-                            error = error.replace(
-                                student_name, "[REDACTED_STUDENT_NAME]"
-                            ).replace(
-                                student_name.strip(), "[REDACTED_STUDENT_NAME]"
-                            )
+                        error = _format_submission_error(exc, student_name)
                         cancelled = await _is_cancel_requested(job_id)
                         failure_outcome = (
                             "CANCELLED_BEFORE_WRITE"
@@ -210,7 +292,20 @@ async def _background_submit_forms(
                             "error": error,
                         }
                     finally:
-                        await asyncio.sleep(Config.RATE_LIMIT)
+                        try:
+                            remaining_unacquired = (
+                                total_students - acquired_count - skipped_before_sem
+                            )
+                            free_other_slots = max(0, concurrency_limit - active_slots)
+                            if (
+                                attempted_submission
+                                and Config.RATE_LIMIT > 0
+                                and remaining_unacquired > free_other_slots
+                                and not await _is_cancel_requested(job_id)
+                            ):
+                                await asyncio.sleep(Config.RATE_LIMIT)
+                        finally:
+                            active_slots -= 1
 
             outcomes = await asyncio.gather(
                 *(submit_student(idx, student) for idx, student in enumerate(students))
@@ -241,11 +336,21 @@ async def _background_submit_forms(
         )
         log_message("Tiến trình nộp Google Form đã hoàn thành!")
     except Exception as exc:
-        log_message(f"❌ Tiến trình nộp Google Form bị lỗi: {exc}")
+        sensitive_names = tuple(
+            str(s.get("name", "")) for s in students if isinstance(s, dict)
+        )
+        safe_err = (
+            format_sanitized_error_detail(
+                exc,
+                sensitive_values=sensitive_names,
+            )
+            or type(exc).__name__
+        )
+        log_message(f"❌ Tiến trình nộp Google Form bị lỗi: {safe_err}")
         await job_repo.update_job(
             job_id,
             status="FAILED",
-            message=f"Lỗi nộp Google Form: {str(exc)[:180]}",
+            message=f"Lỗi nộp Google Form: {safe_err[:180]}",
             progress=100,
         )
 

@@ -95,7 +95,7 @@ class Config:
     FORM_URL = os.getenv("FORM_URL", "")
     MODE = os.getenv("GOOGLE_FORM_MODE", "dry-run").lower()
     RATE_LIMIT = int(os.getenv("GOOGLE_FORM_RATE_LIMIT", 5))
-    CONCURRENCY_LIMIT = int(os.getenv("GOOGLE_FORM_CONCURRENCY_LIMIT", 3))
+    CONCURRENCY_LIMIT = max(1, int(os.getenv("GOOGLE_FORM_CONCURRENCY_LIMIT", 2)))
     IDEMPOTENCY_TTL_HOURS = max(
         1, int(os.getenv("GOOGLEFORM_IDEMPOTENCY_TTL_HOURS", 24))
     )

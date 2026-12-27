@@ -597,7 +597,10 @@
                 const classCode = String(item.class_code || '').trim();
                 const target = classCode ? `${name} (${classCode})` : name;
                 const reason = String(item.error || 'Không có thông tin lỗi từ máy chủ.');
-                return `• ${target}: ${reason}`;
+                const outcomeTag = item.outcome === 'UNKNOWN'
+                    ? ' [UNKNOWN - cần kiểm tra tay]'
+                    : (item.outcome === 'CANCELLED_BEFORE_WRITE' ? ' [ĐÃ HỦY TRƯỚC KHI GỬI]' : '');
+                return `• ${target}${outcomeTag}: ${reason}`;
             });
             return `${summary}\n\nChi tiết học viên thất bại:\n${detailLines.join('\n')}`;
         }
@@ -741,6 +744,9 @@
             } else if (job.job_type === 'GOOGLEFORM_SUBMIT') {
                 if (typeof clearGoogleFormIdempotencyState === 'function') {
                     clearGoogleFormIdempotencyState();
+                }
+                if (typeof updateGoogleFormFailedRetryBanner === 'function') {
+                    updateGoogleFormFailedRetryBanner(job, payload);
                 }
                 fetchGoogleFormHistory();
                 const terminalMessage = formatGoogleFormTerminalMessage(job, payload);

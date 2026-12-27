@@ -3406,7 +3406,20 @@ class PlaywrightBrowserGateway:
                 )
                 yield _SharedBrowserFormBatch(submitter, browser)
             finally:
-                await browser.close()
+                async def _close_browser() -> None:
+                    await browser.close()
+
+                try:
+                    await asyncio.wait_for(_close_browser(), timeout=15.0)
+                except (asyncio.TimeoutError, TimeoutError):
+                    try:
+                        from logger_utils import logger
+
+                        logger.warning(
+                            "Google Form browser teardown timed out after 15.0s; continuing."
+                        )
+                    except Exception:
+                        pass
 
 
 class GeminiLmsOcrGateway:

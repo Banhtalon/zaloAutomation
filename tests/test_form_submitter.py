@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from googleform_autosubmit.form_submitter import (
+    CaptchaDetectedError,
     FormSubmitter,
     SubmissionOutcomeUnknownError,
 )
@@ -547,6 +548,476 @@ class FormSubmitterTests(unittest.IsolatedAsyncioTestCase):
                 await submitter.submit_form(secret_name, "VT-CODE", browser=browser)
             for call in mock_err.call_args_list + mock_warn.call_args_list:
                 self.assertNotIn(secret_name, str(call))
+
+    async def test_pre_submit_retries_transient_goto_errors_with_bounded_backoff(self):
+        import googleform_autosubmit.form_submitter as fs_mod
+
+        class Page:
+            def __init__(self):
+                self.goto_calls = 0
+
+            async def goto(self, *_args, **_kwargs):
+                self.goto_calls += 1
+                if self.goto_calls == 1:
+                    raise RuntimeError(
+                        "Page.goto: net::ERR_NETWORK_ACCESS_DENIED\n"
+                        "Call log:\n  - navigating to form"
+                    )
+                if self.goto_calls == 2:
+                    raise RuntimeError(
+                        "Page.goto: net::ERR_CONNECTION_RESET\n"
+                        "Call log:\n  - navigating to form"
+                    )
+                return None
+
+        page = Page()
+        submitter = FormSubmitter({}, execution_mode="dry-run")
+        submitter.check_captcha = AsyncMock()
+        submitter.fill_field = AsyncMock()
+        with (
+            patch("googleform_autosubmit.form_submitter.asyncio.sleep", new=AsyncMock()) as mocked_sleep,
+            patch.object(fs_mod.logger, "warning") as mock_warn,
+        ):
+            await submitter._execute_submission(page, "Nguyễn Văn An", "VT-CODE")
+
+        self.assertEqual(page.goto_calls, 3)
+        self.assertEqual(
+            [call.args[0] for call in mocked_sleep.await_args_list],
+            [1.0, 2.0],
+        )
+        self.assertEqual(submitter.check_captcha.await_count, 1)
+        self.assertEqual(submitter.fill_field.await_count, 2)
+        self.assertEqual(mock_warn.call_count, 2)
+        for call in mock_warn.call_args_list:
+            text = str(call)
+            self.assertNotIn("Nguyễn", text)
+            self.assertNotIn("Call log:", text)
+
+    async def test_pre_submit_exhausts_retry_budget_after_three_attempts(self):
+        class Page:
+            def __init__(self):
+                self.goto_calls = 0
+
+            async def goto(self, *_args, **_kwargs):
+                self.goto_calls += 1
+                raise RuntimeError("Page.goto: net::ERR_CONNECTION_RESET")
+
+        page = Page()
+        submitter = FormSubmitter({}, execution_mode="dry-run")
+        submitter.check_captcha = AsyncMock()
+        submitter.fill_field = AsyncMock()
+        with patch("googleform_autosubmit.form_submitter.asyncio.sleep", new=AsyncMock()) as mocked_sleep:
+            with self.assertRaisesRegex(RuntimeError, "ERR_CONNECTION_RESET"):
+                await submitter._execute_submission(page, "Student", "VT-CODE")
+
+        self.assertEqual(page.goto_calls, 3)
+        self.assertEqual(
+            [call.args[0] for call in mocked_sleep.await_args_list],
+            [1.0, 2.0],
+        )
+
+    async def test_pre_submit_never_retries_captcha_detected_error(self):
+        class Page:
+            def __init__(self):
+                self.goto_calls = 0
+
+            async def goto(self, *_args, **_kwargs):
+                self.goto_calls += 1
+                return None
+
+        page = Page()
+        submitter = FormSubmitter({}, execution_mode="dry-run")
+        submitter.check_captcha = AsyncMock(
+            side_effect=CaptchaDetectedError("Đã phát hiện reCAPTCHA.")
+        )
+        submitter.fill_field = AsyncMock()
+        with patch("googleform_autosubmit.form_submitter.asyncio.sleep", new=AsyncMock()) as mocked_sleep:
+            with self.assertRaises(CaptchaDetectedError):
+                await submitter._execute_submission(page, "Student", "VT-CODE")
+
+        self.assertEqual(page.goto_calls, 1)
+        self.assertEqual(mocked_sleep.await_count, 0)
+        self.assertEqual(submitter.fill_field.await_count, 0)
+
+    async def test_pre_submit_reloads_when_first_question_times_out_then_succeeds(self):
+        class InputLocator:
+            def __init__(self, page):
+                self.page = page
+                self.wait_calls = []
+                self.fill_calls = []
+
+            @property
+            def first(self):
+                return self
+
+            async def wait_for(self, *, state="visible", timeout=None):
+                self.wait_calls.append((state, timeout))
+
+            async def fill(self, value, *, timeout=None):
+                self.fill_calls.append((value, timeout))
+
+        class ContainerLocator:
+            def __init__(self, page, question_text):
+                self.page = page
+                self.question_text = question_text
+                self.wait_calls = []
+                self.input = InputLocator(page)
+
+            @property
+            def first(self):
+                return self
+
+            async def wait_for(self, *, state="visible", timeout=None):
+                self.wait_calls.append((state, timeout))
+                if self.question_text == "Tên của em là?" and self.page.goto_calls == 1:
+                    raise TimeoutError(
+                        "Locator.wait_for: Timeout 12000ms exceeded.\n"
+                        "Call log:\n  - waiting for locator('listitem')"
+                    )
+
+            async def count(self):
+                return 1
+
+            async def is_visible(self):
+                return True
+
+            async def scroll_into_view_if_needed(self, *, timeout=None):
+                return None
+
+            def locator(self, selector):
+                if "listbox" in selector:
+                    class Empty:
+                        async def count(self):
+                            return 0
+                    return Empty()
+                return self.input
+
+        class ListitemRoot:
+            def __init__(self, page):
+                self.page = page
+
+            def filter(self, *, has_text):
+                container = self.page.containers.get(has_text)
+                if container is None:
+                    container = ContainerLocator(self.page, has_text)
+                    self.page.containers[has_text] = container
+                return container
+
+        class Page:
+            def __init__(self):
+                self.goto_calls = 0
+                self.containers = {}
+
+            async def goto(self, *_args, **_kwargs):
+                self.goto_calls += 1
+
+            def locator(self, selector):
+                if selector == "div[role='listitem']":
+                    return ListitemRoot(self)
+                if 'recaptcha' in selector:
+                    class NoCaptcha:
+                        async def count(self):
+                            return 0
+                    return NoCaptcha()
+                raise AssertionError(f"Unexpected selector: {selector}")
+
+        page = Page()
+        submitter = FormSubmitter({}, execution_mode="dry-run")
+        with patch("googleform_autosubmit.form_submitter.asyncio.sleep", new=AsyncMock()) as mocked_sleep:
+            await submitter._execute_submission(page, "Nguyễn Văn An", "VT-CODE")
+
+        self.assertEqual(page.goto_calls, 2)
+        self.assertEqual([call.args[0] for call in mocked_sleep.await_args_list], [1.0])
+        first_q = page.containers["Tên của em là?"]
+        self.assertEqual(len(first_q.wait_calls), 2)
+        self.assertEqual(first_q.wait_calls[0], ("visible", 12000))
+        self.assertEqual(first_q.input.wait_calls, [("visible", 12000)])
+        self.assertEqual(first_q.input.fill_calls, [("Nguyễn Văn An", 12000)])
+        second_q = page.containers["Mã lớp của em là?"]
+        self.assertEqual(second_q.input.fill_calls, [("VT-CODE", 12000)])
+
+    async def test_never_retries_after_first_question_succeeds(self):
+        class Page:
+            def __init__(self):
+                self.goto_calls = 0
+
+            async def goto(self, *_args, **_kwargs):
+                self.goto_calls += 1
+
+        page = Page()
+        submitter = FormSubmitter({}, execution_mode="dry-run")
+        submitter.check_captcha = AsyncMock()
+        submitter.fill_field = AsyncMock(
+            side_effect=[None, RuntimeError("Không thể điền câu hỏi [Mã lớp của em là?]: boom")]
+        )
+        with patch("googleform_autosubmit.form_submitter.asyncio.sleep", new=AsyncMock()) as mocked_sleep:
+            with self.assertRaisesRegex(RuntimeError, "Mã lớp của em là"):
+                await submitter._execute_submission(page, "Student", "VT-CODE")
+
+        self.assertEqual(page.goto_calls, 1)
+        self.assertEqual(mocked_sleep.await_count, 0)
+
+    async def test_fill_field_preserves_sanitized_root_cause_and_scrubs_name_pii(self):
+        import googleform_autosubmit.form_submitter as fs_mod
+
+        class FailingInput:
+            @property
+            def first(self):
+                return self
+
+            async def fill(self, _value):
+                raise TimeoutError(
+                    'Locator.fill: Timeout 12000ms exceeded for "nguyễn văn an" / "Nguyễn  Văn  An"\n'
+                    'Call log:\n  - filling "NGUYỄN VĂN AN"'
+                )
+
+        class Container:
+            @property
+            def first(self):
+                return self
+
+            def filter(self, **_kwargs):
+                return self
+
+            async def count(self):
+                return 1
+
+            async def is_visible(self):
+                return True
+
+            async def scroll_into_view_if_needed(self):
+                return None
+
+            def locator(self, selector):
+                if "listbox" in selector:
+                    class Empty:
+                        async def count(self):
+                            return 0
+                    return Empty()
+                return FailingInput()
+
+        class Page:
+            def locator(self, _selector):
+                return Container()
+
+        submitter = FormSubmitter({})
+        with patch.object(fs_mod.logger, "error") as mock_err:
+            with self.assertRaises(RuntimeError) as ctx:
+                await submitter.fill_field(
+                    Page(),
+                    "Tên của em là?",
+                    {"type": "text", "value": "  Nguyễn  Văn  An  "},
+                )
+
+        err_text = str(ctx.exception)
+        self.assertTrue(err_text.startswith("Không thể điền câu hỏi [Tên của em là?]: "))
+        self.assertIn("TimeoutError", err_text)
+        self.assertIn("Timeout 12000ms exceeded", err_text)
+        self.assertNotIn("Call log:", err_text)
+        self.assertNotIn("\n", err_text)
+        self.assertNotIn("nguyễn", err_text.casefold())
+        self.assertIn("[REDACTED_STUDENT_NAME]", err_text)
+
+        self.assertEqual(mock_err.call_count, 1)
+        logged = str(mock_err.call_args_list[0])
+        self.assertIn("Timeout 12000ms exceeded", logged)
+        self.assertNotIn("Call log:", logged)
+        self.assertNotIn("nguyễn", logged.casefold())
+
+    async def test_first_question_minimal_mock_locator_without_timeout_kwargs(self):
+        class MinimalLocator:
+            def __init__(self):
+                self.waited = 0
+                self.scrolled = 0
+                self.filled = []
+
+            @property
+            def first(self):
+                return self
+
+            def filter(self, **_kwargs):
+                return self
+
+            async def wait_for(self):
+                self.waited += 1
+
+            async def count(self):
+                return 1
+
+            async def is_visible(self):
+                return True
+
+            async def scroll_into_view_if_needed(self):
+                self.scrolled += 1
+
+            def locator(self, selector):
+                if "listbox" in selector:
+                    class Empty:
+                        async def count(self):
+                            return 0
+                    return Empty()
+                return self
+
+            async def fill(self, value):
+                self.filled.append(value)
+
+        class Page:
+            def __init__(self):
+                self.loc = MinimalLocator()
+
+            def locator(self, _selector):
+                return self.loc
+
+        page = Page()
+        await FormSubmitter({}).fill_field(
+            page,
+            "Tên của em là?",
+            {"type": "text", "value": "Student"},
+        )
+        self.assertEqual(page.loc.waited, 2)
+        self.assertEqual(page.loc.scrolled, 1)
+        self.assertEqual(page.loc.filled, ["Student"])
+
+    async def test_later_question_failure_still_scrubs_student_name_and_never_retries_post_submit(self):
+        import googleform_autosubmit.form_submitter as fs_mod
+
+        secret_name = "Nguyễn Minh Anh"
+
+        class ClassCodeInput:
+            @property
+            def first(self):
+                return self
+
+            async def fill(self, _value, **_kwargs):
+                raise ValueError(
+                    f'Input blocked near "{secret_name.lower()}" value'
+                )
+
+        class NameInput:
+            @property
+            def first(self):
+                return self
+
+            async def wait_for(self, **_kwargs):
+                return None
+
+            async def fill(self, _value, **_kwargs):
+                return None
+
+        class Container:
+            def __init__(self, inp):
+                self._inp = inp
+
+            @property
+            def first(self):
+                return self
+
+            async def wait_for(self, **_kwargs):
+                return None
+
+            async def count(self):
+                return 1
+
+            async def is_visible(self):
+                return True
+
+            async def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+            def locator(self, selector):
+                if "listbox" in selector:
+                    class Empty:
+                        async def count(self):
+                            return 0
+                    return Empty()
+                return self._inp
+
+        class ListRoot:
+            def filter(self, *, has_text):
+                if has_text == "Tên của em là?":
+                    return Container(NameInput())
+                return Container(ClassCodeInput())
+
+        class Page:
+            def __init__(self):
+                self.goto_calls = 0
+
+            async def goto(self, *_args, **_kwargs):
+                self.goto_calls += 1
+
+            def locator(self, selector):
+                if selector == "div[role='listitem']":
+                    return ListRoot()
+                class Empty:
+                    async def count(self):
+                        return 0
+                return Empty()
+
+        page = Page()
+        submitter = FormSubmitter({}, execution_mode="dry-run")
+        with patch.object(fs_mod.logger, "error") as mock_err:
+            with self.assertRaises(RuntimeError) as ctx:
+                await submitter._execute_submission(page, secret_name, "VT-CODE")
+
+        self.assertEqual(page.goto_calls, 1)
+        self.assertNotIn("nguyễn", str(ctx.exception).casefold())
+        self.assertIn("ValueError", str(ctx.exception))
+        self.assertIn("[REDACTED_STUDENT_NAME]", str(ctx.exception))
+        for call in mock_err.call_args_list:
+            self.assertNotIn("nguyễn", str(call).casefold())
+
+    async def test_post_submit_confirmation_timeout_never_retries_goto_or_click(self):
+        class SubmitLocator:
+            def __init__(self):
+                self.clicks = 0
+
+            @property
+            def first(self):
+                return self
+
+            def filter(self, **_kwargs):
+                return self
+
+            async def count(self):
+                return 1
+
+            async def is_visible(self):
+                return True
+
+            async def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+            async def click(self, **_kwargs):
+                self.clicks += 1
+
+            async def wait_for(self, **_kwargs):
+                raise TimeoutError("Locator.wait_for: Timeout 10000ms exceeded")
+
+        class Page:
+            def __init__(self):
+                self.goto_calls = 0
+                self.loc = SubmitLocator()
+
+            async def goto(self, *_args, **_kwargs):
+                self.goto_calls += 1
+
+            def locator(self, _selector):
+                return self.loc
+
+            def get_by_text(self, _pattern):
+                return self.loc
+
+        page = Page()
+        submitter = FormSubmitter({}, execution_mode="production")
+        submitter.check_captcha = AsyncMock()
+        submitter.fill_field = AsyncMock()
+        with patch("googleform_autosubmit.form_submitter.asyncio.sleep", new=AsyncMock()) as mocked_sleep:
+            with self.assertRaises(SubmissionOutcomeUnknownError):
+                await submitter._execute_submission(page, "Student", "VT-CODE")
+
+        self.assertEqual(page.goto_calls, 1)
+        self.assertEqual(page.loc.clicks, 2)  # 1 trial + 1 actual submit click, zero retry
+        self.assertEqual(mocked_sleep.await_count, 0)
 
 
 if __name__ == "__main__":

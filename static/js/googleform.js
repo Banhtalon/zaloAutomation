@@ -169,6 +169,173 @@
         }
 
         let ocrStudents = [];
+        let googleformLastFailedStudents = [];
+
+        function normalizeGoogleFormStudent(student) {
+            return {
+                name: String((student && student.name) || '')
+                    .normalize('NFKC')
+                    .trim()
+                    .split(/\s+/)
+                    .filter(Boolean)
+                    .join(' '),
+                class_code: String((student && student.class_code) || '')
+                    .normalize('NFKC')
+                    .trim()
+                    .split(/\s+/)
+                    .filter(Boolean)
+                    .join('')
+                    .toUpperCase()
+            };
+        }
+
+        function extractSafeRetryableGoogleFormStudents(payload) {
+            const empty = { failedStudents: [], unknownCount: 0, verifiedCount: 0 };
+            if (!payload || payload.kind !== 'googleform_submit' || !Array.isArray(payload.outcomes)) {
+                return empty;
+            }
+            const unsafeKeys = new Set();
+            let unknownCount = 0;
+            let verifiedCount = 0;
+
+            for (const item of payload.outcomes) {
+                if (!item || typeof item !== 'object') continue;
+                const normalized = normalizeGoogleFormStudent(item);
+                const key = `${normalized.name.toLowerCase()}\0${normalized.class_code}`;
+                const isProvenSafeFailed = item.success === false && item.outcome === 'FAILED';
+                if (!isProvenSafeFailed && (normalized.name || normalized.class_code)) {
+                    unsafeKeys.add(key);
+                }
+                if (item.outcome === 'UNKNOWN') {
+                    unknownCount += 1;
+                } else if (item.success === true || item.outcome === 'VERIFIED' || item.outcome === 'DRY_RUN') {
+                    verifiedCount += 1;
+                }
+            }
+
+            const failedStudents = [];
+            const seenFailed = new Set();
+            for (const item of payload.outcomes) {
+                if (!item || typeof item !== 'object') continue;
+                if (item.success !== false || item.outcome !== 'FAILED') continue;
+                const normalized = normalizeGoogleFormStudent(item);
+                if (!normalized.name || !normalized.class_code) continue;
+                const key = `${normalized.name.toLowerCase()}\0${normalized.class_code}`;
+                if (unsafeKeys.has(key) || seenFailed.has(key)) continue;
+                seenFailed.add(key);
+                failedStudents.push(normalized);
+            }
+
+            return { failedStudents, unknownCount, verifiedCount };
+        }
+
+        function clearGoogleFormFailedRetryBanner() {
+            googleformLastFailedStudents = [];
+            if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+            const banner = document.getElementById('googleform-failed-retry-banner');
+            const summary = document.getElementById('googleform-failed-retry-summary');
+            const warning = document.getElementById('googleform-unknown-warning');
+            const button = document.getElementById('btnLoadFailedGoogleFormStudents');
+            if (banner && banner.classList) banner.classList.add('hidden');
+            if (summary) summary.textContent = '';
+            if (warning) {
+                warning.textContent = '';
+                if (warning.classList) warning.classList.add('hidden');
+            }
+            if (button) {
+                button.disabled = true;
+                if (button.classList) button.classList.add('hidden');
+            }
+        }
+
+        function updateGoogleFormFailedRetryBanner(job, payload) {
+            const { failedStudents, unknownCount, verifiedCount } = extractSafeRetryableGoogleFormStudents(payload);
+            if (!job || (failedStudents.length === 0 && unknownCount === 0)) {
+                clearGoogleFormFailedRetryBanner();
+                return;
+            }
+            googleformLastFailedStudents = failedStudents.map(student => ({
+                name: student.name,
+                class_code: student.class_code
+            }));
+            if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+            const banner = document.getElementById('googleform-failed-retry-banner');
+            const summary = document.getElementById('googleform-failed-retry-summary');
+            const warning = document.getElementById('googleform-unknown-warning');
+            const button = document.getElementById('btnLoadFailedGoogleFormStudents');
+            if (!banner) return;
+            if (banner.classList) banner.classList.remove('hidden');
+
+            if (summary) {
+                if (failedStudents.length > 0) {
+                    const excludedParts = [];
+                    if (verifiedCount > 0) excludedParts.push(`${verifiedCount} đã thành công`);
+                    if (unknownCount > 0) excludedParts.push(`${unknownCount} không rõ kết quả`);
+                    const excludedNote = excludedParts.length > 0
+                        ? ` (${excludedParts.join(', ')} được loại trừ để tránh nộp trùng)`
+                        : '';
+                    summary.textContent = `Có ${failedStudents.length} học viên lỗi an toàn để nạp lại${excludedNote}.`;
+                } else {
+                    const extraNote = verifiedCount > 0
+                        ? `${verifiedCount} đã thành công, ${unknownCount} ở trạng thái UNKNOWN`
+                        : `${unknownCount} ở trạng thái UNKNOWN`;
+                    summary.textContent = `Không có học viên lỗi nào đủ điều kiện tự động nạp lại (${extraNote}).`;
+                }
+            }
+
+            if (warning) {
+                if (unknownCount > 0) {
+                    warning.textContent = `Cảnh báo: Có ${unknownCount} học viên ở trạng thái UNKNOWN (đã bấm gửi nhưng chưa xác nhận được kết quả). Hệ thống KHÔNG đưa các học viên này vào nút nạp lại — vui lòng kiểm tra thủ công trên Google Form trước khi thao tác.`;
+                    if (warning.classList) warning.classList.remove('hidden');
+                } else {
+                    warning.textContent = '';
+                    if (warning.classList) warning.classList.add('hidden');
+                }
+            }
+
+            if (button) {
+                if (failedStudents.length > 0) {
+                    button.textContent = `Nạp lại ${failedStudents.length} học viên lỗi`;
+                    button.disabled = Boolean(
+                        ocrBusy || (typeof lmsStudentsFetchBusy !== 'undefined' && lmsStudentsFetchBusy)
+                    );
+                    if (button.classList) button.classList.remove('hidden');
+                } else {
+                    button.disabled = true;
+                    if (button.classList) button.classList.add('hidden');
+                }
+            }
+        }
+
+        function loadFailedGoogleFormStudents() {
+            if (
+                ocrBusy
+                || (typeof lmsStudentsFetchBusy !== 'undefined' && lmsStudentsFetchBusy)
+                || !Array.isArray(googleformLastFailedStudents)
+                || googleformLastFailedStudents.length === 0
+            ) {
+                return;
+            }
+            ocrStudents = googleformLastFailedStudents.map(student => ({
+                name: String(student.name || ''),
+                class_code: String(student.class_code || '')
+            }));
+            googleformLastFailedStudents = [];
+            clearGoogleFormIdempotencyState();
+            ensureGoogleFormIdempotencyKey(ocrStudents);
+            renderOCRTable();
+
+            if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+            const summary = document.getElementById('googleform-failed-retry-summary');
+            const button = document.getElementById('btnLoadFailedGoogleFormStudents');
+            if (summary) {
+                summary.textContent = `Đã nạp ${ocrStudents.length} học viên lỗi vào danh sách chờ nộp với mã đợt mới. Bấm “Bắt đầu Nộp Form” để gửi lại.`;
+            }
+            if (button) {
+                button.disabled = true;
+                if (button.classList) button.classList.add('hidden');
+            }
+        }
 
         function parseLmsClassCodesInput(rawText) {
             const tokens = String(rawText || '')
@@ -211,6 +378,10 @@
             if (submitBtn) {
                 submitBtn.disabled = ocrBusy || lmsStudentsFetchBusy || ocrStudents.length === 0;
             }
+            const retryBtn = document.getElementById('btnLoadFailedGoogleFormStudents');
+            if (retryBtn) {
+                retryBtn.disabled = ocrBusy || lmsStudentsFetchBusy || googleformLastFailedStudents.length === 0;
+            }
         }
 
         function setOcrBusy(isBusy) {
@@ -227,6 +398,10 @@
             const submitBtn = document.getElementById('btnSubmitGoogleForm');
             if (submitBtn) {
                 submitBtn.disabled = isBusy || (typeof lmsStudentsFetchBusy !== 'undefined' && lmsStudentsFetchBusy) || ocrStudents.length === 0;
+            }
+            const retryBtn = document.getElementById('btnLoadFailedGoogleFormStudents');
+            if (retryBtn) {
+                retryBtn.disabled = isBusy || (typeof lmsStudentsFetchBusy !== 'undefined' && lmsStudentsFetchBusy) || googleformLastFailedStudents.length === 0;
             }
         }
 
@@ -262,6 +437,7 @@
                 return;
             }
             ocrStudents = [];
+            clearGoogleFormFailedRetryBanner();
             setLmsStudentsFetchBusy(true);
             setOcrMessage(`Đang lấy danh sách học viên từ LMS (${classCodes.join(', ')})...`);
             try {
@@ -294,6 +470,7 @@
             if (ocrBusy || (typeof lmsStudentsFetchBusy !== 'undefined' && lmsStudentsFetchBusy)) return;
             if (!canStartAnotherJob() || googleformUploadIds.length === 0) return;
             ocrStudents = [];
+            clearGoogleFormFailedRetryBanner();
             setOcrBusy(true);
             setOcrMessage('Đang xử lý phân tích hình ảnh...');
             try {

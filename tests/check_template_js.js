@@ -56,6 +56,8 @@ const requiredIds = [
   'btn-copy-reminders', 'btnCopyLmsMissing', 'btn-rescan-failed',
   'lmsSelectedTickCount', 'btnToggleAllLmsTick',
   'lms-student-class-codes', 'btnFetchLmsStudents',
+  'googleform-failed-retry-banner', 'googleform-failed-retry-summary',
+  'googleform-unknown-warning', 'btnLoadFailedGoogleFormStudents',
   'btn-export-weekly-csv', 'history-week-select', 'history-job-select',
   'btn-load-weekly-history', 'weekly-history-status-badge',
   'count-late', 'btn-discover', 'btn-scan', 'btn-lms-run',
@@ -137,10 +139,18 @@ if (/setInterval\s*\(\s*updateDashboardData/.test(jobsSource)) {
 if (/setInterval\s*\(/.test(teachersSource)) {
   throw new Error('teachers.js must use manual refresh only (zero setInterval)');
 }
+if (/setInterval\s*\(/.test(googleformSource)) {
+  throw new Error('googleform.js must not use setInterval');
+}
 for (const contract of [
   ['stopJobPolling', jobsSource],
   ['scheduleJobPolling', jobsSource],
   ['formatGoogleFormTerminalMessage', jobsSource],
+  ['updateGoogleFormFailedRetryBanner', jobsSource],
+  ['extractSafeRetryableGoogleFormStudents', googleformSource],
+  ['clearGoogleFormFailedRetryBanner', googleformSource],
+  ['updateGoogleFormFailedRetryBanner', googleformSource],
+  ['loadFailedGoogleFormStudents', googleformSource],
   ['errorMessage.textContent', googleformSource],
   ['if (!res.ok', googleformSource],
   ['data.detail', googleformSource],
@@ -4589,6 +4599,343 @@ async function checkZaloOnlyOptionAMode() {
   );
 }
 
+async function checkGoogleFormFailedOnlySelectiveReload() {
+  const googleformHtml = fs.readFileSync('templates/partials/googleform.html', 'utf8');
+  assertFrontend(
+    /id=["']googleform-failed-retry-banner["'][^>]*class=["'][^"']*\bhidden\b/.test(googleformHtml)
+      || /class=["'][^"']*\bhidden\b[^"']*["'][^>]*id=["']googleform-failed-retry-banner["']/.test(googleformHtml),
+    '#googleform-failed-retry-banner must be hidden by default in templates/partials/googleform.html',
+  );
+  assertFrontend(
+    /id=["']googleform-unknown-warning["'][^>]*class=["'][^"']*\bhidden\b/.test(googleformHtml)
+      || /class=["'][^"']*\bhidden\b[^"']*["'][^>]*id=["']googleform-unknown-warning["']/.test(googleformHtml),
+    '#googleform-unknown-warning must be hidden by default in templates/partials/googleform.html',
+  );
+  assertFrontend(
+    /<button\b[^>]*id=["']btnLoadFailedGoogleFormStudents["'][^>]*>/.test(googleformHtml)
+      && /<button\b(?=[^>]*id=["']btnLoadFailedGoogleFormStudents["'])(?=[^>]*type=["']button["'])(?=[^>]*onclick=["']loadFailedGoogleFormStudents\(\)["'])[^>]*>/.test(googleformHtml),
+    '#btnLoadFailedGoogleFormStudents must be a type="button" button calling loadFailedGoogleFormStudents()',
+  );
+  const bannerIdx = googleformHtml.indexOf('id="googleform-failed-retry-banner"');
+  const tableIdx = googleformHtml.indexOf('id="ocr-results-table"');
+  assertFrontend(
+    bannerIdx > 0 && tableIdx > bannerIdx,
+    '#googleform-failed-retry-banner must appear right above #ocr-results-table in Step 2',
+  );
+
+  const submitPosts = [];
+  const lmsPosts = [];
+  const ocrPosts = [];
+  const localStore = new Map();
+  const harness = createFrontendHarness(async (url, options = {}) => {
+    if (url === '/api/googleform/submit') {
+      submitPosts.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ job_id: 992, message: 'Đã bắt đầu nộp lại.' }) };
+    }
+    if (url === '/api/googleform/fetch-lms-students') {
+      lmsPosts.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ job_id: 993, class_codes: ['VT-C4K-GA41'] }) };
+    }
+    if (url === '/api/googleform/run-ocr') {
+      ocrPosts.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ job_id: 994 }) };
+    }
+    if (url === '/api/jobs/latest') {
+      return { ok: true, status: 200, json: async () => null };
+    }
+    if (url.startsWith('/api/logs')) {
+      return { ok: true, status: 200, json: async () => ({ records: [], cursor: 0 }) };
+    }
+    throw new Error(`Unexpected URL in Google Form failed-only reload harness: ${url}`);
+  });
+  harness.context.localStorage = {
+    getItem: key => (localStore.has(String(key)) ? localStore.get(String(key)) : null),
+    setItem: (key, value) => localStore.set(String(key), String(value)),
+    removeItem: key => localStore.delete(String(key)),
+    clear: () => localStore.clear(),
+  };
+
+  let bannerVisibleBeforeAlert = null;
+  let failedCountBeforeAlert = null;
+  const origAlert = harness.context.alert;
+  harness.context.alert = message => {
+    const bannerEl = harness.elements.get('googleform-failed-retry-banner');
+    if (bannerEl) {
+      bannerVisibleBeforeAlert = !bannerEl.classList.contains('hidden');
+    }
+    failedCountBeforeAlert = vm.runInContext(
+      'Array.isArray(googleformLastFailedStudents) ? googleformLastFailedStudents.length : -1',
+      harness.context,
+    );
+    return origAlert(message);
+  };
+
+  vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), harness.context);
+  vm.runInContext(jobsSource, harness.context);
+  vm.runInContext(googleformSource, harness.context);
+  await flushAsyncWork();
+  harness.timers.clear();
+
+  // Verify zero innerHTML in all new Google Form retry functions
+  for (const fnName of [
+    'extractSafeRetryableGoogleFormStudents',
+    'clearGoogleFormFailedRetryBanner',
+    'updateGoogleFormFailedRetryBanner',
+    'loadFailedGoogleFormStudents',
+  ]) {
+    const fnSource = vm.runInContext(`String(${fnName})`, harness.context);
+    assertFrontend(
+      !fnSource.includes('innerHTML'),
+      `Function ${fnName} must not use innerHTML`,
+    );
+  }
+
+  // Initialize hidden classes matching initial template DOM
+  harness.context.document.getElementById('googleform-failed-retry-banner').classList.add('hidden');
+  harness.context.document.getElementById('googleform-unknown-warning').classList.add('hidden');
+  harness.context.document.getElementById('btnLoadFailedGoogleFormStudents').classList.add('hidden');
+
+  // 1. Pure helper strict filtering, canonical deduplication, and cross-outcome exclusion
+  const mixedPayload = {
+    kind: 'googleform_submit',
+    outcomes: [
+      { name: 'Nguyễn Văn A', class_code: 'VT-C4K-GA41', success: true, outcome: 'VERIFIED' },
+      { name: 'Hoàng Văn E', class_code: 'VT-C4K-GA41', success: true, outcome: 'DRY_RUN' },
+      { name: 'Đặng Thị G', class_code: 'VT-C4K-GA41', success: true },
+      { name: '  Trần   Thị B ', class_code: ' vt-c4k-ga41 ', success: false, outcome: 'FAILED', error: 'ERR_CONNECTION_RESET' },
+      { name: 'trần thị b', class_code: 'VT-C4K-GA41', success: false, outcome: 'FAILED', error: 'Duplicate failed row' },
+      { name: 'Lê Văn C', class_code: 'VT-C4K-GI35', success: false, outcome: 'UNKNOWN', error: 'Không xác nhận được trang cảm ơn.' },
+      { name: 'Phạm Thị D', class_code: 'VT-C4K-GI35', success: false, outcome: 'CANCELLED_BEFORE_WRITE', error: 'Job đã bị hủy.' },
+      { name: 'Vũ Thị F', class_code: 'VT-C4K-GA41', success: false, outcome: 'FAILED', error: 'Timeout câu hỏi đầu' },
+      // Missing outcome must fail closed (never treated as safe FAILED)
+      { name: 'Ngô Văn H', class_code: 'VT-C4K-GA41', success: false, error: 'Legacy error without outcome' },
+      // Cross-outcome collision: same student already VERIFIED must NEVER be reloaded even if a FAILED row appears
+      { name: 'nguyễn văn a', class_code: 'vt-c4k-ga41', success: false, outcome: 'FAILED', error: 'Late stale error' },
+      // Blank entry must be ignored
+      { name: '   ', class_code: 'VT-C4K-GA41', success: false, outcome: 'FAILED', error: 'Thiếu tên' },
+    ],
+  };
+  const extracted = vm.runInContext(
+    `extractSafeRetryableGoogleFormStudents(${JSON.stringify(mixedPayload)})`,
+    harness.context,
+  );
+  assertFrontend(
+    extracted.verifiedCount === 3
+      && extracted.unknownCount === 1
+      && extracted.failedStudents.length === 2
+      && extracted.failedStudents[0].name === 'Trần Thị B'
+      && extracted.failedStudents[0].class_code === 'VT-C4K-GA41'
+      && extracted.failedStudents[1].name === 'Vũ Thị F'
+      && extracted.failedStudents[1].class_code === 'VT-C4K-GA41',
+    `extractSafeRetryableGoogleFormStudents returned unexpected result: ${JSON.stringify(extracted)}`,
+  );
+
+  // 2. Seed initial roster and old idempotency state, then finish PARTIAL_SUCCESS job
+  vm.runInContext(
+    `ocrStudents = [
+      { name: 'Nguyễn Văn A', class_code: 'VT-C4K-GA41' },
+      { name: 'Trần Thị B', class_code: 'VT-C4K-GA41' },
+      { name: 'Lê Văn C', class_code: 'VT-C4K-GI35' },
+      { name: 'Phạm Thị D', class_code: 'VT-C4K-GI35' },
+      { name: 'Vũ Thị F', class_code: 'VT-C4K-GA41' }
+    ];`,
+    harness.context,
+  );
+  const oldBatchId = vm.runInContext('ensureGoogleFormIdempotencyKey(ocrStudents)', harness.context);
+  assertFrontend(Boolean(oldBatchId), 'Initial batch id must be generated before submit');
+
+  await vm.runInContext(
+    `handleTerminalJob({ id: 991, job_type: 'GOOGLEFORM_SUBMIT', status: 'PARTIAL_SUCCESS', message: 'Hoàn tất: 3 thành công, 5 thất bại.' }, ${JSON.stringify(mixedPayload)})`,
+    harness.context,
+  );
+  const banner = harness.elements.get('googleform-failed-retry-banner');
+  const summary = harness.elements.get('googleform-failed-retry-summary');
+  const unknownWarning = harness.elements.get('googleform-unknown-warning');
+  const loadBtn = harness.elements.get('btnLoadFailedGoogleFormStudents');
+
+  assertFrontend(
+    bannerVisibleBeforeAlert === true && failedCountBeforeAlert === 2,
+    'handleTerminalJob must update the failed-retry banner BEFORE showing alert(terminalMessage)',
+  );
+  assertFrontend(
+    !banner.classList.contains('hidden')
+      && summary.textContent.includes('2')
+      && !unknownWarning.classList.contains('hidden')
+      && unknownWarning.textContent.includes('UNKNOWN')
+      && !loadBtn.classList.contains('hidden')
+      && loadBtn.disabled === false,
+    'PARTIAL_SUCCESS with FAILED and UNKNOWN outcomes must show banner, UNKNOWN warning, and enabled reload button',
+  );
+  const partialAlert = harness.alerts.at(-1) || '';
+  assertFrontend(
+    partialAlert.includes('Lê Văn C (VT-C4K-GI35) [UNKNOWN - cần kiểm tra tay]: Không xác nhận được trang cảm ơn.')
+      && partialAlert.includes('Vũ Thị F (VT-C4K-GA41): Timeout câu hỏi đầu'),
+    `Terminal alert must tag UNKNOWN outcomes while preserving FAILED format, got: ${partialAlert}`,
+  );
+
+  // 3. Busy guards: loadFailedGoogleFormStudents must no-op when ocrBusy or lmsStudentsFetchBusy
+  vm.runInContext('ocrBusy = true; loadFailedGoogleFormStudents(); ocrBusy = false;', harness.context);
+  assertFrontend(
+    vm.runInContext('ocrStudents.length', harness.context) === 5
+      && vm.runInContext('googleformLastFailedStudents.length', harness.context) === 2,
+    'loadFailedGoogleFormStudents must no-op while ocrBusy is true',
+  );
+  vm.runInContext('lmsStudentsFetchBusy = true; loadFailedGoogleFormStudents(); lmsStudentsFetchBusy = false;', harness.context);
+  assertFrontend(
+    vm.runInContext('ocrStudents.length', harness.context) === 5
+      && vm.runInContext('googleformLastFailedStudents.length', harness.context) === 2,
+    'loadFailedGoogleFormStudents must no-op while lmsStudentsFetchBusy is true',
+  );
+
+  // 4. Simulate an active stale batch id right before clicking reload to prove clear+fresh rotation
+  vm.runInContext(`googleformBatchId = ${JSON.stringify(oldBatchId)}; googleformBatchMarker = 'stale-marker';`, harness.context);
+  vm.runInContext('loadFailedGoogleFormStudents()', harness.context);
+
+  const reloadedStudents = vm.runInContext('ocrStudents', harness.context);
+  const freshBatchId = vm.runInContext('googleformBatchId', harness.context);
+  const freshBatchMarker = vm.runInContext('googleformBatchMarker', harness.context);
+  const expectedMarker = vm.runInContext('googleFormStudentMarker(ocrStudents)', harness.context);
+  assertFrontend(
+    reloadedStudents.length === 2
+      && reloadedStudents[0].name === 'Trần Thị B'
+      && reloadedStudents[0].class_code === 'VT-C4K-GA41'
+      && reloadedStudents[1].name === 'Vũ Thị F'
+      && reloadedStudents[1].class_code === 'VT-C4K-GA41',
+    `loadFailedGoogleFormStudents must load ONLY safe FAILED students, got: ${JSON.stringify(reloadedStudents)}`,
+  );
+  assertFrontend(
+    Boolean(freshBatchId)
+      && freshBatchId !== oldBatchId
+      && freshBatchMarker === expectedMarker,
+    'loadFailedGoogleFormStudents must clear old idempotency state and issue a fresh googleformBatchId bound to failed-only cohort',
+  );
+  const persistedStorage = JSON.parse(localStore.get('googleform.idempotency.v1') || 'null');
+  assertFrontend(
+    persistedStorage && persistedStorage.key === freshBatchId && persistedStorage.marker === expectedMarker,
+    'Fresh failed-only idempotency key must be persisted to localStorage with the new marker',
+  );
+  assertFrontend(
+    harness.elements.get('ocr-results-table').children.length === 2
+      && harness.elements.get('btnSubmitGoogleForm').disabled === false
+      && loadBtn.classList.contains('hidden')
+      && loadBtn.disabled === true
+      && !banner.classList.contains('hidden')
+      && !unknownWarning.classList.contains('hidden')
+      && summary.textContent.includes('2'),
+    'loadFailedGoogleFormStudents must render failed rows, enable submit, hide reload button, and keep UNKNOWN warning visible',
+  );
+
+  // Calling again when googleformLastFailedStudents is empty must be a safe no-op
+  vm.runInContext('loadFailedGoogleFormStudents()', harness.context);
+  assertFrontend(
+    vm.runInContext('googleformBatchId', harness.context) === freshBatchId,
+    'Repeated loadFailedGoogleFormStudents call with empty failed queue must be a no-op',
+  );
+
+  // Submitting the reloaded cohort posts ONLY the 2 FAILED students with freshBatchId
+  await vm.runInContext('submitGoogleForm()', harness.context);
+  harness.timers.clear();
+  assertFrontend(
+    submitPosts.length === 1
+      && submitPosts[0].idempotency_key === freshBatchId
+      && submitPosts[0].students.length === 2
+      && submitPosts[0].students.every(s => s.name === 'Trần Thị B' || s.name === 'Vũ Thị F'),
+    `Submitting reloaded failed roster must post only FAILED students with fresh idempotency_key: ${JSON.stringify(submitPosts)}`,
+  );
+
+  // 5. SUCCESS job with 0 failed/unknown clears and hides the banner & warning
+  vm.runInContext('currentJobActive = false;', harness.context);
+  await vm.runInContext(
+    `handleTerminalJob({ id: 992, job_type: 'GOOGLEFORM_SUBMIT', status: 'SUCCESS', message: 'Hoàn tất: 2 thành công, 0 thất bại.' }, {
+      kind: 'googleform_submit',
+      outcomes: [
+        { name: 'Trần Thị B', class_code: 'VT-C4K-GA41', success: true, outcome: 'VERIFIED' },
+        { name: 'Vũ Thị F', class_code: 'VT-C4K-GA41', success: true, outcome: 'VERIFIED' }
+      ]
+    })`,
+    harness.context,
+  );
+  assertFrontend(
+    banner.classList.contains('hidden')
+      && unknownWarning.classList.contains('hidden')
+      && loadBtn.classList.contains('hidden')
+      && vm.runInContext('googleformLastFailedStudents.length', harness.context) === 0,
+    'SUCCESS job with 0 failed/unknown items must clear and hide the failed-retry banner',
+  );
+
+  // 6. FAILED job with ONLY UNKNOWN students shows warning and keeps reload button hidden
+  await vm.runInContext(
+    `handleTerminalJob({ id: 995, job_type: 'GOOGLEFORM_SUBMIT', status: 'FAILED', message: 'Hoàn tất: 0 thành công, 1 thất bại.' }, {
+      kind: 'googleform_submit',
+      outcomes: [
+        { name: 'Lê Văn C', class_code: 'VT-C4K-GI35', success: false, outcome: 'UNKNOWN', error: 'Không rõ kết quả.' }
+      ]
+    })`,
+    harness.context,
+  );
+  assertFrontend(
+    !banner.classList.contains('hidden')
+      && !unknownWarning.classList.contains('hidden')
+      && loadBtn.classList.contains('hidden')
+      && loadBtn.disabled === true
+      && vm.runInContext('googleformLastFailedStudents.length', harness.context) === 0,
+    'UNKNOWN-only FAILED job must show manual warning and keep reload button hidden',
+  );
+
+  // 7. Starting a new LMS fetch clears and hides the banner
+  harness.context.document.getElementById('lms-student-class-codes').value = 'VT-C4K-GA41';
+  await vm.runInContext('fetchLmsStudentsForGoogleForm()', harness.context);
+  harness.timers.clear();
+  assertFrontend(
+    lmsPosts.length === 1
+      && banner.classList.contains('hidden')
+      && unknownWarning.classList.contains('hidden')
+      && vm.runInContext('googleformLastFailedStudents.length', harness.context) === 0,
+    'Starting fetchLmsStudentsForGoogleForm must clear and hide the failed-retry banner',
+  );
+
+  // 8. Re-populate banner then verify starting runOCR clears and hides the banner
+  vm.runInContext('lmsStudentsFetchBusy = false; currentJobActive = false;', harness.context);
+  vm.runInContext(
+    `updateGoogleFormFailedRetryBanner({ id: 996, job_type: 'GOOGLEFORM_SUBMIT', status: 'FAILED' }, {
+      kind: 'googleform_submit',
+      outcomes: [{ name: 'Vũ Thị F', class_code: 'VT-C4K-GA41', success: false, outcome: 'FAILED', error: 'Timeout' }]
+    })`,
+    harness.context,
+  );
+  assertFrontend(!banner.classList.contains('hidden'), 'Banner must be visible before starting runOCR');
+  vm.runInContext("googleformUploadIds = ['upload-1'];", harness.context);
+  await vm.runInContext('runOCR()', harness.context);
+  harness.timers.clear();
+  assertFrontend(
+    ocrPosts.length === 1
+      && banner.classList.contains('hidden')
+      && loadBtn.classList.contains('hidden')
+      && vm.runInContext('googleformLastFailedStudents.length', harness.context) === 0,
+    'Starting runOCR must clear and hide the failed-retry banner',
+  );
+
+  // 9. Partial test harness (missing banner DOM elements) must gracefully no-op without throwing
+  const partialHarness = createFrontendHarness(async () => ({ ok: true, status: 200, json: async () => ({}) }));
+  const realGetById = partialHarness.context.document.getElementById.bind(partialHarness.context.document);
+  partialHarness.context.document.getElementById = id => (
+    id.startsWith('googleform-') || id === 'btnLoadFailedGoogleFormStudents' ? null : realGetById(id)
+  );
+  vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), partialHarness.context);
+  vm.runInContext(googleformSource, partialHarness.context);
+  vm.runInContext(
+    `updateGoogleFormFailedRetryBanner({ id: 997, status: 'FAILED' }, {
+      kind: 'googleform_submit',
+      outcomes: [{ name: 'Trần Thị B', class_code: 'VT-C4K-GA41', success: false, outcome: 'FAILED', error: 'Reset' }]
+    }); clearGoogleFormFailedRetryBanner();`,
+    partialHarness.context,
+  );
+  assertFrontend(
+    vm.runInContext('googleformLastFailedStudents.length', partialHarness.context) === 0,
+    'updateGoogleFormFailedRetryBanner and clearGoogleFormFailedRetryBanner must gracefully no-op when banner DOM elements are absent',
+  );
+}
+
 async function runFrontendBehaviorChecks() {
   await checkJobPollingAndTerminalDetails();
   await checkGoogleFormHistoryAndHttpError();
@@ -4601,12 +4948,13 @@ async function runFrontendBehaviorChecks() {
   await checkManualApproveWorkflow();
   await checkLmsPreviewDetailAndClassSelection();
   await checkGoogleFormFetchLmsStudentsAndIdempotency();
+  await checkGoogleFormFailedOnlySelectiveReload();
   await checkWeeklyHistoryAndCsvExport();
   await checkPhase57FrontendHardening();
   await checkTwoButtonWeeklyWorkflow();
   await checkTeachersReportPageWorkflow();
   await checkZaloOnlyOptionAMode();
-  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=16`);
+  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=17`);
 }
 
 runFrontendBehaviorChecks().catch(error => {

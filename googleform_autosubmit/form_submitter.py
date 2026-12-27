@@ -1,12 +1,16 @@
 import asyncio
+from collections.abc import Iterable
+from contextvars import ContextVar
+import inspect
 import io
 from pathlib import Path
 import re
 import time
+import unicodedata
 import uuid
 from PIL import Image
 from playwright.async_api import async_playwright
-from logger_utils import logger
+from logger_utils import logger, redact_text
 from .browser_launcher import launch_chromium_with_fallback
 from .config import Config
 
@@ -14,6 +18,139 @@ from .config import Config
 _RADIO_CHECK_TIMEOUT_MS = 2_000
 _RADIO_CHECK_POLL_INTERVAL_MS = 100
 _RADIO_MAX_CLICK_ATTEMPTS = 2
+_FIRST_QUESTION_LABEL = "Tên của em là?"
+_FORM_LOAD_MAX_ATTEMPTS = 3
+_FORM_LOAD_BACKOFF_SECONDS = (1.0, 2.0)
+_FIRST_QUESTION_READY_TIMEOUT_MS = 12_000
+_TEXT_FILL_TIMEOUT_MS = 12_000
+_PLAYWRIGHT_CALL_LOG_RE = re.compile(
+    r"(?i)(?:\bcall\s+log\s*:|={3,}\s*logs\s*={3,})"
+)
+_current_student_name: ContextVar[str | None] = ContextVar(
+    "googleform_current_student_name",
+    default=None,
+)
+
+
+def sanitize_student_pii(
+    text: str,
+    sensitive_values: Iterable[str] = (),
+) -> str:
+    """Redact student PII variants (exact, stripped, whitespace-collapsed, case/NFC)."""
+    normalized = unicodedata.normalize("NFC", str(text or ""))
+    candidates: list[tuple[int, re.Pattern[str]]] = []
+    seen_keys: set[str] = set()
+    for raw in sensitive_values:
+        if not raw:
+            continue
+        raw_nfc = unicodedata.normalize("NFC", str(raw))
+        tokens = raw_nfc.split()
+        if not tokens:
+            continue
+        key = " ".join(tokens).casefold()
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        pattern = re.compile(
+            r"\s+".join(re.escape(token) for token in tokens),
+            re.IGNORECASE,
+        )
+        candidates.append((len(key), pattern))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, pattern in candidates:
+        normalized = pattern.sub("[REDACTED_STUDENT_NAME]", normalized)
+    return normalized
+
+
+def compact_sanitized_message(
+    raw_text: str,
+    *,
+    sensitive_values: Iterable[str] = (),
+    max_length: int = 220,
+) -> str:
+    """Return a bounded, 1-line, PII-free error message without Playwright Call log dumps."""
+    cleaned = sanitize_student_pii(raw_text, sensitive_values)
+    cleaned = redact_text(cleaned)
+    cleaned = _PLAYWRIGHT_CALL_LOG_RE.split(cleaned, maxsplit=1)[0]
+    lines = [" ".join(line.split()) for line in cleaned.splitlines()]
+    first_line = next((line for line in lines if line), "").rstrip(" :;-")
+    first_line = sanitize_student_pii(first_line, sensitive_values)
+    if len(first_line) > max_length:
+        return first_line[: max(1, max_length - 3)].rstrip() + "..."
+    return first_line
+
+
+def format_sanitized_error_detail(
+    exc: BaseException | None,
+    *,
+    sensitive_values: Iterable[str] = (),
+    max_length: int = 220,
+) -> str:
+    """Extract a compact, PII-free `ExcType: message` summary from an exception."""
+    if exc is None:
+        return ""
+    exc_type = type(exc).__name__
+    first_line = compact_sanitized_message(
+        str(exc),
+        sensitive_values=sensitive_values,
+        max_length=max_length,
+    )
+    if not first_line:
+        summary = exc_type
+    elif first_line == exc_type or first_line.startswith(f"{exc_type}:"):
+        summary = first_line
+    else:
+        summary = f"{exc_type}: {first_line}"
+    summary = sanitize_student_pii(summary, sensitive_values)
+    if len(summary) > max_length:
+        return summary[: max(1, max_length - 3)].rstrip() + "..."
+    return summary
+
+
+def _supports_kwarg(func: object, kwarg_name: str) -> bool:
+    if not callable(func):
+        return False
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+async def _wait_locator_visible(locator, timeout_ms: int) -> None:
+    wait_for = getattr(locator, "wait_for", None)
+    if not inspect.iscoroutinefunction(wait_for):
+        return
+    kwargs: dict[str, object] = {}
+    if _supports_kwarg(wait_for, "state"):
+        kwargs["state"] = "visible"
+    if _supports_kwarg(wait_for, "timeout"):
+        kwargs["timeout"] = timeout_ms
+    await wait_for(**kwargs)
+
+
+async def _scroll_locator_into_view(locator, timeout_ms: int) -> None:
+    scroll = locator.scroll_into_view_if_needed
+    if _supports_kwarg(scroll, "timeout"):
+        await scroll(timeout=timeout_ms)
+    else:
+        await scroll()
+
+
+async def _fill_locator_text(locator, value: str, timeout_ms: int) -> None:
+    fill = locator.fill
+    if _supports_kwarg(fill, "timeout"):
+        await fill(value, timeout=timeout_ms)
+    else:
+        await fill(value)
 
 class CaptchaDetectedError(Exception):
     pass
@@ -75,13 +212,27 @@ class FormSubmitter:
     async def fill_field(self, page, question, rules, class_code=None, captured_screenshots=None):
         field_type = rules['type']
         value = rules['value']
-        
+        is_name_field = (
+            "tên" in str(question).casefold() or "name" in str(question).casefold()
+        )
+        sensitive_candidates: list[str] = []
+        if is_name_field and value is not None:
+            sensitive_candidates.append(str(value))
+        active_student_name = _current_student_name.get()
+        if active_student_name:
+            sensitive_candidates.append(active_student_name)
+
         try:
             question_container = (
                 page.locator("div[role='listitem']")
                 .filter(has_text=question)
                 .first
             )
+            if question == _FIRST_QUESTION_LABEL:
+                await _wait_locator_visible(
+                    question_container,
+                    _FIRST_QUESTION_READY_TIMEOUT_MS,
+                )
 
             # --- TÍNH NĂNG CHUYỂN TRANG THÔNG MINH ---
             question_aliases = {
@@ -126,7 +277,10 @@ class FormSubmitter:
                 raise Exception("Không tìm thấy câu hỏi trên bất kỳ trang nào.")
 
             # --- TÍNH NĂNG TỰ ĐỘNG CUỘN TRANG (AUTO-SCROLL) ---
-            await question_container.scroll_into_view_if_needed()
+            await _scroll_locator_into_view(
+                question_container,
+                _FIRST_QUESTION_READY_TIMEOUT_MS,
+            )
 
             # --- ĐIỀN DỮ LIỆU ---
             is_listbox = False
@@ -207,7 +361,16 @@ class FormSubmitter:
 
             elif field_type == "text":
                 input_locator = question_container.locator("input[type='text'], textarea").first
-                await input_locator.fill(value)
+                if question == _FIRST_QUESTION_LABEL:
+                    await _wait_locator_visible(
+                        input_locator,
+                        _FIRST_QUESTION_READY_TIMEOUT_MS,
+                    )
+                await _fill_locator_text(
+                    input_locator,
+                    value,
+                    _TEXT_FILL_TIMEOUT_MS,
+                )
                 
             elif field_type == "radio":
                 radio_locator = question_container.get_by_role(
@@ -235,15 +398,20 @@ class FormSubmitter:
             else:
                 raise ValueError(f"Loại trường không được hỗ trợ: {field_type}")
 
-            is_name_field = (
-                "tên" in question.casefold() or "name" in question.casefold()
-            )
             logged_val = "[REDACTED_STUDENT_NAME]" if is_name_field else value
             logger.info(f"Đã điền [{question}] -> {logged_val}")
 
+        except CaptchaDetectedError:
+            raise
         except Exception as e:
-            logger.error(f"❌ Lỗi khi điền [{question}].")
-            raise RuntimeError(f"Không thể điền câu hỏi [{question}]") from e
+            detail = format_sanitized_error_detail(
+                e,
+                sensitive_values=sensitive_candidates,
+            )
+            suffix = f": {detail}" if detail else ""
+            tail = "" if suffix.endswith(".") else "."
+            logger.error(f"❌ Lỗi khi điền [{question}]{suffix}{tail}")
+            raise RuntimeError(f"Không thể điền câu hỏi [{question}]{suffix}") from e
 
     async def check_captcha(self, page):
         captcha_frames = await page.locator('iframe[src*="recaptcha"]').count()
@@ -251,85 +419,115 @@ class FormSubmitter:
             raise CaptchaDetectedError("Đã phát hiện reCAPTCHA. Hệ thống tự động dừng.")
 
     async def _execute_submission(self, page, student_name, class_code):
-        await page.goto(Config.FORM_URL, wait_until="domcontentloaded")
-        await self.check_captcha(page)
-
         captured_screenshots: list[bytes] = []
-
-        # Cập nhật tên câu hỏi chính xác theo ảnh số 1
-        await self.fill_field(
-            page,
-            "Tên của em là?",
-            {"type": "text", "value": student_name},
-            captured_screenshots=captured_screenshots,
+        student_token = _current_student_name.set(
+            str(student_name) if student_name else None
         )
-        await self.fill_field(
-            page,
-            "Mã lớp của em là?",
-            {"type": "text", "value": class_code},
-            captured_screenshots=captured_screenshots,
-        )
+        try:
+            for attempt in range(1, _FORM_LOAD_MAX_ATTEMPTS + 1):
+                captured_screenshots.clear()
+                try:
+                    await page.goto(Config.FORM_URL, wait_until="domcontentloaded")
+                    await self.check_captcha(page)
+                    await self.fill_field(
+                        page,
+                        _FIRST_QUESTION_LABEL,
+                        {"type": "text", "value": student_name},
+                        captured_screenshots=captured_screenshots,
+                    )
+                    break
+                except CaptchaDetectedError:
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if attempt >= _FORM_LOAD_MAX_ATTEMPTS:
+                        raise
+                    backoff = _FORM_LOAD_BACKOFF_SECONDS[
+                        min(attempt - 1, len(_FORM_LOAD_BACKOFF_SECONDS) - 1)
+                    ]
+                    detail = format_sanitized_error_detail(
+                        exc,
+                        sensitive_values=(str(student_name or ""),),
+                    )
+                    suffix = f": {detail}" if detail else ""
+                    tail = "" if suffix.endswith(".") else "."
+                    logger.warning(
+                        f"⚠️ Tải/điền bước đầu form lớp {class_code} thất bại "
+                        f"(lần {attempt}/{_FORM_LOAD_MAX_ATTEMPTS}){suffix}{tail} "
+                        f"Thử tải lại sau {backoff:.1f}s..."
+                    )
+                    await asyncio.sleep(backoff)
 
-        # Điền các câu còn lại từ cấu hình mapping
-        for question, rules in self.mapping.items():
             await self.fill_field(
                 page,
-                question,
-                rules,
-                class_code=class_code,
+                "Mã lớp của em là?",
+                {"type": "text", "value": class_code},
                 captured_screenshots=captured_screenshots,
             )
 
-        # Chụp màn hình trang cuối cùng sau khi điền xong
-        if hasattr(page, "screenshot"):
-            try:
-                img_bytes = await page.screenshot(full_page=False)
-                captured_screenshots.append(img_bytes)
-            except Exception:
-                pass
+            # Điền các câu còn lại từ cấu hình mapping
+            for question, rules in self.mapping.items():
+                await self.fill_field(
+                    page,
+                    question,
+                    rules,
+                    class_code=class_code,
+                    captured_screenshots=captured_screenshots,
+                )
 
-        screenshot_path = _save_stitched_screenshots(captured_screenshots, student_name)
+            # Chụp màn hình trang cuối cùng sau khi điền xong
+            if hasattr(page, "screenshot"):
+                try:
+                    img_bytes = await page.screenshot(full_page=False)
+                    captured_screenshots.append(img_bytes)
+                except Exception:
+                    pass
 
-        if self.execution_mode == "production":
-            submit_button = page.locator("div[role='button']").filter(has_text=re.compile(r"^\s*(Gửi|Submit|Gửi|Hoàn thành)\s*$", re.IGNORECASE)).first
-            
-            for _ in range(5):
-                if await submit_button.count() > 0 and await submit_button.is_visible():
-                    break
-                
-                next_btn = page.locator("div[role='button']").filter(has_text=re.compile(r"^\s*(Tiếp|Next)\s*$", re.IGNORECASE)).first
-                if await next_btn.count() > 0 and await next_btn.is_visible():
-                    logger.info("👉 Vẫn còn trang phụ, đang bấm 'Tiếp' để tìm nút Gửi...")
-                    await next_btn.scroll_into_view_if_needed()
-                    await next_btn.click()
-                    try:
-                        await submit_button.wait_for(state="visible", timeout=2000)
-                    except Exception:
-                        pass
-                else:
-                    break
+            screenshot_path = _save_stitched_screenshots(captured_screenshots, student_name)
 
-            await submit_button.scroll_into_view_if_needed(timeout=10000)
-            await submit_button.click(timeout=10000, trial=True)
+            if self.execution_mode == "production":
+                submit_button = page.locator("div[role='button']").filter(has_text=re.compile(r"^\s*(Gửi|Submit|Gửi|Hoàn thành)\s*$", re.IGNORECASE)).first
 
-            try:
-                await submit_button.click(timeout=10000)
-                confirmation = page.get_by_text(
-                    re.compile(
-                        r"(Câu trả lời của bạn đã được ghi lại|Your response has been recorded)",
-                        re.IGNORECASE,
-                    )
-                ).first
-                await confirmation.wait_for(state="visible", timeout=10000)
-            except Exception as exc:
-                raise SubmissionOutcomeUnknownError(
-                    "Không tìm thấy xác nhận Google Form đã ghi nhận câu trả lời."
-                ) from exc
-            logger.info(f"✅ Nộp thành công form lớp {class_code}")
-        else:
-            logger.info("Dry-Run: Đã điền form. Mô phỏng thành công.")
+                for _ in range(5):
+                    if await submit_button.count() > 0 and await submit_button.is_visible():
+                        break
 
-        return screenshot_path
+                    next_btn = page.locator("div[role='button']").filter(has_text=re.compile(r"^\s*(Tiếp|Next)\s*$", re.IGNORECASE)).first
+                    if await next_btn.count() > 0 and await next_btn.is_visible():
+                        logger.info("👉 Vẫn còn trang phụ, đang bấm 'Tiếp' để tìm nút Gửi...")
+                        await next_btn.scroll_into_view_if_needed()
+                        await next_btn.click()
+                        try:
+                            await submit_button.wait_for(state="visible", timeout=2000)
+                        except Exception:
+                            pass
+                    else:
+                        break
+
+                await submit_button.scroll_into_view_if_needed(timeout=10000)
+                await submit_button.click(timeout=10000, trial=True)
+
+                try:
+                    await submit_button.click(timeout=10000)
+                    confirmation = page.get_by_text(
+                        re.compile(
+                            r"(Câu trả lời của bạn đã được ghi lại|Your response has been recorded)",
+                            re.IGNORECASE,
+                        )
+                    ).first
+                    await confirmation.wait_for(state="visible", timeout=10000)
+                except Exception as exc:
+                    raise SubmissionOutcomeUnknownError(
+                        "Không tìm thấy xác nhận Google Form đã ghi nhận câu trả lời."
+                    ) from exc
+                logger.info(f"✅ Nộp thành công form lớp {class_code}")
+            else:
+                logger.info("Dry-Run: Đã điền form. Mô phỏng thành công.")
+
+            return screenshot_path
+        finally:
+            _current_student_name.reset(student_token)
 
     async def submit_form(self, student_name, class_code, browser=None):
         default_viewport = {"width": 1920, "height": 1200}
@@ -339,8 +537,14 @@ class FormSubmitter:
             try:
                 return await self._execute_submission(page, student_name, class_code)
             except Exception as e:
-                logger.error(f"❌ Thất bại khi nộp form lớp {class_code}.")
-                raise e
+                detail = format_sanitized_error_detail(
+                    e,
+                    sensitive_values=(str(student_name or ""),),
+                )
+                suffix = f": {detail}" if detail else ""
+                tail = "" if suffix.endswith(".") else "."
+                logger.error(f"❌ Thất bại khi nộp form lớp {class_code}{suffix}{tail}")
+                raise
             finally:
                 await context.close()
         else:
@@ -353,8 +557,13 @@ class FormSubmitter:
                 page = await context.new_page()
                 try:
                     return await self._execute_submission(page, student_name, class_code)
-                except Exception:
-                    logger.error(f"❌ Thất bại khi nộp form lớp {class_code}.")
+                except Exception as e:
+                    detail = format_sanitized_error_detail(
+                        e,
+                        sensitive_values=(str(student_name or ""),),
+                    )
+                    suffix = f": {detail}" if detail else ""
+                    logger.error(f"❌ Thất bại khi nộp form lớp {class_code}{suffix}.")
                     raise
                 finally:
                     await local_browser.close()
