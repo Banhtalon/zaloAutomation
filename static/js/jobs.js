@@ -749,6 +749,9 @@
                     updateGoogleFormFailedRetryBanner(job, payload);
                 }
                 fetchGoogleFormHistory();
+                if (typeof fetchGoogleFormUnresolvedAudits === 'function') {
+                    fetchGoogleFormUnresolvedAudits();
+                }
                 const terminalMessage = formatGoogleFormTerminalMessage(job, payload);
                 document.getElementById('status-text').textContent = terminalMessage;
                 alert(terminalMessage);

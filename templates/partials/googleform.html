@@ -59,6 +59,25 @@
                     </div>
                 </details>
 
+                <!-- PERSISTENT UNRESOLVED GOOGLE FORM AUDITS (MANUAL REVIEW FOR UNKNOWN / INTERRUPTED) -->
+                <div id="googleform-unresolved-audits-panel" class="hidden glass-panel border-2 border-rose-400 border-l-8 border-l-rose-600 bg-rose-50/90 px-4 py-3 space-y-2.5 shrink-0" role="region" aria-label="Xác nhận thủ công các ca nộp Google Form chưa rõ kết quả">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                            <span class="w-8 h-8 rounded-lg bg-rose-600 text-white border-2 border-rose-800 border-b-4 flex items-center justify-center text-xs shadow-sm shrink-0">
+                                <i class="fa-solid fa-clipboard-check" aria-hidden="true"></i>
+                            </span>
+                            <div class="min-w-0">
+                                <p id="googleform-unresolved-audits-summary" class="text-xs font-extrabold text-rose-950 leading-snug"></p>
+                                <p class="text-[11px] font-semibold text-rose-800">Kiểm tra trực tiếp trên Google Form / Sheet phản hồi rồi bấm xác nhận để đóng trạng thái UNKNOWN (không tự gửi lại).</p>
+                            </div>
+                        </div>
+                        <button type="button" id="btnRefreshGoogleFormUnresolvedAudits" onclick="fetchGoogleFormUnresolvedAudits()" class="preflight-refresh px-2.5 py-1 min-h-[30px] text-[11px] font-extrabold text-rose-900 shrink-0" title="Làm mới danh sách ca Google Form cần kiểm tra thủ công">
+                            <i class="fa-solid fa-rotate-right text-rose-600 mr-1" aria-hidden="true"></i>Làm mới
+                        </button>
+                    </div>
+                    <div id="googleform-unresolved-audits-list" class="space-y-2"></div>
+                </div>
+
                 <!-- 3-STEP OPERATIONAL PIPELINE -->
                 <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 flex-1 min-h-[460px]">
 

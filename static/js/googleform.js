@@ -170,6 +170,9 @@
 
         let ocrStudents = [];
         let googleformLastFailedStudents = [];
+        let googleformUnresolvedAudits = [];
+        let googleformUnresolvedFetchSeq = 0;
+        const googleformResolvingAuditIds = new Set();
 
         function normalizeGoogleFormStudent(student) {
             return {
@@ -610,6 +613,200 @@
 
         async function deleteMapping(id) {
             try { await fetch('/api/googleform/mappings/' + id, { method: 'DELETE' }); fetchMappings(); } catch (err) {}
+        }
+
+        function formatGoogleFormAuditTimestamp(isoValue) {
+            const raw = String(isoValue || '').trim();
+            if (!raw) return '—';
+            const parsed = new Date(raw);
+            if (Number.isNaN(parsed.getTime())) return raw;
+            try {
+                return parsed.toLocaleString('vi-VN', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    day: '2-digit',
+                    month: '2-digit',
+                    year: 'numeric',
+                    hour12: false
+                });
+            } catch (err) {
+                return raw;
+            }
+        }
+
+        function renderGoogleFormUnresolvedAudits(items) {
+            if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+            const panel = document.getElementById('googleform-unresolved-audits-panel');
+            const summary = document.getElementById('googleform-unresolved-audits-summary');
+            const listEl = document.getElementById('googleform-unresolved-audits-list');
+            if (!panel || !listEl) return;
+
+            const safeItems = Array.isArray(items) ? items : [];
+            if (safeItems.length === 0) {
+                if (panel.classList) panel.classList.add('hidden');
+                if (summary) summary.textContent = '';
+                listEl.replaceChildren();
+                return;
+            }
+
+            if (panel.classList) panel.classList.remove('hidden');
+            if (summary) {
+                summary.textContent = `Cần kiểm tra thủ công: ${safeItems.length} ca nộp Google Form chưa rõ kết quả (UNKNOWN).`;
+            }
+            listEl.replaceChildren();
+
+            safeItems.forEach(item => {
+                if (!item || typeof item !== 'object') return;
+                const auditId = Number(item.audit_id);
+                const isResolving = googleformResolvingAuditIds.has(auditId);
+                const canResolve = Boolean(item.can_resolve) && Number.isInteger(auditId) && auditId > 0;
+
+                const row = document.createElement('div');
+                row.className = 'rounded-xl border border-rose-300 bg-white px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-sm';
+
+                const infoWrap = document.createElement('div');
+                infoWrap.className = 'min-w-0 flex-1 space-y-1';
+
+                const headerLine = document.createElement('div');
+                headerLine.className = 'flex flex-wrap items-center gap-1.5 text-xs';
+
+                const studentEl = document.createElement('span');
+                studentEl.className = 'font-extrabold text-slate-900';
+                const studentName = String(item.student_name || '').trim() || 'Chưa rõ học viên';
+                const classCode = String(item.class_code || '').trim();
+                studentEl.textContent = classCode ? `${studentName} (${classCode})` : studentName;
+                headerLine.appendChild(studentEl);
+
+                if (item.job_id !== null && item.job_id !== undefined) {
+                    const jobBadge = document.createElement('span');
+                    jobBadge.className = 'rounded bg-slate-100 border border-slate-300 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 font-mono';
+                    jobBadge.textContent = `Job #${item.job_id}`;
+                    headerLine.appendChild(jobBadge);
+                }
+
+                const outcomeBadge = document.createElement('span');
+                outcomeBadge.className = 'rounded bg-rose-100 border border-rose-300 px-1.5 py-0.5 text-[10px] font-extrabold text-rose-800 uppercase';
+                outcomeBadge.textContent = String(item.outcome || 'UNKNOWN');
+                headerLine.appendChild(outcomeBadge);
+
+                const modeBadge = document.createElement('span');
+                modeBadge.className = 'rounded bg-amber-50 border border-amber-300 px-1.5 py-0.5 text-[10px] font-bold text-amber-900';
+                modeBadge.textContent = item.mode === 'production' ? 'Production' : 'Dry-run';
+                headerLine.appendChild(modeBadge);
+
+                const timeEl = document.createElement('span');
+                timeEl.className = 'text-[11px] font-mono text-slate-500';
+                timeEl.textContent = formatGoogleFormAuditTimestamp(item.completed_at || item.created_at);
+                headerLine.appendChild(timeEl);
+
+                infoWrap.appendChild(headerLine);
+
+                if (item.error_message) {
+                    const errLine = document.createElement('p');
+                    errLine.className = 'text-[11px] font-medium text-rose-700 leading-snug break-words';
+                    errLine.textContent = String(item.error_message);
+                    infoWrap.appendChild(errLine);
+                }
+
+                if (!canResolve) {
+                    const waitLine = document.createElement('p');
+                    waitLine.className = 'text-[11px] font-bold text-amber-800';
+                    waitLine.textContent = 'Job nộp Google Form đang chạy — vui lòng chờ job kết thúc trước khi xác nhận thủ công.';
+                    infoWrap.appendChild(waitLine);
+                }
+
+                const actionsWrap = document.createElement('div');
+                actionsWrap.className = 'flex flex-wrap items-center gap-2 shrink-0';
+
+                const btnSubmitted = document.createElement('button');
+                btnSubmitted.type = 'button';
+                btnSubmitted.className = 'px-3 py-1.5 rounded-lg border-2 border-emerald-700 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold disabled:opacity-50 disabled:cursor-not-allowed transition-colors';
+                btnSubmitted.textContent = isResolving ? 'Đang lưu...' : 'Đã vào Form';
+                btnSubmitted.disabled = !canResolve || isResolving;
+                btnSubmitted.setAttribute('data-audit-resolution', 'CONFIRMED_SUBMITTED');
+                btnSubmitted.onclick = () => resolveGoogleFormUnresolvedAudit(auditId, 'CONFIRMED_SUBMITTED', item);
+
+                const btnNotSubmitted = document.createElement('button');
+                btnNotSubmitted.type = 'button';
+                btnNotSubmitted.className = 'px-3 py-1.5 rounded-lg border-2 border-slate-700 bg-slate-800 hover:bg-slate-900 text-white text-[11px] font-extrabold disabled:opacity-50 disabled:cursor-not-allowed transition-colors';
+                btnNotSubmitted.textContent = isResolving ? 'Đang lưu...' : 'Chưa vào Form';
+                btnNotSubmitted.disabled = !canResolve || isResolving;
+                btnNotSubmitted.setAttribute('data-audit-resolution', 'CONFIRMED_NOT_SUBMITTED');
+                btnNotSubmitted.onclick = () => resolveGoogleFormUnresolvedAudit(auditId, 'CONFIRMED_NOT_SUBMITTED', item);
+
+                actionsWrap.append(btnSubmitted, btnNotSubmitted);
+                row.append(infoWrap, actionsWrap);
+                listEl.appendChild(row);
+            });
+        }
+
+        async function fetchGoogleFormUnresolvedAudits() {
+            const reqSeq = ++googleformUnresolvedFetchSeq;
+            try {
+                const res = await fetch('/api/googleform/unresolved-audits');
+                if (!res.ok) return;
+                const data = await res.json();
+                if (reqSeq !== googleformUnresolvedFetchSeq) return;
+                googleformUnresolvedAudits = Array.isArray(data && data.items) ? data.items : [];
+                renderGoogleFormUnresolvedAudits(googleformUnresolvedAudits);
+            } catch (err) {
+                // Keep existing panel state on transient network error
+            }
+        }
+
+        async function resolveGoogleFormUnresolvedAudit(auditId, resolution, item = null) {
+            const numericId = Number(auditId);
+            if (!Number.isInteger(numericId) || numericId <= 0) return;
+            if (resolution !== 'CONFIRMED_SUBMITTED' && resolution !== 'CONFIRMED_NOT_SUBMITTED') return;
+            if (googleformResolvingAuditIds.has(numericId)) return;
+
+            const studentName = String((item && item.student_name) || '').trim();
+            const classCode = String((item && item.class_code) || '').trim();
+            const label = studentName && classCode
+                ? `${studentName} (${classCode})`
+                : (studentName || `audit #${numericId}`);
+            const confirmMsg = resolution === 'CONFIRMED_SUBMITTED'
+                ? `Xác nhận bạn đã kiểm tra trên Google Form và học viên "${label}" ĐÃ CÓ phản hồi? Hệ thống sẽ đóng trạng thái UNKNOWN thành VERIFIED (không gửi lại).`
+                : `Xác nhận bạn đã kiểm tra trên Google Form và học viên "${label}" CHƯA CÓ phản hồi? Hệ thống sẽ đóng trạng thái UNKNOWN thành FAILED (không tự gửi lại).`;
+            if (!confirm(confirmMsg)) return;
+
+            googleformResolvingAuditIds.add(numericId);
+            renderGoogleFormUnresolvedAudits(googleformUnresolvedAudits);
+            try {
+                const res = await fetch(`/api/googleform/audits/${numericId}/resolve`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        resolution,
+                        confirm_manual_check: true
+                    })
+                });
+                let data = {};
+                try {
+                    data = await res.json();
+                } catch (parseErr) {
+                    data = {};
+                }
+                if (!res.ok) {
+                    const detail = data && data.detail;
+                    const detailMsg = detail && typeof detail === 'object'
+                        ? (detail.message || detail.code)
+                        : detail;
+                    throw new Error(detailMsg || data.error || data.message || `Không thể cập nhật (HTTP ${res.status}).`);
+                }
+                googleformResolvingAuditIds.delete(numericId);
+                await fetchGoogleFormUnresolvedAudits();
+                if (typeof fetchGoogleFormHistory === 'function') {
+                    fetchGoogleFormHistory();
+                }
+                if (typeof refreshCurrentZaloPreflight === 'function') {
+                    refreshCurrentZaloPreflight();
+                }
+            } catch (err) {
+                googleformResolvingAuditIds.delete(numericId);
+                renderGoogleFormUnresolvedAudits(googleformUnresolvedAudits);
+                alert(`Không thể xác nhận thủ công: ${err.message || 'Lỗi kết nối máy chủ.'}`);
+            }
         }
 
         async function fetchGoogleFormHistory() {

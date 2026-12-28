@@ -10,6 +10,10 @@ from core.auth import AuthUser
 from core.container import AppContainer
 from core.time_utils import now_business
 from core.time_utils import now_utc, parse_timestamp
+from repositories.audit_repository import (
+    BCNB_AUDIT_ACTION_TYPES,
+    count_unresolved_audits,
+)
 from repositories.report_repository import (
     WeeklySummaryError,
     build_weekly_summary_csv,
@@ -497,11 +501,17 @@ async def manual_approve_zalo_report(
 
     audit_repo = getattr(container, "audit_repo", None)
     if audit_repo is not None and hasattr(audit_repo, "count_unresolved"):
-        if int(await audit_repo.count_unresolved()) > 0:
+        if (
+            await count_unresolved_audits(
+                audit_repo,
+                action_types=BCNB_AUDIT_ACTION_TYPES,
+            )
+            > 0
+        ):
             raise public_error(
                 409,
                 "AUDIT_PENDING",
-                "Còn thao tác bên ngoài chưa được đối soát; hãy kiểm tra audit trước khi duyệt tay.",
+                "Còn thao tác BCNB chưa được đối soát; hãy kiểm tra audit trước khi duyệt tay.",
             )
 
     _, items = parse_scan_job_results_envelope(source_job.get("results"))

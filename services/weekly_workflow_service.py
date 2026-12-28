@@ -22,6 +22,10 @@ import uuid
 from core.time_utils import now_business, now_utc, utc_iso
 from db.database import database_context
 from logger_utils import log_context, log_message, use_log_manager
+from repositories.audit_repository import (
+    BCNB_AUDIT_ACTION_TYPES,
+    count_unresolved_audits,
+)
 from repositories.job_repository import (
     JobNotFoundError,
     JobStateError,
@@ -661,10 +665,16 @@ class WeeklyWorkflowCoordinator:
                     )
                 audit_repo = getattr(container, "audit_repo", None)
                 if audit_repo is not None and hasattr(audit_repo, "count_unresolved"):
-                    if int(await audit_repo.count_unresolved()) > 0:
+                    if (
+                        await count_unresolved_audits(
+                            audit_repo,
+                            action_types=BCNB_AUDIT_ACTION_TYPES,
+                        )
+                        > 0
+                    ):
                         raise WorkflowConflictError(
                             "AUDIT_PENDING",
-                            "Còn thao tác bên ngoài chưa được đối soát; hãy kiểm tra audit trước khi chạy.",
+                            "Còn thao tác BCNB chưa được đối soát; hãy kiểm tra audit trước khi chạy.",
                         )
 
             step1_message = (
@@ -1048,8 +1058,14 @@ class WeeklyWorkflowCoordinator:
                     return
                 audit_repo = getattr(container, "audit_repo", None)
                 if audit_repo is not None and hasattr(audit_repo, "count_unresolved"):
-                    if int(await audit_repo.count_unresolved()) > 0:
-                        err_msg = "Phát hiện audit chưa đối soát; dừng an toàn trước khi tích LMS."
+                    if (
+                        await count_unresolved_audits(
+                            audit_repo,
+                            action_types=BCNB_AUDIT_ACTION_TYPES,
+                        )
+                        > 0
+                    ):
+                        err_msg = "Phát hiện audit BCNB chưa đối soát; dừng an toàn trước khi tích LMS."
                         self._update_step("lms_tick", status="FAILED", detail=err_msg)
                         self._finish_workflow(status="FAILED", message=err_msg)
                         return

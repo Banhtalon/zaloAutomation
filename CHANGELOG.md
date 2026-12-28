@@ -4,6 +4,25 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-28] — Tách phạm vi `AUDIT_PENDING` theo miền nghiệp vụ & Bổ sung xác nhận thủ công có kiểm toán cho ca `UNKNOWN` Google Form (`DEC-069`)
+
+- **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only **`Neon XHigh`** (`@verifier`, `#2`: **`VERDICT: PASS`**, `0` P0, `0` P1, `3` P2 không chặn).
+- **Cô lập `AUDIT_PENDING` theo miền nghiệp vụ (`repositories/audit_repository.py`, `services/zalo_preflight.py`, `api/zalo_routes.py`, `services/weekly_workflow_service.py`)**:
+  - Định nghĩa 3 nhóm `action_type` tách rời đôi một phủ 100% toàn mã nguồn (`BCNB_AUDIT_ACTION_TYPES`, `GOOGLE_FORM_AUDIT_ACTION_TYPES`, `EMAIL_AUDIT_ACTION_TYPES`, `AUDIT_ACTION_TYPES_BY_DOMAIN`) kèm kiểm tra bất biến AST tại `tests/test_audit_domain_scoping.py`.
+  - Mở rộng `AuditRepository.count_unresolved(*, action_types=None)` (giữ nguyên tương thích ngược khi không truyền `action_types`, fail-closed `ValueError`/`TypeError` khi rỗng hoặc truyền chuỗi đơn) và bổ sung `count_unresolved_audits(...)` tương thích an toàn với stub 0 tham số.
+  - Cập nhật đủ 4 chốt chặn `AUDIT_PENDING` của luồng Zalo/BCNB/LMS (`assess_zalo_scan_preflight`, `manual_approve_zalo_report`, `WeeklyWorkflowCoordinator` Bước 1 & Bước 3) sang kiểm tra riêng `BCNB_AUDIT_ACTION_TYPES`: bản ghi `UNKNOWN`/`INTENT_RECORDED` của `GOOGLE_FORM_SUBMIT` hay `*_SMTP_SEND` không còn khóa chéo nút `2. Quét hoàn thành`, trong khi mọi audit BCNB chưa đối soát vẫn chặn cứng `RED` / `409 AUDIT_PENDING`.
+- **API & Giao diện xác nhận thủ công ca `UNKNOWN`/`INTENT_RECORDED` Google Form (`repositories/audit_repository.py`, `api/googleform_routes.py`, `templates/partials/googleform.html`, `static/js/googleform.js`, `static/js/state.js`, `static/js/jobs.js`)**:
+  - Bổ sung `AuditRepository.list_unresolved(...)` và `AuditRepository.resolve_manual_googleform_audit(...)` nguyên tử dưới `BEGIN IMMEDIATE` (chỉ nhận `GOOGLE_FORM_SUBMIT`, từ chối `409 JOB_STILL_ACTIVE` khi job cha đang `PENDING`/`RUNNING`, `409 AUDIT_ACTION_TYPE_MISMATCH`, `409 AUDIT_ALREADY_RESOLVED`, ánh xạ `CONFIRMED_SUBMITTED -> VERIFIED` và `CONFIRMED_NOT_SUBMITTED -> FAILED`, lưu `after_json` đầy đủ vết đối soát thủ công, `0` migration DB).
+  - Bổ sung 2 route mới: `GET /api/googleform/unresolved-audits` (`require_viewer`, khử PII trên `error_message`, tính `can_resolve` theo trạng thái job cha) và `POST /api/googleform/audits/{audit_id}/resolve` (`require_operator`, bắt buộc `confirm_manual_check=True` -> `400 CONFIRMATION_REQUIRED`, kiểm tra `audit_id > 0` -> `422 INVALID_AUDIT_ID`, `0` PII trong `log_message`).
+  - Bổ sung khối `#googleform-unresolved-audits-panel` (ẩn mặc định khi 0 bản ghi) trên tab `Nộp Google Form` kèm 2 nút `Đã vào Form` / `Chưa vào Form` (`confirm()`, vô hiệu hóa khi `!can_resolve` hoặc đang gửi, khóa double-click `googleformResolvingAuditIds`, chống stale response `googleformUnresolvedFetchSeq`, `0 innerHTML`, `0 setInterval`, không tự gửi lại); tự đồng bộ khi mở tab `googleform` và khi job `GOOGLEFORM_SUBMIT` kết thúc.
+- **Kiểm thử & Bằng chứng kiểm chứng (`[FULL GATE]`)**:
+  - Thêm bộ kiểm thử `tests/test_audit_domain_scoping.py`, mở rộng OpenAPI smoke `tests/check_app_smoke.py` và thêm kịch bản hành vi `#18` trong `tests/check_template_js.js`.
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`885/885 OK`** trong `343.518s`, branch coverage **`81.3%`** — `api/googleform_routes.py` `85.7%`, `api/zalo_routes.py` `91.8%`, `repositories/audit_repository.py` `81.5%`, `services/weekly_workflow_service.py` `77.4%`, Ruff `0`, Mypy `0` trên `84` source files, `PHASE 9A QUALITY PASS` `lock_entries=73` `secrets=0` `critical_modules=12`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=8 handlers=63 behavior=18`, `compileall` `exit 0`).
+  - Review độc lập Read-Only **`Neon XHigh`** (`@verifier`, `#2`, **`VERDICT: PASS`**, `0` P0, `0` P1, `3` P2 không chặn): `74/74 OK` targeted + adversarial Python/Node probes (`ASYNC_PROBES_OK`, `HTTP_PROBES_OK`, `DUP_PREVENTION_PROBE_OK`, `NODE_ADVERSARIAL_PROBES_OK`, `exit 0`).
+  - Offline Graphify AST sync (`GRAPHIFY_BACKEND=none`): `5112 nodes, 15313 edges, 214 communities` (`exit 0`, `.graphifyignore` nguyên vẹn).
+
+---
+
 ## [2026-12-27] — Nâng cấp độ tin cậy Nộp Google Form: Pre-submit Retry có giới hạn, Khử PII nguyên nhân lỗi, `GOOGLE_FORM_CONCURRENCY_LIMIT=2`, Stagger/Teardown có hạn mức & Nạp lại chỉ học viên `FAILED` trên UI (`DEC-068`)
 
 - **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only **`Neon XHigh`** (`@verifier`, `#12`: **`VERDICT: PASS`**, `0` P0, `0` P1, `3` P2 không chặn).

@@ -254,6 +254,9 @@
                 headerTitle.innerText = "Hệ thống Nộp Form Tự động";
                 fetchMappings();
                 fetchGoogleFormHistory();
+                if (typeof fetchGoogleFormUnresolvedAudits === 'function') {
+                    fetchGoogleFormUnresolvedAudits();
+                }
             }
         }
 

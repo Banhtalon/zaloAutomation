@@ -83,6 +83,8 @@ with tempfile.TemporaryDirectory() as temp_dir:
             "/api/googleform/run-ocr": {"post"},
             "/api/googleform/mappings": {"get", "post"},
             "/api/googleform/submit": {"post"},
+            "/api/googleform/unresolved-audits": {"get"},
+            "/api/googleform/audits/{audit_id}/resolve": {"post"},
             "/api/lms/analyze": {"post"},
             "/api/lms/confirm": {"post"},
             "/api/jobs/latest": {"get"},

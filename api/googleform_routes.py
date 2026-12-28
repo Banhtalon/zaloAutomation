@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 from typing import Any, List, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,10 +16,16 @@ from api.dependencies import (
 from api.errors import internal_error, public_error
 from core.container import AppContainer
 from core.auth import AuthUser
-from logger_utils import log_message
+from googleform_autosubmit.form_submitter import compact_sanitized_message
+from logger_utils import log_message, redact_text
+from repositories.audit_repository import (
+    GOOGLE_FORM_AUDIT_ACTION_TYPES,
+    AuditResolutionError,
+)
 from repositories.job_repository import (
     IdempotencyConflictError,
     IdempotencyKeyExpiredError,
+    TERMINAL_STATUSES,
 )
 from repositories.upload_repository import UploadClaimError
 from services.googleform_idempotency import (
@@ -71,6 +78,20 @@ class StudentItem(BaseModel):
 class SubmitRequest(BaseModel):
     students: List[StudentItem] = Field(min_length=1, max_length=200)
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=100)
+
+
+class ResolveGoogleFormAuditRequest(BaseModel):
+    resolution: Literal["CONFIRMED_SUBMITTED", "CONFIRMED_NOT_SUBMITTED"]
+    confirm_manual_check: bool = False
+    note: str = Field(default="", max_length=300)
+
+
+def _split_googleform_target_id(target_id: Any) -> tuple[str, str]:
+    raw = str(target_id or "").strip()
+    if "|" not in raw:
+        return raw, ""
+    student_name, class_code = raw.rsplit("|", 1)
+    return student_name.strip(), class_code.strip().upper()
 
 
 @router.get("/api/ignored-groups", dependencies=[Depends(require_viewer)])
@@ -274,6 +295,126 @@ async def delete_mapping(
         return {"message": "Xóa thành công"}
     except Exception as exc:
         raise internal_error(exc, event="api.form_mapping.delete_failed") from exc
+
+
+@router.get(
+    "/api/googleform/unresolved-audits",
+    dependencies=[Depends(require_viewer)],
+)
+async def get_googleform_unresolved_audits(
+    container: AppContainer = Depends(get_container),
+):
+    rows = await container.audit_repo.list_unresolved(
+        action_types=GOOGLE_FORM_AUDIT_ACTION_TYPES,
+        limit=100,
+    )
+    job_statuses: dict[int, str | None] = {}
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        raw_job_id = row.get("job_id")
+        job_status: str | None = None
+        if isinstance(raw_job_id, int):
+            if raw_job_id not in job_statuses:
+                job = await container.job_repo.get_job(raw_job_id)
+                job_statuses[raw_job_id] = (
+                    str(job.get("status") or "").strip().upper()
+                    if isinstance(job, dict)
+                    else None
+                )
+            job_status = job_statuses[raw_job_id]
+        student_name, class_code = _split_googleform_target_id(row.get("target_id"))
+        raw_error = str(row.get("error_message") or "").strip()
+        sanitized_error = (
+            compact_sanitized_message(
+                raw_error,
+                sensitive_values=(student_name,) if student_name else (),
+                max_length=240,
+            )
+            if raw_error
+            else ""
+        )
+        can_resolve = job_status is None or job_status in TERMINAL_STATUSES
+        items.append(
+            {
+                "audit_id": int(row["id"]),
+                "job_id": raw_job_id,
+                "job_status": job_status,
+                "student_name": student_name,
+                "class_code": class_code,
+                "mode": str(row.get("mode") or ""),
+                "outcome": str(row.get("outcome") or ""),
+                "error_message": sanitized_error,
+                "created_at": row.get("created_at"),
+                "completed_at": row.get("completed_at"),
+                "can_resolve": can_resolve,
+            }
+        )
+    return {"count": len(items), "items": items}
+
+
+@router.post("/api/googleform/audits/{audit_id}/resolve")
+async def resolve_googleform_audit(
+    audit_id: int,
+    req: ResolveGoogleFormAuditRequest,
+    container: AppContainer = Depends(get_container),
+    current_user: AuthUser = Depends(require_operator),
+):
+    if audit_id <= 0:
+        raise public_error(
+            422,
+            "INVALID_AUDIT_ID",
+            "Mã bản ghi audit không hợp lệ.",
+        )
+    if not req.confirm_manual_check:
+        raise public_error(
+            400,
+            "CONFIRMATION_REQUIRED",
+            "Cần xác nhận đã kiểm tra thủ công trên Google Form trước khi cập nhật.",
+        )
+
+    username = str(getattr(current_user, "username", "operator") or "operator").strip()
+    role = str(getattr(current_user, "role", "Operator") or "Operator").strip()
+    actor_label = f"{username}:{role}"
+    clean_note = re.sub(r"\s+", " ", redact_text(req.note or "")).strip()[:300]
+
+    try:
+        updated = await container.audit_repo.resolve_manual_googleform_audit(
+            audit_id,
+            resolution=req.resolution,
+            resolved_by=actor_label,
+            note=clean_note,
+        )
+    except AuditResolutionError as exc:
+        raise public_error(exc.status_code, exc.code, exc.message) from exc
+    except ValueError as exc:
+        raise public_error(
+            422,
+            "INVALID_AUDIT_RESOLUTION",
+            "Trạng thái xác nhận không hợp lệ.",
+        ) from exc
+
+    if updated is None:
+        raise public_error(
+            404,
+            "AUDIT_NOT_FOUND",
+            "Không tìm thấy bản ghi audit cần xác nhận.",
+        )
+
+    log_message(
+        f"Đã xác nhận thủ công audit Google Form #{audit_id} "
+        f"(job #{updated.get('job_id')}): {req.resolution} -> {updated.get('outcome')}."
+    )
+    return {
+        "message": (
+            "Đã xác nhận học viên đã vào Google Form."
+            if req.resolution == "CONFIRMED_SUBMITTED"
+            else "Đã xác nhận học viên chưa vào Google Form (đóng UNKNOWN thành FAILED)."
+        ),
+        "audit_id": int(updated["id"]),
+        "job_id": updated.get("job_id"),
+        "resolution": req.resolution,
+        "outcome": str(updated.get("outcome") or ""),
+    }
 
 
 @router.get("/api/googleform/history", dependencies=[Depends(require_viewer)])

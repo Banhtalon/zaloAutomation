@@ -17,6 +17,10 @@ from typing import Any
 
 from core.time_utils import now_utc
 from db.backup import backup_database
+from repositories.audit_repository import (
+    BCNB_AUDIT_ACTION_TYPES,
+    count_unresolved_audits,
+)
 from services.observability import ready_status
 from services.report_status import validate_two_week_plan
 
@@ -239,13 +243,16 @@ async def assess_zalo_scan_preflight(
     audit_repo = getattr(container, "audit_repo", None)
     if audit_repo is not None and hasattr(audit_repo, "count_unresolved"):
         try:
-            unresolved_audits = int(await audit_repo.count_unresolved())
+            unresolved_audits = await count_unresolved_audits(
+                audit_repo,
+                action_types=BCNB_AUDIT_ACTION_TYPES,
+            )
         except Exception:
             checks.append(
                 _check(
                     "AUDIT_STATUS_UNAVAILABLE",
                     RED,
-                    "Không đọc được trạng thái các thao tác bên ngoài chưa hoàn tất.",
+                    "Không đọc được trạng thái các thao tác BCNB chưa hoàn tất.",
                     "Mở Nhật ký và kiểm tra database/audit trước khi chạy lại.",
                 )
             )
@@ -255,12 +262,12 @@ async def assess_zalo_scan_preflight(
                     _check(
                         "AUDIT_PENDING",
                         RED,
-                        f"Còn {unresolved_audits} thao tác bên ngoài chưa được đối soát.",
-                        "Đọc lại audit và xử lý trạng thái UNKNOWN trước khi chạy.",
+                        f"Còn {unresolved_audits} thao tác BCNB chưa được đối soát.",
+                        "Đọc lại audit BCNB và xử lý trạng thái UNKNOWN trước khi chạy.",
                     )
                 )
             else:
-                checks.append(_check("AUDIT_CLEAR", GREEN, "Không có audit đang treo."))
+                checks.append(_check("AUDIT_CLEAR", GREEN, "Không có audit BCNB đang treo."))
 
     readiness = getattr(container, "production_readiness", None)
     if readiness is not None:

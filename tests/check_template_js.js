@@ -58,6 +58,8 @@ const requiredIds = [
   'lms-student-class-codes', 'btnFetchLmsStudents',
   'googleform-failed-retry-banner', 'googleform-failed-retry-summary',
   'googleform-unknown-warning', 'btnLoadFailedGoogleFormStudents',
+  'googleform-unresolved-audits-panel', 'googleform-unresolved-audits-summary',
+  'googleform-unresolved-audits-list', 'btnRefreshGoogleFormUnresolvedAudits',
   'btn-export-weekly-csv', 'history-week-select', 'history-job-select',
   'btn-load-weekly-history', 'weekly-history-status-badge',
   'count-late', 'btn-discover', 'btn-scan', 'btn-lms-run',
@@ -151,6 +153,10 @@ for (const contract of [
   ['clearGoogleFormFailedRetryBanner', googleformSource],
   ['updateGoogleFormFailedRetryBanner', googleformSource],
   ['loadFailedGoogleFormStudents', googleformSource],
+  ['fetchGoogleFormUnresolvedAudits', googleformSource],
+  ['renderGoogleFormUnresolvedAudits', googleformSource],
+  ['resolveGoogleFormUnresolvedAudit', googleformSource],
+  ['fetchGoogleFormUnresolvedAudits', jobsSource],
   ['errorMessage.textContent', googleformSource],
   ['if (!res.ok', googleformSource],
   ['data.detail', googleformSource],
@@ -4936,6 +4942,217 @@ async function checkGoogleFormFailedOnlySelectiveReload() {
   );
 }
 
+async function checkGoogleFormUnresolvedAuditsManualResolution() {
+  let currentItems = [
+    {
+      audit_id: 4187,
+      job_id: 705,
+      job_status: 'FAILED',
+      student_name: 'Nguyễn Văn Minh Trí',
+      class_code: 'VT-JSB16',
+      mode: 'production',
+      outcome: 'UNKNOWN',
+      error_message: 'Không tìm thấy xác nhận Google Form đã ghi nhận câu trả lời.',
+      created_at: '2026-12-26T12:49:17+00:00',
+      completed_at: '2026-12-26T12:49:49+00:00',
+      can_resolve: true,
+    },
+    {
+      audit_id: 4188,
+      job_id: 708,
+      job_status: 'RUNNING',
+      student_name: 'Trần Minh Anh',
+      class_code: 'VT-JSB16',
+      mode: 'production',
+      outcome: 'INTENT_RECORDED',
+      error_message: '',
+      created_at: '2026-12-28T03:30:00+00:00',
+      completed_at: null,
+      can_resolve: false,
+    },
+  ];
+  let fetchCount = 0;
+  let failNextResolve = false;
+  const resolvePosts = [];
+
+  const harness = createFrontendHarness(async (url, options = {}) => {
+    const method = String((options && options.method) || 'GET').toUpperCase();
+    if (url === '/api/googleform/unresolved-audits') {
+      fetchCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ count: currentItems.length, items: currentItems }),
+      };
+    }
+    if (url.startsWith('/api/googleform/audits/') && url.endsWith('/resolve') && method === 'POST') {
+      const payload = JSON.parse(options.body || '{}');
+      resolvePosts.push({ url, payload });
+      if (failNextResolve) {
+        failNextResolve = false;
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: { code: 'JOB_STILL_ACTIVE', message: 'Job nộp Google Form đang chạy.' },
+          }),
+        };
+      }
+      const match = url.match(/\/audits\/(\d+)\/resolve$/);
+      const resolvedId = match ? Number(match[1]) : -1;
+      currentItems = currentItems.filter(item => item.audit_id !== resolvedId);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          audit_id: resolvedId,
+          resolution: payload.resolution,
+          outcome: payload.resolution === 'CONFIRMED_SUBMITTED' ? 'VERIFIED' : 'FAILED',
+        }),
+      };
+    }
+    if (url === '/api/googleform/mappings') {
+      return { ok: true, status: 200, json: async () => ({ mappings: [] }) };
+    }
+    if (url === '/api/googleform/history') {
+      return { ok: true, status: 200, json: async () => ({ history: [] }) };
+    }
+    if (url.startsWith('/api/zalo-scan-preflight')) {
+      return { ok: true, status: 200, json: async () => ({ status: 'GREEN', run_allowed: true, checks: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), harness.context);
+  vm.runInContext(scriptSourceByPath.get('/static/js/groups.js'), harness.context);
+  vm.runInContext(jobsSource, harness.context);
+  vm.runInContext(googleformSource, harness.context);
+  await flushAsyncWork();
+  harness.timers.clear();
+
+  // Verify zero innerHTML in all new unresolved-audit functions
+  for (const fnName of [
+    'formatGoogleFormAuditTimestamp',
+    'renderGoogleFormUnresolvedAudits',
+    'fetchGoogleFormUnresolvedAudits',
+    'resolveGoogleFormUnresolvedAudit',
+  ]) {
+    const fnSource = vm.runInContext(`String(${fnName})`, harness.context);
+    assertFrontend(
+      !fnSource.includes('innerHTML'),
+      `Function ${fnName} must not use innerHTML`,
+    );
+  }
+
+  const panel = harness.context.document.getElementById('googleform-unresolved-audits-panel');
+  const summary = harness.context.document.getElementById('googleform-unresolved-audits-summary');
+  const listEl = harness.context.document.getElementById('googleform-unresolved-audits-list');
+  panel.classList.add('hidden');
+
+  // 1. Switching to googleform tab fetches and renders unresolved audits
+  const beforeSwitchFetches = fetchCount;
+  vm.runInContext("switchTab('googleform')", harness.context);
+  await flushAsyncWork();
+  assertFrontend(
+    fetchCount === beforeSwitchFetches + 1
+      && !panel.classList.contains('hidden')
+      && summary.textContent.includes('2')
+      && listEl.children.length === 2,
+    'Switching to googleform tab must fetch and render unresolved audits panel',
+  );
+
+  // Verify button enable/disable states for terminal vs active job
+  const firstRowButtons = listEl.children[0].children[1].children;
+  const secondRowButtons = listEl.children[1].children[1].children;
+  assertFrontend(
+    firstRowButtons.length === 2
+      && firstRowButtons[0].disabled === false
+      && firstRowButtons[1].disabled === false
+      && secondRowButtons[0].disabled === true
+      && secondRowButtons[1].disabled === true,
+    'Only terminal-job unresolved audits may have enabled manual resolution buttons',
+  );
+
+  // 2. Canceling confirm() must NOT send any POST
+  harness.context.confirm = () => false;
+  await firstRowButtons[0].onclick();
+  assertFrontend(
+    resolvePosts.length === 0,
+    'Canceling manual audit confirmation dialog must not POST',
+  );
+
+  // 3. Server error displays alert and releases resolving lock
+  harness.context.confirm = () => true;
+  failNextResolve = true;
+  const alertsBeforeErr = harness.alerts.length;
+  await firstRowButtons[0].onclick();
+  assertFrontend(
+    resolvePosts.length === 1
+      && harness.alerts.length === alertsBeforeErr + 1
+      && harness.alerts[harness.alerts.length - 1].includes('đang chạy')
+      && vm.runInContext('googleformResolvingAuditIds.size', harness.context) === 0,
+    'Failed manual resolve must alert server message and clear resolving lock',
+  );
+
+  // 4. Confirming CONFIRMED_SUBMITTED sends POST and refreshes list
+  await firstRowButtons[0].onclick();
+  await flushAsyncWork();
+  assertFrontend(
+    resolvePosts.length === 2
+      && resolvePosts[1].url === '/api/googleform/audits/4187/resolve'
+      && resolvePosts[1].payload.resolution === 'CONFIRMED_SUBMITTED'
+      && resolvePosts[1].payload.confirm_manual_check === true
+      && listEl.children.length === 1,
+    `CONFIRMED_SUBMITTED must POST and refresh list, got posts=${JSON.stringify(resolvePosts)}`,
+  );
+
+  // 5. Make remaining item resolvable and resolve as CONFIRMED_NOT_SUBMITTED -> hides panel
+  currentItems[0].can_resolve = true;
+  currentItems[0].job_status = 'FAILED';
+  await vm.runInContext('fetchGoogleFormUnresolvedAudits()', harness.context);
+  const remainingButtons = listEl.children[0].children[1].children;
+  await remainingButtons[1].onclick();
+  await flushAsyncWork();
+  assertFrontend(
+    resolvePosts.length === 3
+      && resolvePosts[2].url === '/api/googleform/audits/4188/resolve'
+      && resolvePosts[2].payload.resolution === 'CONFIRMED_NOT_SUBMITTED'
+      && resolvePosts[2].payload.confirm_manual_check === true
+      && panel.classList.contains('hidden')
+      && listEl.children.length === 0,
+    'CONFIRMED_NOT_SUBMITTED must POST and hide panel when 0 unresolved audits remain',
+  );
+
+  // 6. Terminal GOOGLEFORM_SUBMIT job triggers unresolved-audits refresh
+  const fetchesBeforeTerminal = fetchCount;
+  await vm.runInContext(
+    `handleTerminalJob({ id: 999, job_type: 'GOOGLEFORM_SUBMIT', status: 'FAILED', message: 'Xong' }, {
+      kind: 'googleform_submit',
+      outcomes: [{ name: 'A', class_code: 'VT-JSB01', success: false, outcome: 'UNKNOWN' }]
+    })`,
+    harness.context,
+  );
+  await flushAsyncWork();
+  assertFrontend(
+    fetchCount > fetchesBeforeTerminal,
+    'Terminal GOOGLEFORM_SUBMIT job must refresh unresolved Google Form audits',
+  );
+
+  // 7. Partial harness without panel DOM elements must gracefully no-op
+  const partialHarness = createFrontendHarness(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ count: 1, items: [{ audit_id: 1, can_resolve: true }] }),
+  }));
+  const realGetById = partialHarness.context.document.getElementById.bind(partialHarness.context.document);
+  partialHarness.context.document.getElementById = id => (
+    id.startsWith('googleform-unresolved-audits-') ? null : realGetById(id)
+  );
+  vm.runInContext(scriptSourceByPath.get('/static/js/state.js'), partialHarness.context);
+  vm.runInContext(googleformSource, partialHarness.context);
+  await vm.runInContext('fetchGoogleFormUnresolvedAudits()', partialHarness.context);
+}
+
 async function runFrontendBehaviorChecks() {
   await checkJobPollingAndTerminalDetails();
   await checkGoogleFormHistoryAndHttpError();
@@ -4949,12 +5166,13 @@ async function runFrontendBehaviorChecks() {
   await checkLmsPreviewDetailAndClassSelection();
   await checkGoogleFormFetchLmsStudentsAndIdempotency();
   await checkGoogleFormFailedOnlySelectiveReload();
+  await checkGoogleFormUnresolvedAuditsManualResolution();
   await checkWeeklyHistoryAndCsvExport();
   await checkPhase57FrontendHardening();
   await checkTwoButtonWeeklyWorkflow();
   await checkTeachersReportPageWorkflow();
   await checkZaloOnlyOptionAMode();
-  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=17`);
+  console.log(`template-js-contract-ok scripts=${scriptSources.length} handlers=${handlerNames.size} behavior=18`);
 }
 
 runFrontendBehaviorChecks().catch(error => {

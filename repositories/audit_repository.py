@@ -1,9 +1,101 @@
+from collections.abc import Sequence
+import inspect
 import json
 from datetime import datetime, timezone
 from core.time_utils import utc_iso
 from typing import Any
 
 from db.database import get_db_connection
+from models.job import JobStatus
+
+
+BCNB_AUDIT_ACTION_TYPES: tuple[str, ...] = (
+    "BCNB_REPORT_TICK",
+    "BCNB_LMS_TICK",
+    "BCNB_MANUAL_APPROVE_TICK",
+    "BCNB_UPDATE_CHECKER_NOTE",
+)
+GOOGLE_FORM_AUDIT_ACTION_TYPES: tuple[str, ...] = (
+    "GOOGLE_FORM_SUBMIT",
+)
+EMAIL_AUDIT_ACTION_TYPES: tuple[str, ...] = (
+    "REPORT_EMAIL_SMTP_SEND",
+    "TEACHER_REMINDER_EMAIL_SMTP_SEND",
+    "TEACHER_MANAGER_REPORT_EMAIL_SMTP_SEND",
+)
+AUDIT_ACTION_TYPES_BY_DOMAIN: dict[str, tuple[str, ...]] = {
+    "bcnb": BCNB_AUDIT_ACTION_TYPES,
+    "googleform": GOOGLE_FORM_AUDIT_ACTION_TYPES,
+    "email": EMAIL_AUDIT_ACTION_TYPES,
+}
+UNRESOLVED_AUDIT_OUTCOMES: tuple[str, ...] = ("INTENT_RECORDED", "UNKNOWN")
+MANUAL_GOOGLEFORM_AUDIT_RESOLUTIONS: dict[str, tuple[str, bool]] = {
+    "CONFIRMED_SUBMITTED": ("VERIFIED", True),
+    "CONFIRMED_NOT_SUBMITTED": ("FAILED", False),
+}
+_TERMINAL_JOB_STATUSES = frozenset(
+    {
+        JobStatus.SUCCESS,
+        JobStatus.PARTIAL_SUCCESS,
+        JobStatus.FAILED,
+        JobStatus.CANCELLED,
+    }
+)
+
+
+class AuditResolutionError(RuntimeError):
+    """Typed fail-closed error raised when a manual audit resolution is rejected."""
+
+    def __init__(self, code: str, status_code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+        self.message = message
+
+
+def _normalize_action_types(
+    action_types: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    if action_types is None:
+        return None
+    if isinstance(action_types, (str, bytes)):
+        raise TypeError("action_types phải là danh sách hoặc tuple tên action_type.")
+    normalized = tuple(
+        dict.fromkeys(
+            str(item or "").strip()
+            for item in action_types
+            if str(item or "").strip()
+        )
+    )
+    if not normalized:
+        raise ValueError("action_types không được rỗng.")
+    return normalized
+
+
+async def count_unresolved_audits(
+    audit_repo: Any,
+    *,
+    action_types: Sequence[str] | None = None,
+) -> int:
+    """Count unresolved audits with domain scoping and fail-closed fallback for zero-arg fakes."""
+    normalized = _normalize_action_types(action_types)
+    fn = getattr(audit_repo, "count_unresolved", None)
+    if not callable(fn):
+        raise AttributeError("audit_repo không hỗ trợ count_unresolved.")
+    if normalized is None:
+        return int(await fn())
+    accepts_action_types = False
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_action_types = "action_types" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_action_types = False
+    if accepts_action_types:
+        return int(await fn(action_types=normalized))
+    return int(await fn())
 
 
 def _now() -> str:
@@ -538,18 +630,185 @@ class AuditRepository:
             }
         return latest_by_target
 
-    async def count_unresolved(self) -> int:
+    async def count_unresolved(
+        self,
+        *,
+        action_types: Sequence[str] | None = None,
+    ) -> int:
         """Count external actions that still need read-back or review."""
+        normalized = _normalize_action_types(action_types)
+        params: tuple[Any, ...] = ()
+        filter_sql = ""
+        if normalized is not None:
+            placeholders = ", ".join("?" for _ in normalized)
+            filter_sql = f" AND action_type IN ({placeholders})"
+            params = normalized
         async with get_db_connection() as db:
             async with db.execute(
-                """
+                f"""
                 SELECT COUNT(*)
                 FROM external_action_audit
-                WHERE outcome IN ('INTENT_RECORDED', 'UNKNOWN')
-                """
+                WHERE outcome IN ('INTENT_RECORDED', 'UNKNOWN'){filter_sql}
+                """,
+                params,
             ) as cursor:
                 row = await cursor.fetchone()
         return int(row[0] or 0) if row else 0
+
+    async def list_unresolved(
+        self,
+        *,
+        action_types: Sequence[str] | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """List unresolved external audits (newest first), optionally scoped by action_types."""
+        normalized = _normalize_action_types(action_types)
+        bounded_limit = max(1, min(500, int(limit)))
+        filter_sql = ""
+        params: list[Any] = []
+        if normalized is not None:
+            placeholders = ", ".join("?" for _ in normalized)
+            filter_sql = f" AND action_type IN ({placeholders})"
+            params.extend(normalized)
+        params.append(bounded_limit)
+        async with get_db_connection() as db:
+            async with db.execute(
+                f"""
+                SELECT id, action_key, job_id, action_type, target_type,
+                       target_id, mode, reason_json, before_json,
+                       intended_json, after_json, outcome, evidence_path,
+                       evidence_sha256, evidence_artifact_id, evidence_status,
+                       evidence_size_bytes, evidence_mime_type, evidence_created_at,
+                       evidence_capture_type, error_message, created_at, completed_at
+                FROM external_action_audit
+                WHERE outcome IN ('INTENT_RECORDED', 'UNKNOWN'){filter_sql}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [self._row(row) for row in rows]
+
+    async def resolve_manual_googleform_audit(
+        self,
+        audit_id: int,
+        *,
+        resolution: str,
+        resolved_by: str,
+        note: str = "",
+    ) -> dict | None:
+        """Atomically record operator manual check outcome for an unresolved Google Form audit."""
+        if isinstance(audit_id, bool) or not isinstance(audit_id, int) or audit_id <= 0:
+            raise ValueError(f"Mã audit không hợp lệ: {audit_id!r}")
+        clean_resolution = str(resolution or "").strip().upper()
+        if clean_resolution not in MANUAL_GOOGLEFORM_AUDIT_RESOLUTIONS:
+            raise ValueError(f"Trạng thái xác nhận không hợp lệ: {resolution!r}")
+        new_outcome, submitted = MANUAL_GOOGLEFORM_AUDIT_RESOLUTIONS[clean_resolution]
+        clean_actor = str(resolved_by or "operator").strip()[:120] or "operator"
+        clean_note = str(note or "").strip()[:300]
+        resolved_at = _now()
+
+        async with get_db_connection() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                async with db.execute(
+                    """
+                    SELECT id, job_id, action_type, outcome, error_message
+                    FROM external_action_audit
+                    WHERE id = ?
+                    """,
+                    (int(audit_id),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if row is None:
+                    await db.rollback()
+                    return None
+                job_id = row[1]
+                action_type = str(row[2] or "").strip()
+                previous_outcome = str(row[3] or "").strip()
+                existing_error = row[4]
+
+                if action_type != "GOOGLE_FORM_SUBMIT":
+                    raise AuditResolutionError(
+                        "AUDIT_ACTION_TYPE_MISMATCH",
+                        409,
+                        "Chỉ hỗ trợ xác nhận thủ công cho bản ghi audit nộp Google Form.",
+                    )
+                if previous_outcome not in UNRESOLVED_AUDIT_OUTCOMES:
+                    raise AuditResolutionError(
+                        "AUDIT_ALREADY_RESOLVED",
+                        409,
+                        "Bản ghi audit này đã được đối soát trước đó.",
+                    )
+
+                if job_id is not None:
+                    async with db.execute(
+                        "SELECT status FROM scan_jobs WHERE id = ?",
+                        (int(job_id),),
+                    ) as job_cursor:
+                        job_row = await job_cursor.fetchone()
+                    if job_row is not None:
+                        job_status = str(job_row[0] or "").strip().upper()
+                        if job_status not in _TERMINAL_JOB_STATUSES:
+                            raise AuditResolutionError(
+                                "JOB_STILL_ACTIVE",
+                                409,
+                                "Job nộp Google Form đang chạy; hãy chờ job kết thúc trước khi xác nhận thủ công.",
+                            )
+
+                after_state: dict[str, Any] = {
+                    "submitted": submitted,
+                    "manual_review": True,
+                    "resolution": clean_resolution,
+                    "previous_outcome": previous_outcome,
+                    "resolved_by": clean_actor,
+                    "resolved_at": resolved_at,
+                }
+                if clean_note:
+                    after_state["note"] = clean_note
+
+                updated_error = (
+                    None
+                    if submitted
+                    else (
+                        str(existing_error).strip()[:500]
+                        if existing_error
+                        else "Đã xác nhận thủ công: chưa có phản hồi trên Google Form."
+                    )
+                )
+
+                cursor = await db.execute(
+                    """
+                    UPDATE external_action_audit
+                    SET outcome = ?,
+                        after_json = ?,
+                        error_message = ?,
+                        completed_at = ?
+                    WHERE id = ?
+                      AND action_type = 'GOOGLE_FORM_SUBMIT'
+                      AND outcome IN ('INTENT_RECORDED', 'UNKNOWN')
+                    """,
+                    (
+                        new_outcome,
+                        _dump(after_state),
+                        updated_error,
+                        resolved_at,
+                        int(audit_id),
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise AuditResolutionError(
+                        "AUDIT_ALREADY_RESOLVED",
+                        409,
+                        "Bản ghi audit đã thay đổi trạng thái trước khi lưu xác nhận.",
+                    )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+        return await self.get_by_id(int(audit_id))
 
     @staticmethod
     def _row(row) -> dict:
