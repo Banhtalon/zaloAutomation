@@ -184,6 +184,85 @@ def _resolve_transition_alias(
     return None
 
 
+def _merge_recognition_bcnb_rows(
+    bcnb_data: list[dict[str, str]],
+    bcnb_week_plan: dict | None,
+) -> tuple[list[dict[str, str]], set[str], dict[str, ClassIdentity]]:
+    """Merge ``latest_data`` and ``required_data`` for Zalo group recognition.
+
+    ``latest_data`` takes precedence over ``required_data`` per normalized
+    class code (``_coverage_code``) so group metadata (``NgayHoc``/``BuoiSo``/
+    ``NguoiPhuTrach``) and cohort progression identities reflect the newest
+    week while preventing duplicate rows across weeks. When ``bcnb_week_plan``
+    is ``None`` or omits week row lists, ``bcnb_data`` is used directly.
+    """
+    if isinstance(bcnb_week_plan, dict):
+        raw_latest = bcnb_week_plan.get("latest_data")
+        raw_required = bcnb_week_plan.get("required_data")
+        has_week_lists = isinstance(raw_latest, list) or isinstance(
+            raw_required, list
+        )
+    else:
+        raw_latest = None
+        raw_required = None
+        has_week_lists = False
+
+    if not has_week_lists:
+        direct_rows = [row for row in bcnb_data if isinstance(row, dict)]
+        direct_codes = {
+            code for row in direct_rows if (code := _coverage_code(row))
+        }
+        return direct_rows, direct_codes, {}
+
+    latest_rows = (
+        [row for row in raw_latest if isinstance(row, dict)]
+        if isinstance(raw_latest, list)
+        else []
+    )
+    required_rows = (
+        [row for row in raw_required if isinstance(row, dict)]
+        if isinstance(raw_required, list)
+        else []
+    )
+
+    merged: list[dict[str, str]] = []
+    seen_codes: set[str] = set()
+    latest_codes: set[str] = set()
+    latest_identities_by_cohort: dict[str, ClassIdentity] = {}
+
+    for row in latest_rows:
+        code = _coverage_code(row)
+        if not code:
+            continue
+        parsed_identity = parse_bcnb_class_code(row.get("ma_lop", ""))
+        if parsed_identity is not None:
+            existing_ident = latest_identities_by_cohort.get(
+                parsed_identity.cohort_key
+            )
+            if (
+                existing_ident is None
+                or parsed_identity.progression_position
+                > existing_ident.progression_position
+            ):
+                latest_identities_by_cohort[parsed_identity.cohort_key] = (
+                    parsed_identity
+                )
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        latest_codes.add(code)
+        merged.append(row)
+
+    for row in required_rows:
+        code = _coverage_code(row)
+        if not code or code in seen_codes:
+            continue
+        seen_codes.add(code)
+        merged.append(row)
+
+    return merged, latest_codes, latest_identities_by_cohort
+
+
 def build_discovery_plan(
     group_names: list[str],
     bcnb_data: list[dict[str, str]],
@@ -208,25 +287,39 @@ def build_discovery_plan(
     lifecycle_records = []
     lifecycle_aliases = []
 
+    recognition_rows, latest_codes, latest_identities_by_cohort = (
+        _merge_recognition_bcnb_rows(bcnb_data, bcnb_week_plan)
+    )
+
     existing_by_name: dict[str, dict] = {
         str(item.get("TenNhom", "")).strip(): item
         for item in existing_groups
         if isinstance(item, dict) and str(item.get("TenNhom", "")).strip()
     }
     identities_by_progression: dict[tuple[str, str], dict[str, ClassIdentity]] = {}
-    for item in bcnb_data:
+    for item in recognition_rows:
         parsed_identity = parse_bcnb_class_code(item.get("ma_lop", ""))
         if not parsed_identity:
             continue
         progression = (parsed_identity.track, parsed_identity.cohort_number)
-        identities_by_progression.setdefault(progression, {})[
-            parsed_identity.cohort_key
-        ] = parsed_identity
+        cohort_map = identities_by_progression.setdefault(progression, {})
+        if parsed_identity.cohort_key in latest_identities_by_cohort:
+            cohort_map[parsed_identity.cohort_key] = latest_identities_by_cohort[
+                parsed_identity.cohort_key
+            ]
+        else:
+            existing_ident = cohort_map.get(parsed_identity.cohort_key)
+            if (
+                existing_ident is None
+                or parsed_identity.progression_position
+                > existing_ident.progression_position
+            ):
+                cohort_map[parsed_identity.cohort_key] = parsed_identity
 
     for zalo_name in source_group_names:
         manager_name = "Chưa xác định"
         class_date = ""
-        matched_item = match_group(zalo_name, bcnb_data)
+        matched_item = match_group(zalo_name, recognition_rows)
         identity: ClassIdentity | None = None
         if matched_item:
             manager_name = matched_item["giao_vien"]
@@ -258,6 +351,25 @@ def build_discovery_plan(
             if zalo_name not in ignored_groups:
                 ignored_to_add.append(zalo_name)
             continue
+
+        if matched_item and identity is not None:
+            matched_code = _coverage_code(matched_item)
+            latest_identity = latest_identities_by_cohort.get(identity.cohort_key)
+            if (
+                matched_code not in latest_codes
+                and latest_identity is not None
+                and latest_identity.level != identity.level
+            ):
+                lifecycle_aliases.append(
+                    {
+                        "cohort_key": latest_identity.cohort_key,
+                        "class_code": identity.class_code,
+                        "group_name": zalo_name,
+                    }
+                )
+                if zalo_name not in ignored_groups:
+                    ignored_to_add.append(zalo_name)
+                continue
 
         if zalo_name in ignored_groups:
             ignored_to_remove.append(zalo_name)
@@ -347,7 +459,7 @@ def build_discovery_plan(
     )
     exempt_only = bool(raw_exempt_targets) and not candidate_targets
     group_reliable = bool(
-        bcnb_data
+        recognition_rows
         and source_group_names
         and discovered_groups
         and match_ratio >= MIN_DISCOVERY_COVERAGE
@@ -355,7 +467,7 @@ def build_discovery_plan(
     )
     reliable = bool(
         group_reliable
-        or (bcnb_data and source_group_names and exempt_only)
+        or (recognition_rows and source_group_names and exempt_only)
     )
     scan_targets, deferred_targets, deduped_targets = split_scan_targets_with_deduped(
         candidate_targets,
@@ -381,6 +493,10 @@ def build_discovery_plan(
     observed_group_names = {
         str(item.get("TenNhom", "")).strip()
         for item in discovered_groups
+        if isinstance(item, dict)
+    } | {
+        str(item.get("group_name", "")).strip()
+        for item in lifecycle_aliases
         if isinstance(item, dict)
     }
     bcnb_finished_groups = _build_bcnb_finished_groups(

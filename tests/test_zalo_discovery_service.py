@@ -1723,6 +1723,687 @@ fn({_json.dumps(base_arg)})
             "ERR:INCOMPLETE_CLASS_STATUS_PAYLOAD",
         )
 
+    def test_holiday_sparse_latest_week_merges_two_weeks_for_recognition_and_targets(self):
+        from datetime import timezone
+        from repositories.group_repository import GroupRepository
+        from services.report_status import validate_two_week_plan
+
+        required_data = [
+            {
+                "ma_lop": f"VT-C4K-PTB{idx:02d}",
+                "giao_vien": f"GV W52 {idx:02d}",
+                "ngay_hoc": "26/12/2026",
+                "ngay_hoc_iso": "2026-12-26",
+                "buoi_so": "5",
+            }
+            for idx in range(1, 50)
+        ]
+        latest_data = [
+            {
+                "ma_lop": f"VT-C4K-PTB{idx:02d}",
+                "giao_vien": f"GV W53 {idx:02d}",
+                "ngay_hoc": "28/12/2026",
+                "ngay_hoc_iso": "2026-12-28",
+                "buoi_so": "6",
+            }
+            for idx in range(1, 4)
+        ] + [
+            {
+                "ma_lop": f"VT-C4K-PTB{idx:02d}",
+                "giao_vien": f"GV W53 {idx:02d}",
+                "ngay_hoc": "29/12/2026",
+                "ngay_hoc_iso": "2026-12-29",
+                "buoi_so": "1",
+            }
+            for idx in range(50, 52)
+        ]
+        week_plan = {
+            "latest_week": {"week": 53, "year": 2026},
+            "required_week": {"week": 52, "year": 2026},
+            "selected_weeks": [
+                {"week": 52, "year": 2026},
+                {"week": 53, "year": 2026},
+            ],
+            "latest_data": latest_data,
+            "required_data": required_data,
+        }
+        group_names = [f"MindX - VT-C4K-PTB{idx:02d}" for idx in range(1, 52)] + [
+            "MindX - Unrelated Group 1",
+            "MindX - Unrelated Group 2",
+            "MindX - Unrelated Group 3",
+        ]
+        existing_groups = [
+            {"TenNhom": f"MindX - VT-C4K-PTB{idx:02d}"} for idx in range(1, 49)
+        ]
+        now_biz = datetime(2026, 12, 28, 14, 0, tzinfo=BUSINESS_TIMEZONE)
+
+        plan = service._build_discovery_plan(
+            group_names=group_names,
+            bcnb_data=latest_data,
+            ignored_groups=[],
+            existing_groups=existing_groups,
+            bcnb_week_plan=week_plan,
+            now=now_biz,
+        )
+
+        self.assertTrue(plan["reliable"])
+        self.assertTrue(plan["group_reliable"])
+        self.assertEqual(plan["source_count"], 54)
+        self.assertEqual(plan["recognized_count"], 51)
+        by_code = {item["MaLop"]: item for item in plan["discovered_groups"]}
+        # Overlapping class prefers latest_data metadata
+        self.assertEqual(by_code["VT-C4K-PTB01"]["NguoiPhuTrach"], "GV W53 01")
+        self.assertEqual(by_code["VT-C4K-PTB01"]["NgayHoc"], "28/12/2026")
+        self.assertEqual(by_code["VT-C4K-PTB01"]["BuoiSo"], 6)
+        # W52-only holiday class is recognized and not pushed into ignored_to_add
+        self.assertEqual(by_code["VT-C4K-PTB49"]["NguoiPhuTrach"], "GV W52 49")
+        self.assertEqual(by_code["VT-C4K-PTB49"]["NgayHoc"], "26/12/2026")
+        self.assertEqual(by_code["VT-C4K-PTB49"]["BuoiSo"], 5)
+        self.assertIn("VT-C4K-PTB51", by_code)
+        self.assertEqual(
+            sorted(plan["ignored_to_add"]),
+            [
+                "MindX - Unrelated Group 1",
+                "MindX - Unrelated Group 2",
+                "MindX - Unrelated Group 3",
+            ],
+        )
+        w52_targets = [
+            t for t in plan["scan_targets"] if (t["week"], t["year"]) == (52, 2026)
+        ]
+        self.assertEqual(len(w52_targets), 49)
+        meta = GroupRepository._snapshot_metadata(plan)
+        self.assertTrue(meta["reliable"])
+        self.assertTrue(meta["group_reliable"])
+        validation = validate_two_week_plan(
+            {
+                "snapshot_id": 101,
+                "status": "OBSERVED_ONLY",
+                "observed_at": "2026-12-28T07:00:00+00:00",
+                "plan": plan,
+            },
+            now=datetime(2026, 12, 28, 7, 5, tzinfo=timezone.utc),
+            business_now=now_biz,
+        )
+        self.assertTrue(validation["valid"], validation)
+
+    def test_full_holiday_empty_latest_week_succeeds_with_required_week_and_fails_closed_when_both_empty(self):
+        from datetime import timezone
+        from repositories.group_repository import GroupRepository
+        from services.report_status import validate_two_week_plan
+
+        required_data = [
+            {
+                "ma_lop": f"VT-C4K-PTB{idx:02d}",
+                "giao_vien": f"GV W52 {idx:02d}",
+                "ngay_hoc": "26/12/2026",
+                "ngay_hoc_iso": "2026-12-26",
+                "buoi_so": "5",
+            }
+            for idx in range(1, 11)
+        ]
+        group_names = [f"MindX - VT-C4K-PTB{idx:02d}" for idx in range(1, 11)]
+        existing_groups = [{"TenNhom": name} for name in group_names]
+        now_biz = datetime(2026, 12, 28, 14, 0, tzinfo=BUSINESS_TIMEZONE)
+        now_utc_dt = datetime(2026, 12, 28, 7, 5, tzinfo=timezone.utc)
+
+        # Full-holiday latest_week (0 rows W53) + valid W52 rows -> reliable & valid
+        holiday_week_plan = {
+            "latest_week": {"week": 53, "year": 2026},
+            "required_week": {"week": 52, "year": 2026},
+            "selected_weeks": [
+                {"week": 52, "year": 2026},
+                {"week": 53, "year": 2026},
+            ],
+            "latest_data": [],
+            "required_data": required_data,
+        }
+        holiday_plan = service._build_discovery_plan(
+            group_names=group_names,
+            bcnb_data=[],
+            ignored_groups=[],
+            existing_groups=existing_groups,
+            bcnb_week_plan=holiday_week_plan,
+            now=now_biz,
+        )
+        self.assertTrue(holiday_plan["reliable"])
+        self.assertTrue(holiday_plan["group_reliable"])
+        self.assertEqual(len(holiday_plan["discovered_groups"]), 10)
+        self.assertEqual(holiday_plan["ignored_to_add"], [])
+        self.assertEqual(len(holiday_plan["scan_targets"]), 10)
+        self.assertTrue(GroupRepository._snapshot_metadata(holiday_plan)["reliable"])
+        holiday_validation = validate_two_week_plan(
+            {
+                "snapshot_id": 102,
+                "status": "OBSERVED_ONLY",
+                "observed_at": "2026-12-28T07:00:00+00:00",
+                "plan": holiday_plan,
+            },
+            now=now_utc_dt,
+            business_now=now_biz,
+        )
+        self.assertTrue(holiday_validation["valid"], holiday_validation)
+
+        # Full-holiday latest_week + exempt-only Lesson 14 in W52 -> reliable (not group_reliable)
+        exempt_holiday_plan = service._build_discovery_plan(
+            group_names=["MindX - Other Unmatched Group"],
+            bcnb_data=[],
+            ignored_groups=[],
+            existing_groups=[],
+            bcnb_week_plan={
+                **holiday_week_plan,
+                "required_data": [
+                    {
+                        "ma_lop": "VT-C4K-L14NOZALO",
+                        "giao_vien": "GV F",
+                        "ngay_hoc": "26/12/2026",
+                        "ngay_hoc_iso": "2026-12-26",
+                        "buoi_so": "14",
+                    }
+                ],
+            },
+            now=now_biz,
+        )
+        self.assertTrue(exempt_holiday_plan["reliable"])
+        self.assertFalse(exempt_holiday_plan["group_reliable"])
+        self.assertEqual(len(exempt_holiday_plan["exempt_targets"]), 1)
+
+        # Both weeks empty -> strictly fail-closed
+        both_empty_plan = service._build_discovery_plan(
+            group_names=group_names,
+            bcnb_data=[],
+            ignored_groups=[],
+            existing_groups=existing_groups,
+            bcnb_week_plan={
+                **holiday_week_plan,
+                "latest_data": [],
+                "required_data": [],
+            },
+            now=now_biz,
+        )
+        self.assertFalse(both_empty_plan["reliable"])
+        self.assertFalse(both_empty_plan["group_reliable"])
+        self.assertEqual(both_empty_plan["discovered_groups"], [])
+        self.assertEqual(both_empty_plan["scan_targets"], [])
+        empty_validation = validate_two_week_plan(
+            {
+                "snapshot_id": 103,
+                "status": "OBSERVED_ONLY",
+                "observed_at": "2026-12-28T07:00:00+00:00",
+                "plan": both_empty_plan,
+            },
+            now=now_utc_dt,
+            business_now=now_biz,
+        )
+        self.assertFalse(empty_validation["valid"])
+        self.assertEqual(empty_validation["error_code"], "SCAN_PLAN_INCOMPLETE")
+
+    def test_same_class_in_both_weeks_is_not_ambiguous_and_prefers_latest_metadata(self):
+        pti09_group = "MindX - Lập trình App - PTI09 CN"
+        week_plan = {
+            "latest_week": {"week": 53, "year": 2026},
+            "required_week": {"week": 52, "year": 2026},
+            "selected_weeks": [
+                {"week": 52, "year": 2026},
+                {"week": 53, "year": 2026},
+            ],
+            "latest_data": [
+                {
+                    "ma_lop": "VT-C4K-PTI09",
+                    "giao_vien": "GV Moi",
+                    "ngay_hoc": "29/12/2026",
+                    "ngay_hoc_iso": "2026-12-29",
+                    "buoi_so": "10",
+                }
+            ],
+            "required_data": [
+                {
+                    "ma_lop": "vt-c4k-pti09",
+                    "giao_vien": "GV Cu",
+                    "ngay_hoc": "22/12/2026",
+                    "ngay_hoc_iso": "2026-12-22",
+                    "buoi_so": "9",
+                }
+            ],
+        }
+        plan = service._build_discovery_plan(
+            group_names=[pti09_group],
+            bcnb_data=week_plan["latest_data"],
+            ignored_groups=[],
+            existing_groups=[],
+            bcnb_week_plan=week_plan,
+            now=datetime(2026, 12, 30, 10, 0, tzinfo=BUSINESS_TIMEZONE),
+        )
+        self.assertTrue(plan["reliable"])
+        self.assertEqual(len(plan["discovered_groups"]), 1)
+        self.assertEqual(plan["discovered_groups"][0]["NguoiPhuTrach"], "GV Moi")
+        self.assertEqual(plan["discovered_groups"][0]["NgayHoc"], "29/12/2026")
+        self.assertEqual(plan["discovered_groups"][0]["BuoiSo"], 10)
+        self.assertEqual(len(plan["scan_targets"]), 2)
+
+        # Short-alias ambiguity across W52 and W53 (two different centers) MUST still fail closed
+        cross_center_plan = service._build_discovery_plan(
+            group_names=[pti09_group],
+            bcnb_data=week_plan["latest_data"],
+            ignored_groups=[],
+            existing_groups=[],
+            bcnb_week_plan={
+                **week_plan,
+                "required_data": [
+                    {
+                        "ma_lop": "HN-C4K-PTI09",
+                        "giao_vien": "GV HN",
+                        "ngay_hoc": "22/12/2026",
+                        "ngay_hoc_iso": "2026-12-22",
+                        "buoi_so": "9",
+                    }
+                ],
+            },
+            now=datetime(2026, 12, 30, 10, 0, tzinfo=BUSINESS_TIMEZONE),
+        )
+        self.assertFalse(cross_center_plan["reliable"])
+        self.assertEqual(cross_center_plan["discovered_groups"], [])
+        self.assertEqual(cross_center_plan["ignored_to_add"], [pti09_group])
+
+    def test_same_cohort_transition_across_w52_and_w53_prefers_latest_identity(self):
+        week_plan = {
+            "latest_week": {"week": 53, "year": 2026},
+            "required_week": {"week": 52, "year": 2026},
+            "selected_weeks": [
+                {"week": 52, "year": 2026},
+                {"week": 53, "year": 2026},
+            ],
+            "latest_data": [
+                {
+                    "ma_lop": "VT-JSA16",
+                    "giao_vien": "GV JS",
+                    "ngay_hoc": "29/12/2026",
+                    "ngay_hoc_iso": "2026-12-29",
+                    "buoi_so": "1",
+                },
+                {
+                    "ma_lop": "VT-C4K-PTB01",
+                    "giao_vien": "GV PT",
+                    "ngay_hoc": "29/12/2026",
+                    "ngay_hoc_iso": "2026-12-29",
+                    "buoi_so": "6",
+                },
+            ],
+            "required_data": [
+                {
+                    "ma_lop": "VT-JSB16",
+                    "giao_vien": "GV JS",
+                    "ngay_hoc": "26/12/2026",
+                    "ngay_hoc_iso": "2026-12-26",
+                    "buoi_so": "14",
+                },
+                {
+                    "ma_lop": "VT-C4K-PTB01",
+                    "giao_vien": "GV PT",
+                    "ngay_hoc": "22/12/2026",
+                    "ngay_hoc_iso": "2026-12-22",
+                    "buoi_so": "5",
+                },
+            ],
+        }
+        plan = service._build_discovery_plan(
+            group_names=[
+                "MindX - VT-JSB16 T7",
+                "MindX - VT-JSA16 T7",
+                "MindX - VT-C4K-PTB01",
+            ],
+            bcnb_data=week_plan["latest_data"],
+            ignored_groups=[],
+            existing_groups=[
+                {"TenNhom": "MindX - VT-JSB16 T7", "MaLop": "VT-JSB16"},
+                {"TenNhom": "MindX - VT-C4K-PTB01", "MaLop": "VT-C4K-PTB01"},
+            ],
+            bcnb_week_plan=week_plan,
+            bcnb_class_states=[
+                {"class_code": "VT-JSB16", "class_status": "Finished"},
+                {"class_code": "VT-JSA16", "class_status": "Running"},
+                {"class_code": "VT-C4K-PTB01", "class_status": "Running"},
+            ],
+            now=datetime(2026, 12, 30, 10, 0, tzinfo=BUSINESS_TIMEZONE),
+        )
+        self.assertTrue(plan["reliable"])
+        self.assertEqual(plan["recognized_count"], 3)
+        cohort_records = [
+            r for r in plan["lifecycle_records"] if r["cohort_key"] == "VT|JS|16"
+        ]
+        self.assertEqual(len(cohort_records), 1)
+        self.assertEqual(cohort_records[0]["class_code"], "VT-JSA16")
+        self.assertEqual(cohort_records[0]["group_name"], "MindX - VT-JSA16 T7")
+        self.assertEqual(
+            plan["lifecycle_aliases"],
+            [
+                {
+                    "cohort_key": "VT|JS|16",
+                    "class_code": "VT-JSB16",
+                    "group_name": "MindX - VT-JSB16 T7",
+                }
+            ],
+        )
+        # W52 Lesson 14 exemption for VT-JSB16 is preserved
+        self.assertEqual(len(plan["exempt_targets"]), 1)
+        self.assertEqual(plan["exempt_targets"][0]["class_code"], "VT-JSB16")
+        self.assertEqual(plan["exempt_targets"][0]["group_name"], "MindX - VT-JSB16 T7")
+        # Transitioned alias group is NOT prematurely auto-ended while cohort is active
+        self.assertEqual(plan["bcnb_finished_groups"], [])
+
+        # B -> A -> I: W52 has VT-JSA16, W53 has VT-JSI16, old Zalo group VT-JSB16
+        # resolves via identities_by_progression against latest_data (VT-JSI16)
+        b_to_i_plan = service._build_discovery_plan(
+            group_names=[
+                "MindX - VT-JSB16 T7",
+                "MindX - VT-JSI16 T7",
+            ],
+            bcnb_data=[
+                {
+                    "ma_lop": "VT-JSI16",
+                    "giao_vien": "GV JS",
+                    "ngay_hoc": "29/12/2026",
+                    "ngay_hoc_iso": "2026-12-29",
+                    "buoi_so": "1",
+                }
+            ],
+            ignored_groups=[],
+            existing_groups=[],
+            bcnb_week_plan={
+                **week_plan,
+                "latest_data": [
+                    {
+                        "ma_lop": "VT-JSI16",
+                        "giao_vien": "GV JS",
+                        "ngay_hoc": "29/12/2026",
+                        "ngay_hoc_iso": "2026-12-29",
+                        "buoi_so": "1",
+                    }
+                ],
+                "required_data": [
+                    {
+                        "ma_lop": "VT-JSA16",
+                        "giao_vien": "GV JS",
+                        "ngay_hoc": "26/12/2026",
+                        "ngay_hoc_iso": "2026-12-26",
+                        "buoi_so": "14",
+                    }
+                ],
+            },
+            now=datetime(2026, 12, 30, 10, 0, tzinfo=BUSINESS_TIMEZONE),
+        )
+        self.assertTrue(b_to_i_plan["reliable"])
+        self.assertEqual(
+            b_to_i_plan["lifecycle_aliases"],
+            [
+                {
+                    "cohort_key": "VT|JS|16",
+                    "class_code": "VT-JSB16",
+                    "group_name": "MindX - VT-JSB16 T7",
+                }
+            ],
+        )
+
+        # Cross-center short alias MUST remain fail-closed even when VT transitioned
+        ambiguous_transition_plan = service._build_discovery_plan(
+            group_names=["MindX - Lập trình Web - JSB16", "MindX - VT-JSA16 T7"],
+            bcnb_data=[week_plan["latest_data"][0]],
+            ignored_groups=[],
+            existing_groups=[],
+            bcnb_week_plan={
+                **week_plan,
+                "latest_data": [week_plan["latest_data"][0]],
+                "required_data": [
+                    week_plan["required_data"][0],
+                    {
+                        "ma_lop": "HN-JSB16",
+                        "giao_vien": "GV HN",
+                        "ngay_hoc": "26/12/2026",
+                        "ngay_hoc_iso": "2026-12-26",
+                        "buoi_so": "5",
+                    },
+                ],
+            },
+            now=datetime(2026, 12, 30, 10, 0, tzinfo=BUSINESS_TIMEZONE),
+        )
+        self.assertEqual(ambiguous_transition_plan["lifecycle_aliases"], [])
+        self.assertEqual(
+            [g["MaLop"] for g in ambiguous_transition_plan["discovered_groups"]],
+            ["VT-JSA16"],
+        )
+
+    def test_two_week_finished_groups_skips_w52_active_class_and_ends_absent_both_weeks(self):
+        week_plan = {
+            "latest_week": {"week": 53, "year": 2026},
+            "required_week": {"week": 52, "year": 2026},
+            "selected_weeks": [
+                {"week": 52, "year": 2026},
+                {"week": 53, "year": 2026},
+            ],
+            "latest_data": [
+                {
+                    "ma_lop": "VT-C4K-PTB02",
+                    "giao_vien": "GV B",
+                    "ngay_hoc": "29/12/2026",
+                    "ngay_hoc_iso": "2026-12-29",
+                    "buoi_so": "5",
+                }
+            ],
+            "required_data": [
+                {
+                    "ma_lop": "VT-C4K-PTB01",
+                    "giao_vien": "GV A",
+                    "ngay_hoc": "26/12/2026",
+                    "ngay_hoc_iso": "2026-12-26",
+                    "buoi_so": "14",
+                }
+            ],
+        }
+        plan = service._build_discovery_plan(
+            group_names=[
+                "MindX - VT-C4K-PTB01",
+                "MindX - VT-C4K-PTB02",
+                "MindX - VT-C4K-SI25",
+            ],
+            bcnb_data=week_plan["latest_data"],
+            ignored_groups=["MindX - VT-C4K-SI25"],
+            existing_groups=[],
+            bcnb_week_plan=week_plan,
+            bcnb_class_states=[
+                {"class_code": "VT-C4K-PTB01", "class_status": "Finished"},
+                {"class_code": "VT-C4K-PTB02", "class_status": "Running"},
+                {"class_code": "VT-C4K-SI25", "class_status": "Finished"},
+            ],
+            now=datetime(2026, 12, 30, 10, 0, tzinfo=BUSINESS_TIMEZONE),
+        )
+        self.assertTrue(plan["reliable"])
+        # VT-C4K-PTB01 is still in W52 required_data -> excluded from bcnb_finished_groups
+        # VT-C4K-SI25 is absent from BOTH weeks -> auto-ended
+        self.assertEqual(
+            [item["class_code"] for item in plan["bcnb_finished_groups"]],
+            ["VT-C4K-SI25"],
+        )
+
+    def test_two_week_discovery_preserves_fail_closed_on_low_coverage_and_zalo_shrink(self):
+        # 1) Both weeks sparse (< 60% Zalo coverage) -> fail-closed
+        sparse_week_plan = {
+            "latest_week": {"week": 53, "year": 2026},
+            "required_week": {"week": 52, "year": 2026},
+            "selected_weeks": [
+                {"week": 52, "year": 2026},
+                {"week": 53, "year": 2026},
+            ],
+            "latest_data": [
+                {
+                    "ma_lop": f"VT-C4K-PTB{idx:02d}",
+                    "giao_vien": "GV",
+                    "ngay_hoc": "29/12/2026",
+                    "ngay_hoc_iso": "2026-12-29",
+                    "buoi_so": "6",
+                }
+                for idx in range(1, 3)
+            ],
+            "required_data": [
+                {
+                    "ma_lop": f"VT-C4K-PTB{idx:02d}",
+                    "giao_vien": "GV",
+                    "ngay_hoc": "26/12/2026",
+                    "ngay_hoc_iso": "2026-12-26",
+                    "buoi_so": "5",
+                }
+                for idx in range(3, 6)
+            ],
+        }
+        low_cov_plan = service._build_discovery_plan(
+            group_names=[f"MindX - VT-C4K-PTB{idx:02d}" for idx in range(1, 6)]
+            + [f"MindX - UNKNOWN{idx:02d}" for idx in range(1, 11)],
+            bcnb_data=sparse_week_plan["latest_data"],
+            ignored_groups=[],
+            existing_groups=[],
+            bcnb_week_plan=sparse_week_plan,
+        )
+        self.assertFalse(low_cov_plan["reliable"])
+        self.assertLess(low_cov_plan["match_ratio"], 0.6)
+
+        # 2) Zalo list shrinks (< 75% of existing groups) -> fail-closed even with 2 full weeks
+        full_required = [
+            {
+                "ma_lop": f"VT-C4K-PTB{idx:02d}",
+                "giao_vien": "GV",
+                "ngay_hoc": "26/12/2026",
+                "ngay_hoc_iso": "2026-12-26",
+                "buoi_so": "5",
+            }
+            for idx in range(1, 50)
+        ]
+        shrink_plan = service._build_discovery_plan(
+            group_names=[f"MindX - VT-C4K-PTB{idx:02d}" for idx in range(1, 21)],
+            bcnb_data=sparse_week_plan["latest_data"],
+            ignored_groups=[],
+            existing_groups=[
+                {"TenNhom": f"MindX - VT-C4K-PTB{idx:02d}"} for idx in range(1, 49)
+            ],
+            bcnb_week_plan={
+                **sparse_week_plan,
+                "required_data": full_required,
+            },
+        )
+        self.assertFalse(shrink_plan["reliable"])
+        self.assertEqual(shrink_plan["recognized_count"], 20)
+        self.assertEqual(shrink_plan["existing_count"], 48)
+
+        # 3) Backward compatibility when bcnb_week_plan is None or empty {}
+        for empty_wp in (None, {}):
+            with self.subTest(bcnb_week_plan=empty_wp):
+                legacy_plan = service._build_discovery_plan(
+                    group_names=["MindX - VT-C4K-PTB01"],
+                    bcnb_data=[
+                        {
+                            "ma_lop": "VT-C4K-PTB01",
+                            "giao_vien": "GV Legacy",
+                            "ngay_hoc": "26/12/2026",
+                            "buoi_so": "5",
+                        }
+                    ],
+                    ignored_groups=[],
+                    existing_groups=[],
+                    bcnb_week_plan=empty_wp,
+                )
+                self.assertTrue(legacy_plan["reliable"])
+                self.assertEqual(
+                    legacy_plan["discovered_groups"][0]["NguoiPhuTrach"],
+                    "GV Legacy",
+                )
+
+    async def test_run_auto_discovery_handles_holiday_sparse_empty_and_both_empty_fail_closed(self):
+        required_data = [
+            {
+                "ma_lop": f"VT-C4K-PTB{idx:02d}",
+                "giao_vien": f"GV W52 {idx:02d}",
+                "ngay_hoc": "26/12/2026",
+                "ngay_hoc_iso": "2026-12-26",
+                "buoi_so": "5",
+            }
+            for idx in range(1, 11)
+        ]
+        group_names = [f"MindX - VT-C4K-PTB{idx:02d}" for idx in range(1, 11)]
+        existing = [{"TenNhom": name} for name in group_names]
+
+        # 1) Full-holiday empty latest_data + valid required_data -> SUCCESS
+        browser_holiday = FakeBrowserGateway()
+        self.group_repo = FakeGroupRepository(existing=existing)
+        service.group_repo = self.group_repo
+        with (
+            patch.object(
+                service,
+                "_collect_bcnb_week_plan",
+                AsyncMock(
+                    return_value={
+                        "latest_week": {"week": 53, "year": 2026},
+                        "required_week": {"week": 52, "year": 2026},
+                        "selected_weeks": [
+                            {"week": 52, "year": 2026},
+                            {"week": 53, "year": 2026},
+                        ],
+                        "latest_data": [],
+                        "required_data": required_data,
+                    }
+                ),
+            ),
+            patch.object(
+                service,
+                "_collect_zalo_group_names",
+                AsyncMock(return_value=group_names),
+            ),
+            patch.object(
+                service,
+                "_collect_bcnb_class_states",
+                AsyncMock(return_value=[]),
+            ),
+        ):
+            await service.run_auto_discovery(301, runtime=self.runtime(browser_holiday))
+        self.assertEqual(self.job_repo.updates[-1]["status"], "SUCCESS")
+        self.assertEqual(len(self.group_repo.applied_plans), 1)
+        self.assertTrue(self.group_repo.applied_plans[0]["reliable"])
+        self.assertEqual(len(self.group_repo.applied_plans[0]["scan_targets"]), 10)
+
+        # 2) Both weeks empty -> FAILED fail-closed without persisting
+        browser_empty = FakeBrowserGateway()
+        self.group_repo = FakeGroupRepository(existing=existing)
+        service.group_repo = self.group_repo
+        with (
+            patch.object(
+                service,
+                "_collect_bcnb_week_plan",
+                AsyncMock(
+                    return_value={
+                        "latest_week": {"week": 53, "year": 2026},
+                        "required_week": {"week": 52, "year": 2026},
+                        "selected_weeks": [
+                            {"week": 52, "year": 2026},
+                            {"week": 53, "year": 2026},
+                        ],
+                        "latest_data": [],
+                        "required_data": [],
+                    }
+                ),
+            ),
+            patch.object(
+                service,
+                "_collect_zalo_group_names",
+                AsyncMock(return_value=group_names),
+            ),
+            patch.object(
+                service,
+                "_collect_bcnb_class_states",
+                AsyncMock(return_value=[]),
+            ),
+        ):
+            await service.run_auto_discovery(302, runtime=self.runtime(browser_empty))
+        self.assertEqual(self.job_repo.updates[-1]["status"], "FAILED")
+        self.assertIn("kết quả dò tìm rỗng hoặc không khớp", self.job_repo.updates[-1]["message"])
+        self.assertEqual(self.group_repo.applied_plans, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,22 @@ Tài liệu này ghi lại toàn bộ quá trình hình thành, phát triển ki
 
 ---
 
+## [2026-12-28] — Sửa lỗi Auto Discovery dừng sai trong tuần nghỉ lễ thưa/rỗng: Hợp nhất 2 tuần BCNB cho nhận diện nhóm Zalo & độ tin cậy (`DEC-070`)
+
+- **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only **`Neon XHigh`** (`@verifier-2`, `#9`: **`VERDICT: PASS`**, `0` P0, `0` P1, `2` P2 tiền hiện hữu không chặn).
+- **Lõi lập kế hoạch Auto Discovery (`services/zalo_discovery_plan.py`)**:
+  - Bổ sung `_merge_recognition_bcnb_rows(bcnb_data, bcnb_week_plan)` hợp nhất `latest_data` trước rồi đến `required_data`, khử trùng theo mã lớp chuẩn hóa `_coverage_code(row)` để metadata (`NgayHoc`/`BuoiSo`/`NguoiPhuTrach`) ưu tiên tuần mới nhất và cùng mã lớp xuất hiện ở cả hai tuần không gây mơ hồ trong `find_bcnb_match`; bảo toàn tương thích ngược `100%` khi `bcnb_week_plan` là `None` hoặc `{}` (dùng trực tiếp `bcnb_data`).
+  - Dùng `recognition_rows` cho so khớp nhóm Zalo, `identities_by_progression`, và các điều kiện `group_reliable` / `reliable`, xử lý an toàn cả tuần nghỉ lễ thưa (ví dụ `5` dòng W53 + `49` dòng W52) lẫn tuần nghỉ lễ rỗng hoàn toàn (`0` dòng W53 + `49` dòng W52, gồm cả kịch bản chỉ có miễn trừ Buổi 14), đồng thời bảo toàn tuyệt đối rào chắn fail-closed khi cả hai tuần rỗng/thưa (`match_ratio < 0.6`), danh sách Zalo co ngắn (`recognized_to_existing < 0.75`), hoặc trùng short-alias xuyên cơ sở giữa hai tuần.
+  - Xử lý chuyển cấp cùng cohort giữa W52 và W53 (`VT-JSB16 -> VT-JSA16`): ưu tiên định danh tuần mới nhất trong `identities_by_progression` (`latest_identities_by_cohort`), định tuyến lớp cấp cũ ở `required_data` sang `lifecycle_aliases` + `ignored_to_add` để không hạ cấp `class_cohorts` hay nhân đôi `lifecycle_records`, vẫn giữ nguyên W52 `scan_targets`/`exempt_targets` qua `_coverage_rows`.
+  - Mở rộng `observed_group_names` truyền vào `_build_bcnb_finished_groups` gồm cả `discovered_groups` (2 tuần) lẫn `lifecycle_aliases` để không tự kết thúc sớm lớp nghỉ lễ còn trong W52 hoặc alias chuyển cấp, trong khi lớp vắng cả hai tuần vẫn tự xác nhận `ENDED_CONFIRMED`. Giữ `services/zalo_discovery_service.py` nguyên vẹn (`374 <= 400` dòng) và `0` DB migration (`migrations=[1, 2, 3, 4]`).
+- **Kiểm thử & Bằng chứng kiểm chứng (`[FULL GATE]`)**:
+  - Bổ sung `+7` kiểm thử TDD RED → GREEN trong `tests/test_zalo_discovery_service.py` phủ đầy đủ tuần nghỉ lễ thưa, tuần nghỉ lễ rỗng, cả hai tuần rỗng, ưu tiên metadata & chống mơ hồ 2 tuần, chuyển cấp W52→W53, `_build_bcnb_finished_groups`, ngưỡng fail-closed và end-to-end `run_auto_discovery`.
+  - `.\CHECK_QUALITY.ps1 -Isolated`: **`QUALITY GATE PASSED`** (`exit 0`, **`892/892 OK`** trong `303.642s`, branch coverage **`81.3%`**, `services/zalo_discovery_plan.py` **`88.8%`**, `services/zalo_discovery_service.py` `80.4%`, `services/zalo_discovery_matching.py` `83.5%`, Ruff `0`, Mypy `0` trên `84` source files, `PHASE 9A QUALITY PASS` `lock_entries=73` `secrets=0` `critical_modules=12`, Phase 2–9B `PASS`, `phase3-app-smoke-ok`, `template-js-contract-ok scripts=8 handlers=63 behavior=18`, `compileall` `exit 0`).
+  - Review độc lập Read-Only **`Neon XHigh`** (`@verifier-2`, `#9`, **`VERDICT: PASS`**, `0` P0, `0` P1, `2` P2 tiền hiện hữu không chặn): chạy độc lập `94/94 OK` + `41/41 OK` targeted và toàn bộ adversarial SQLite/preflight/transition/finished probes `OK` (`exit 0`).
+  - Offline Graphify AST sync (`GRAPHIFY_BACKEND=none`): `5121 nodes, 15343 edges, 204 communities` (`exit 0`, `.graphifyignore` nguyên vẹn).
+
+---
+
 ## [2026-12-28] — Tách phạm vi `AUDIT_PENDING` theo miền nghiệp vụ & Bổ sung xác nhận thủ công có kiểm toán cho ca `UNKNOWN` Google Form (`DEC-069`)
 
 - **Phân loại luồng & Review**: `[FULL GATE]` (`DEC-047`, `DEC-054`) · Review độc lập Read-Only **`Neon XHigh`** (`@verifier`, `#2`: **`VERDICT: PASS`**, `0` P0, `0` P1, `3` P2 không chặn).
